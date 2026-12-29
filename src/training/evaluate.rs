@@ -66,6 +66,11 @@ pub fn evaluate(
         return validation::validate(predictor, dataset, options)
             .map(ValidationSummary::Supervised);
     }
+    ensure!(!options.trim_overlap, "trim-overlap requires a detector");
+    ensure!(
+        !options.rolling_floor,
+        "embedding validation uses independent crops"
+    );
     ensure!(options.batch > 0, "batch must be positive");
     let records = options.split.recordings(dataset)?;
     let config = TrainOptions {

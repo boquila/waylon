@@ -47,7 +47,7 @@ Blank labels mark background. Optional `group` keeps recordings together during 
 For Raven, run `waylon predict --model best.bpk --source audio --format raven --output tables`.
 Review `Label`, then use `train: {audio: audio, raven: tables}` in `data.yaml`.
 
-For `task: tag`, keep `path,label,group`. Repeat paths for multiple tags.
+For `task: tag`, keep `path,label,group`. Repeat paths for multiple tags. Training samples one crop per recording. Try `--bag-size 4` to learn each tag from its strongest of four windows.
 
 ## Split or convert
 
@@ -55,7 +55,8 @@ For `task: tag`, keep `path,label,group`. Repeat paths for multiple tags.
 waylon data split --path raw --val 0.2 --test 0.1 --seed 42 --out-dir splits
 waylon data convert --path events --to classify --padding 0.02 --out-dir clips
 waylon data convert --path events --to tag --window-size 3 --out-dir tags
+waylon data convert --path events --to detect --architecture yolo11n --out-dir fitted
 waylon data resample --path events --sample-rate 32000 --out-dir mono
 ```
 
-`classify` crops events. `tag` labels each three-second clip by overlap. Omit `--window-size` for whole recordings. Preview with `--dry-run`.
+`classify` crops events. `tag` labels clips by overlap. `detect` clips annotations to the detector’s frequency range. Preview with `--dry-run`.

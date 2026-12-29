@@ -78,6 +78,9 @@ pub struct TrainOptions {
     pub audio: AudioOverrides,
     pub epochs: usize,
     pub batch_size: usize,
+    /// Windows per weakly tagged recording. With multiple windows, each tag
+    /// trains on its highest scoring window. The batch size counts recordings.
+    pub bag_size: usize,
     pub accumulation: usize,
     pub learning_rate: f64,
     pub weight_decay: f32,
@@ -108,6 +111,8 @@ pub struct TrainOptions {
     pub val_confidence: f32,
     pub val_iou: f32,
     pub max_detections: Option<usize>,
+    /// Only score event centers in the nearest window during validation.
+    pub trim_overlap: bool,
     pub export_artifacts: bool,
     pub checkpoint_interval: usize,
     /// Epochs without a strictly better validation score or, without
@@ -121,6 +126,7 @@ impl Default for TrainOptions {
             audio: AudioOverrides::default(),
             epochs: 100,
             batch_size: 8,
+            bag_size: 1,
             accumulation: 1,
             learning_rate: 1e-3,
             weight_decay: 1e-4,
@@ -144,6 +150,7 @@ impl Default for TrainOptions {
             val_confidence: 0.25,
             val_iou: 0.45,
             max_detections: None,
+            trim_overlap: false,
             export_artifacts: true,
             checkpoint_interval: 10,
             patience: 0,
@@ -163,6 +170,15 @@ impl TrainOptions {
         ensure!(
             self.batch_size.checked_mul(self.accumulation).is_some(),
             "batch size times accumulation overflows"
+        );
+        ensure!(self.bag_size > 0, "bag-size must be positive");
+        ensure!(
+            self.bag_size == 1 || task == ModelTask::Tag,
+            "bag-size requires a tag dataset with recording-level labels"
+        );
+        ensure!(
+            self.batch_size.checked_mul(self.bag_size).is_some(),
+            "batch size times bag-size overflows"
         );
         ensure!(
             self.learning_rate.is_finite() && self.learning_rate > 0.,
@@ -223,6 +239,10 @@ impl TrainOptions {
         ensure!(
             self.max_detections != Some(0),
             "max-detections must be positive"
+        );
+        ensure!(
+            !self.trim_overlap || task == ModelTask::Detect,
+            "trim-overlap requires a detection dataset"
         );
         crate::PredictOptions {
             confidence: self.val_confidence,

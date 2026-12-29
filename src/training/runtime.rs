@@ -472,6 +472,10 @@ fn train_inner(
         })
     };
     let mut loader = Loader::with_limit(&dataset.train, &state.spec, options, limit)?;
+    let windows_per_epoch = loader
+        .len()
+        .checked_mul(options.bag_size)
+        .context("too many windows")?;
     let task = state.spec.task;
     let mut benchmark = step_limit.map(|_| {
         let cfg = &state.spec.audio;
@@ -492,7 +496,7 @@ fn train_inner(
         notify(TrainingEvent::Start {
             architecture: state.spec.architecture,
             task,
-            windows: loader.len(),
+            windows: windows_per_epoch,
             batch_size: options.batch_size,
             parameters: model.num_params(),
             completed: state.history.len(),
@@ -602,8 +606,8 @@ fn train_inner(
                         epoch,
                         epochs: options.epochs,
                         optimizer_steps: steps,
-                        seen,
-                        windows: order.len(),
+                        seen: seen * options.bag_size,
+                        windows: order.len() * options.bag_size,
                         loss: loss_sum / seen as f64,
                         elapsed_seconds: timer.elapsed().as_secs_f64(),
                     })?;
@@ -619,7 +623,7 @@ fn train_inner(
             device.sync()?;
             stats.epoch_ms.push(timer.elapsed().as_secs_f64() * 1000.);
             stats.losses.push(mean);
-            stats.windows_per_epoch = seen;
+            stats.windows_per_epoch = seen * options.bag_size;
             stats.batch_size = options.batch_size.min(seen);
             stats.optimizer_steps_per_epoch = steps - first_step;
             continue;
@@ -639,6 +643,7 @@ fn train_inner(
                 iou: options.val_iou,
                 max_detections: options.max_detections,
                 rolling_floor: false,
+                trim_overlap: options.trim_overlap,
                 split: Split::Val,
             };
             Some(match &mut validation_cache {
@@ -706,7 +711,7 @@ fn train_inner(
             epochs: options.epochs,
             best_epoch: state.best_epoch,
             metrics: metrics.as_ref(),
-            windows_per_second: seen as f64 / training_seconds.max(1e-9),
+            windows_per_second: (seen * options.bag_size) as f64 / training_seconds.max(1e-9),
             elapsed_seconds: timer.elapsed().as_secs_f64(),
         })?;
         if stop {
@@ -765,6 +770,7 @@ pub fn checkpoint_validation_options(path: impl AsRef<Path>) -> Result<Validatio
         iou: options.val_iou,
         max_detections: options.max_detections,
         rolling_floor: false,
+        trim_overlap: options.trim_overlap,
         split: Split::Val,
     })
 }

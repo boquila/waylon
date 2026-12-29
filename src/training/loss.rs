@@ -55,15 +55,21 @@ pub(super) fn loss(
     };
     let objective = match output {
         Output::Logits(logits) => {
+            let [windows, classes] = logits.dims();
             let target = Tensor::from_data(
-                TensorData::new(batch.labels, logits.dims()),
+                TensorData::new(batch.labels, [windows / options.bag_size, classes]),
                 &logits.device(),
             );
-            let criterion = |logits: Tensor<2>| match spec.task {
-                ModelTask::Classify => -(target.clone() * log_softmax(logits, 1)).sum_dim(1).mean(),
-                ModelTask::Tag if net.multihead.is_some() => bce_focal(logits, target.clone()),
-                ModelTask::Tag => bce(logits, target.clone()),
-                _ => unreachable!(),
+            let criterion = |logits: Tensor<2>| {
+                let logits = pool_bags(logits, options.bag_size);
+                match spec.task {
+                    ModelTask::Classify => {
+                        -(target.clone() * log_softmax(logits, 1)).sum_dim(1).mean()
+                    }
+                    ModelTask::Tag if net.multihead.is_some() => bce_focal(logits, target.clone()),
+                    ModelTask::Tag => bce(logits, target.clone()),
+                    _ => unreachable!(),
+                }
             };
             let mut value = if let Some(parts) = branches {
                 let [a, b, c] = parts.map(criterion);
@@ -94,6 +100,21 @@ pub(super) fn loss(
 }
 
 /// BCE with logits, stable at both extremes and valid for soft mixup labels.
+// Max pooling matches recording-level tag validation. Apply it in logit
+// space to preserve stable BCE even when a sigmoid would round to 0 or 1.
+// See [Wang et al.](https://arxiv.org/abs/1810.09050) for other pooling rules.
+fn pool_bags(logits: Tensor<2>, size: usize) -> Tensor<2> {
+    if size == 1 {
+        return logits;
+    }
+    let [windows, classes] = logits.dims();
+    let bags = windows / size;
+    logits
+        .reshape([bags, size, classes])
+        .max_dim(1)
+        .reshape([bags, classes])
+}
+
 fn bce(x: Tensor<2>, y: Tensor<2>) -> Tensor<1> {
     -(y.clone() * log_sigmoid(x.clone()) + (y.ones_like() - y) * log_sigmoid(-x)).mean()
 }
@@ -310,6 +331,20 @@ fn onset(raw: Tensor<4>, events: &[Vec<Event>], spec: &ModelSpec) -> Result<Tens
 mod tests {
     use super::*;
     use crate::{Device, ModelId};
+
+    #[test]
+    fn weak_labels_choose_independent_peaks_per_tag_and_recording() -> Result<()> {
+        let device = Device::flex().autodiff();
+        let x =
+            Tensor::from_data([[2., -1.], [-3., 1.], [1., -2.], [4., -4.]], &device).require_grad();
+        let y = pool_bags(x.clone(), 2);
+        assert_eq!(crate::predictor::values(y.clone())?, [2., 1., 4., -2.]);
+        let loss = bce(y, Tensor::from_data([[1., 1.], [0., 0.]], &device));
+        let grad = crate::predictor::values(x.grad(&loss.backward()).unwrap())?;
+        assert!(grad[0] < 0. && grad[3] < 0. && grad[5] > 0. && grad[6] > 0.);
+        assert_eq!([grad[1], grad[2], grad[4], grad[7]], [0.; 4]);
+        Ok(())
+    }
 
     #[test]
     fn pairs_beat_mismatched_negatives() {

@@ -12,7 +12,7 @@ waylon val --model runs/detector/exports/best.bpk --data events
 
 Choose new output paths. Open `plots/002.wav.svg` or read `results/002.wav.json` (seconds and Hz).
 
-Use `--class low` to filter results. For classification and tagging, `--aggregate` ranks the whole recording.
+Filter with `--class low`. For overlapping windows, try `--trim-overlap` to reduce duplicate detections. For classes and tags, `--aggregate` ranks the whole recording.
 
 ## Find similar sounds
 

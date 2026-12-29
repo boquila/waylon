@@ -172,7 +172,18 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
             TrainingInitialization::Pretrained(_)
         ),
     )?;
-    let views = if task == ModelTask::Embeddings { 2 } else { 1 };
+    let minimum = if task == ModelTask::Embeddings { 2 } else { 1 };
+    let views = if task == ModelTask::Tag {
+        request.options.bag_size
+    } else {
+        minimum
+    };
+    ensure!(views > 0, "bag-size must be positive");
+    let unit = if request.options.bag_size > 1 {
+        "recordings"
+    } else {
+        "windows"
+    };
     // Bound the initial request even on hosts where the OS kills processes
     // outright on memory exhaustion. Probe the actual graph on this device.
     let cells = match id {
@@ -180,7 +191,7 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
         ModelId::ResNet => 524_288,
         _ => 262_144,
     };
-    let mut cap = (cells / (config.n_bins * config.frames()) / views).clamp(views, 128);
+    let mut cap = (cells / (config.n_bins * config.frames()) / views).clamp(minimum, 128);
     if matches!(task, ModelTask::Classify | ModelTask::Tag) {
         cap = cap.min(dataset.train.len());
     }
@@ -190,16 +201,16 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
         options: request.options.clone(),
         device,
     };
-    let selected = search(views, cap, |batch| {
+    let selected = search(minimum, cap, |batch| {
         probe.options.batch_size = batch;
         if verbose {
-            eprintln!("AutoBatch probing {batch} windows");
+            eprintln!("AutoBatch probing {batch} {unit}");
         }
         measure(&probe)
     })?;
     if verbose {
         eprintln!(
-            "AutoBatch selected {selected} windows after reserving 20% headroom where possible"
+            "AutoBatch selected {selected} {unit} after reserving 20% headroom where possible"
         );
     }
     Ok(selected)

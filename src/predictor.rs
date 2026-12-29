@@ -71,6 +71,9 @@ pub struct WindowOptions {
     pub rolling_floor: bool,
     /// Keep up to this many strongest detections per recording after suppression.
     pub max_detections: Option<usize>,
+    /// Keep a detection only in the window nearest its time center, before NMS.
+    /// Applies to complete recordings, including their first and last windows.
+    pub trim_overlap: bool,
     /// Request embeddings regardless of the model's training task.
     pub embeddings: bool,
     /// Include spatial features as well as a pooled embedding.
@@ -85,6 +88,7 @@ impl Default for WindowOptions {
             aggregate: false,
             rolling_floor: false,
             max_detections: None,
+            trim_overlap: false,
             embeddings: false,
             patch_embeddings: false,
         }
@@ -553,18 +557,11 @@ impl Predictor {
                             self.options.confidence,
                             self.report_classes.as_deref(),
                         );
-                        for mut event in decoded {
-                            event.start_time = (event.start_time + span.start).max(span.start);
-                            event.end_time = (event.end_time + span.start).min(span.end);
-                            event.high_freq = event
-                                .high_freq
-                                .min(span.nyquist)
-                                .min(self.audio_config().max_hz());
-                            if event.start_time < event.end_time && event.low_freq < event.high_freq
-                            {
-                                recordings[span.recording].events.push(event);
-                            }
-                        }
+                        recordings[span.recording].detect(
+                            *span,
+                            decoded,
+                            self.audio_config().max_hz(),
+                        );
                     }
                 }
                 ModelTask::Embeddings => {
@@ -752,10 +749,11 @@ impl Predictor {
     fn visit_embedding_sources<'a, 'p>(
         &'p self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
-        options: WindowOptions,
+        mut options: WindowOptions,
         mode: ReadMode<'_, 'p>,
         mut visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
     ) -> Result<Vec<Result<AudioInfo>>> {
+        options.embeddings = true;
         self.visit_sources(sources, options, mode, |batch, tensor| {
             self.embedding_batch(batch, tensor, options.patch_embeddings, &mut visit)
         })
@@ -922,6 +920,13 @@ impl Predictor {
             options.batch > 0 && options.top_k != Some(0) && options.max_detections != Some(0),
             "batch size, top-k and max-detections must be positive"
         );
+        ensure!(
+            !options.trim_overlap
+                || (self.task() == ModelTask::Detect
+                    && !options.embeddings
+                    && !options.patch_embeddings),
+            "--trim-overlap requires detection output"
+        );
         let cfg = self.audio_config();
         let stride = options
             .stride
@@ -961,6 +966,7 @@ impl Predictor {
     ) -> Result<Vec<Result<AudioInfo>>> {
         let stride = self.window_stride(options)?;
         let cfg = self.audio_config();
+        let overlap = cfg.window_samples() - stride;
         let [f, t] = self.input_size();
         let mut spans = Vec::new();
         let mut features = crate::features::FeatureBatch::new(&self.frontend, options.batch);
@@ -1008,6 +1014,12 @@ impl Predictor {
                         start: window.start_time,
                         end: window.end_time,
                         nyquist: window.source_rate as f32 * 0.5,
+                        split: (options.trim_overlap && overlap > 0 && window.start_sample > 0)
+                            .then(|| {
+                                ((window.start_sample as f64 + 0.5 * overlap as f64)
+                                    / f64::from(cfg.sample_rate))
+                                    as f32
+                            }),
                     });
                     if spans.len() == options.batch {
                         flush(&mut spans, &mut features)?;
@@ -1036,7 +1048,33 @@ struct RecordingOutput {
     scores: RecordingScores,
     classes: Vec<Classification>,
     events: Vec<Detection>,
+    last_window: usize,
     embeddings: Vec<WindowEmbedding>,
+}
+
+impl RecordingOutput {
+    fn detect(&mut self, span: Span, decoded: Vec<Detection>, max_hz: f32) {
+        let center = |d: &Detection| (d.start_time + d.end_time) * 0.5;
+        // Only a subsequent window confirms a right overlap. This also keeps
+        // the outer edge when the final window is exactly full.
+        if let Some(split) = span.split {
+            self.events
+                .extract_if(self.last_window.., |event| center(event) >= split)
+                .for_each(drop);
+        }
+        self.last_window = self.events.len();
+        for mut event in decoded {
+            event.start_time = (event.start_time + span.start).max(span.start);
+            event.end_time = (event.end_time + span.start).min(span.end);
+            event.high_freq = event.high_freq.min(span.nyquist).min(max_hz);
+            if event.start_time < event.end_time
+                && event.low_freq < event.high_freq
+                && span.split.is_none_or(|split| center(&event) >= split)
+            {
+                self.events.push(event);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1045,6 +1083,8 @@ struct Span {
     start: f32,
     end: f32,
     nyquist: f32,
+    /// Midpoint of the overlap with the previous window in source seconds.
+    split: Option<f32>,
 }
 
 pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
@@ -1062,6 +1102,83 @@ pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trim_overlap_assigns_ties_to_the_later_window_and_keeps_real_edges() -> Result<()> {
+        let spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Detect, vec!["a".into()]);
+        let device = Device::flex();
+        let net = spec.init(&device)?;
+        let predictor = Predictor::from_parts(spec, net, PredictOptions::default(), device)?;
+        let options = WindowOptions {
+            stride: Some(0.5),
+            batch: 2,
+            trim_overlap: true,
+            ..Default::default()
+        };
+        assert!(predictor.stream(options).is_err());
+        let pcm = vec![0.; 24_001];
+        let source = |n| AudioSource::mono(&pcm[..n], 16_000);
+        assert!(
+            predictor
+                .visit_embeddings(source(16_000), options, |_| Ok(()))
+                .is_err()
+        );
+        let collect = |options| -> Result<_> {
+            let mut rows = std::array::from_fn::<_, 3, _>(|_| RecordingOutput::default());
+            // End exactly on a single window, on two windows, and one sample later.
+            let input = [source(16_000), source(24_000), source(24_001)];
+            predictor.visit(input.into_iter(), options, |spans, _| {
+                for &span in spans {
+                    let hit = |id, start_time, end_time| Detection {
+                        class_id: 10 * (span.start * 2.) as usize + id,
+                        class_name: String::new(),
+                        confidence: 1.,
+                        start_time,
+                        end_time,
+                        low_freq: 1.,
+                        high_freq: 2.,
+                    };
+                    let hits = vec![
+                        hit(0, 0., 0.125),
+                        hit(1, 0.125, 0.375),
+                        hit(2, 0.625, 0.875),
+                        hit(3, 0.875, 1.),
+                    ];
+                    rows[span.recording].detect(span, hits, 8000.);
+                }
+                Ok(())
+            })?;
+            Ok(rows.map(|r| r.events.into_iter().map(|d| d.class_id).collect::<Vec<_>>()))
+        };
+        let trimmed = collect(options)?;
+        assert_eq!(trimmed[0], [0, 1, 2, 3]);
+        assert_eq!(trimmed[1], [0, 1, 11, 12, 13]);
+        assert_eq!(trimmed[2], [0, 1, 11, 21]);
+        assert_eq!(
+            trimmed,
+            collect(WindowOptions {
+                batch: 1,
+                ..options
+            })?
+        );
+        let all = collect(WindowOptions {
+            trim_overlap: false,
+            ..options
+        })?;
+        assert_eq!(all[1], [0, 1, 2, 3, 10, 11, 12, 13]);
+        let adjacent = WindowOptions {
+            stride: Some(1.),
+            ..options
+        };
+        assert_eq!(
+            collect(adjacent)?,
+            collect(WindowOptions {
+                trim_overlap: false,
+                ..adjacent
+            })?
+        );
+        Ok(())
+    }
 
     #[test]
     fn rolling_floor_survives_live_chunks_and_resets_between_recordings() -> Result<()> {

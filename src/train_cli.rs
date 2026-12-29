@@ -73,6 +73,15 @@ struct Settings {
     /// Windows per batch. Use -1 for AutoBatch.
     #[arg(long, allow_hyphen_values = true)]
     batch: Option<i64>,
+    /// Sample N windows per tagged recording. Train each tag on its strongest window.
+    /// The batch size counts recordings. Defaults to one random crop.
+    #[arg(
+        long,
+        hide_short_help = true,
+        value_name = "N",
+        help_heading = "Data loading"
+    )]
+    bag_size: Option<usize>,
     /// Number of microbatches per optimizer update.
     #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     accumulation: Option<usize>,
@@ -178,6 +187,9 @@ struct Settings {
     /// Maximum detections kept per validation recording after suppression.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     max_detections: Option<usize>,
+    /// During validation, assign each overlapping interval to the nearest window center.
+    #[arg(long, hide_short_help = true, help_heading = "Validation")]
+    trim_overlap: bool,
 }
 
 impl Settings {
@@ -223,6 +235,7 @@ impl Settings {
         options.background = self.background.or(options.background.take());
         options.prototypes = self.prototypes.or(options.prototypes);
         options.max_detections = self.max_detections.or(options.max_detections);
+        options.trim_overlap |= self.trim_overlap;
         options.ema |= self.ema;
         options.cosine |= self.cosine;
         if let Some(batch) = self.batch
@@ -235,6 +248,7 @@ impl Settings {
             ($($field:ident),*)=>{$(if let Some(v)=self.$field {options.$field=v;})*}
         }
         assign!(
+            bag_size,
             accumulation,
             seed,
             learning_rate,
@@ -332,6 +346,9 @@ pub struct ValArgs {
     /// Use the previous minute of audio to estimate the log-floor background on YOLO11.
     #[arg(long, hide_short_help = true)]
     rolling_floor: bool,
+    /// Keep detections from the nearest window center in overlapping regions.
+    #[arg(long, hide_short_help = true)]
+    trim_overlap: bool,
     #[arg(long)]
     json: bool,
 }
@@ -363,6 +380,7 @@ impl ValArgs {
                 iou: self.iou.unwrap_or(defaults.iou),
                 max_detections: self.max_detections.or(defaults.max_detections),
                 rolling_floor: self.rolling_floor,
+                trim_overlap: self.trim_overlap || defaults.trim_overlap,
                 batch: self.batch.unwrap_or(defaults.batch),
                 split: self.split,
             },

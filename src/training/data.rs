@@ -20,8 +20,17 @@ mod probe;
 /// the RAM budget are decoded only once, then read by window.
 enum Storage {
     Memory(Vec<f32>),
-    Disk(TempPath),
+    Disk(TempPath, usize),
     Source(usize),
+}
+
+impl Storage {
+    fn len(&self) -> usize {
+        match self {
+            Self::Memory(pcm) => pcm.len(),
+            Self::Disk(_, len) | Self::Source(len) => *len,
+        }
+    }
 }
 
 struct Index {
@@ -42,6 +51,7 @@ pub(super) struct Loader<'a> {
     background: Option<Vec<f32>>,
     frontend: Frontend,
     augment: &'a AugmentConfig,
+    bag_size: usize,
     seed: u64,
     self_distill_after: Option<usize>,
     pool: rayon::ThreadPool,
@@ -136,6 +146,7 @@ fn cache_recording(
             file.into_inner()
                 .map_err(|e| e.into_error())?
                 .into_temp_path(),
+            count,
         )
     } else if count <= space {
         Storage::Memory(buffer)
@@ -198,6 +209,30 @@ fn read_crop(path: &TempPath, start: usize, size: usize) -> Result<Vec<f32>> {
     Ok(data)
 }
 
+// Cover the entire recording when the bag is wide enough. Otherwise take
+// one random crop from each disjoint time interval so a long region of
+// silence cannot absorb all draws just because two starts happen to coincide.
+fn bag_starts(length: usize, window: usize, count: usize, rng: &mut impl Rng) -> Vec<usize> {
+    if count <= 1 {
+        return Vec::new();
+    }
+    let span = length.saturating_sub(window);
+    if length <= window.saturating_mul(count) {
+        return (0..count)
+            .map(|i| ((i as u128 * span as u128) / (count - 1) as u128) as usize)
+            .collect();
+    }
+    let width = length / count;
+    let spare = length % count;
+    (0..count)
+        .map(|i| {
+            let start = i * width + i.min(spare);
+            let room = width + usize::from(i < spare) - window;
+            start + rng.random_range(0..=room)
+        })
+        .collect()
+}
+
 fn rng(seed: u64, epoch: usize, stream: u64) -> ChaCha8Rng {
     let mut rng = ChaCha8Rng::seed_from_u64(seed.wrapping_add(epoch as u64));
     rng.set_stream(stream);
@@ -228,6 +263,16 @@ impl<'a> Loader<'a> {
         let stride = cfg.stride_samples();
         let mut space = options.cache_mb.saturating_mul(1024 * 1024) / 4;
         let tiled = matches!(spec.task, ModelTask::Detect | ModelTask::Embeddings);
+        let bag_size = options.bag_size;
+        ensure!(
+            bag_size > 0
+                && bag_size
+                    <= (isize::MAX as usize / size_of::<f32>())
+                        / cfg.n_bins
+                        / cfg.frames()
+                        / options.batch_size,
+            "bag-size exceeds the maximum batch size for this frontend"
+        );
         let frontend = Frontend::new(cfg.clone())?;
         let probes = if spec.task == ModelTask::Detect && limit != usize::MAX {
             detector_probe::rank(records, cfg)
@@ -246,7 +291,7 @@ impl<'a> Loader<'a> {
             } else {
                 (rec, None)
             };
-            let (cached, length) = cache_recording(rec, spec, space, tiled, span)?;
+            let (cached, length) = cache_recording(rec, spec, space, tiled || bag_size > 1, span)?;
             if matches!(cached, Storage::Memory(_)) {
                 space -= length;
             }
@@ -297,6 +342,7 @@ impl<'a> Loader<'a> {
             background,
             frontend,
             augment: &options.augment,
+            bag_size,
             seed: options.seed,
             self_distill_after: options.self_distill_after,
             pool,
@@ -329,7 +375,7 @@ impl<'a> Loader<'a> {
                 let rec = &self.records[entry.recording];
                 stream_crop(rec, cfg.sample_rate, *len, start(*len), size)?
             }
-            Storage::Disk(path) => read_crop(path, entry.start.unwrap(), size)?,
+            Storage::Disk(path, _) => read_crop(path, entry.start.unwrap(), size)?,
         })
     }
 
@@ -344,7 +390,19 @@ impl<'a> Loader<'a> {
         let rec = &self.records[source];
         let cfg = &self.spec.audio;
         let warmup = self.self_distill_after.is_some_and(|end| epoch <= end);
-        let mut samples = self.sample(entry, &mut rng)?;
+        let starts = bag_starts(
+            self.storage[entry.recording].len(),
+            cfg.window_samples(),
+            self.bag_size,
+            &mut rng,
+        );
+        let mut samples = self.sample(
+            &Index {
+                recording: entry.recording,
+                start: starts.first().copied().or(entry.start),
+            },
+            &mut rng,
+        )?;
         let mut labels = vec![0.; self.spec.class_names.len()];
         let mut sources = vec![];
         if matches!(self.spec.task, ModelTask::Classify | ModelTask::Tag) {
@@ -395,13 +453,13 @@ impl<'a> Loader<'a> {
                 }
             }
         }
-        let mut view = |mut data: Vec<f32>| -> Result<Vec<f32>> {
+        let mut view = |mut data: Vec<f32>, rng: &mut ChaCha8Rng| -> Result<Vec<f32>> {
             self.augment.waveform(
                 &mut data,
                 &mut events,
                 cfg.sample_rate,
                 self.background.as_deref(),
-                &mut rng,
+                rng,
             )?;
             if self.augment.speed > 0. {
                 // A shifted pitch may leave a detector's narrower passband.
@@ -413,16 +471,27 @@ impl<'a> Loader<'a> {
             }
             let mut features = self.frontend.extract(&data)?;
             self.augment
-                .spectrogram(&mut features, cfg.n_bins, cfg.frames(), &mut rng);
+                .spectrogram(&mut features, cfg.n_bins, cfg.frames(), rng);
             Ok(features)
         };
         let features = if self.spec.task == ModelTask::Embeddings {
             // Adjacent rows are independent augmented views of the same crop.
-            let mut first = view(samples.clone())?;
-            first.extend(view(samples)?);
+            let mut first = view(samples.clone(), &mut rng)?;
+            first.extend(view(samples, &mut rng)?);
             first
         } else {
-            view(samples)?
+            let mut features = view(samples, &mut rng)?;
+            for start in starts.into_iter().skip(1) {
+                let clip = self.sample(
+                    &Index {
+                        recording: entry.recording,
+                        start: Some(start),
+                    },
+                    &mut rng,
+                )?;
+                features.extend(view(clip, &mut rng)?);
+            }
+            features
         };
         Ok(Example {
             sources,
@@ -494,7 +563,7 @@ impl<'a> Loader<'a> {
             * if self.spec.task == ModelTask::Embeddings {
                 2
             } else {
-                1
+                self.bag_size
             };
         let shape = [count, 1, cfg.n_bins, cfg.frames()];
         let mut features = Vec::with_capacity(count * cfg.n_bins * cfg.frames());
@@ -524,6 +593,19 @@ impl<'a> Loader<'a> {
 mod tests {
     use super::*;
     use crate::ModelId;
+
+    #[test]
+    fn tag_bags_cover_short_recordings_and_stratify_long_ones() {
+        let mut random = rng(42, 0, 0);
+        assert_eq!(bag_starts(5, 10, 4, &mut random), [0; 4]);
+        assert_eq!(bag_starts(37, 10, 4, &mut random), [0, 9, 18, 27]);
+        assert_eq!(bag_starts(40, 10, 4, &mut random), [0, 10, 20, 30]);
+        let starts = bag_starts(123, 10, 4, &mut random);
+        assert_eq!(starts, bag_starts(123, 10, 4, &mut rng(42, 0, 0)));
+        for (start, interval) in starts.into_iter().zip([0..31, 31..62, 62..93, 93..123]) {
+            assert!(start >= interval.start && start + 10 <= interval.end);
+        }
+    }
 
     #[test]
     fn speed_respects_detector_bands_weak_labels_and_independent_views() -> Result<()> {

@@ -69,6 +69,8 @@ pub struct ValidationOptions {
     pub max_detections: Option<usize>,
     /// Use the previous minute of audio to estimate the log-floor background.
     pub rolling_floor: bool,
+    /// Keep detections from the window nearest their time center before suppression.
+    pub trim_overlap: bool,
     pub split: Split,
 }
 
@@ -81,6 +83,7 @@ impl Default for ValidationOptions {
             iou: options.iou,
             max_detections: None,
             rolling_floor: false,
+            trim_overlap: false,
             split: Split::Val,
         }
     }
@@ -120,6 +123,10 @@ pub(crate) fn validate_by(
     .validate()?;
     let task = predictor.task();
     ensure!(
+        !options.trim_overlap || task == ModelTask::Detect,
+        "--trim-overlap requires detection output"
+    );
+    ensure!(
         task == dataset.task,
         "{task} model cannot evaluate a {} dataset",
         dataset.task
@@ -140,6 +147,7 @@ pub(crate) fn validate_by(
         batch: options.batch,
         max_detections: options.max_detections,
         rolling_floor: options.rolling_floor,
+        trim_overlap: options.trim_overlap,
         ..Default::default()
     };
 
@@ -317,6 +325,30 @@ mod tests {
         assert!(!result.to_string().contains("best F1"));
         let json = serde_json::to_value(result)?;
         assert!(json.get("best_f1").is_none() && json.get("best_confidence").is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn trim_overlap_requires_detections_and_preserves_non_overlapping_windows() -> Result<()> {
+        let options = ValidationOptions {
+            trim_overlap: true,
+            ..Default::default()
+        };
+        for task in [ModelTask::Classify, ModelTask::Tag] {
+            let (_dir, data, model) = fixture(task)?;
+            let error = validate(&model, &data, options).unwrap_err();
+            assert!(error.to_string().contains("--trim-overlap"));
+            let windows = WindowOptions {
+                trim_overlap: true,
+                ..Default::default()
+            };
+            assert!(model.inference_with(&data.val[0].path, windows).is_err());
+        }
+        let (_dir, data, model) = fixture(ModelTask::Detect)?;
+        assert_eq!(
+            validate(&model, &data, options)?,
+            validate(&model, &data, ValidationOptions::default())?
+        );
         Ok(())
     }
 

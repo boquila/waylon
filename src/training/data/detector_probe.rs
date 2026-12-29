@@ -167,7 +167,7 @@ mod tests {
         assert!(matches!(&probe.storage[0], Storage::Memory(pcm) if pcm.len() == 16_000));
         options.cache_mb = 0;
         let probe = Loader::with_limit(&records, &spec, &options, 3)?;
-        let Storage::Disk(path) = &probe.storage[0] else {
+        let Storage::Disk(path, _) = &probe.storage[0] else {
             panic!("expected disk cache")
         };
         assert_eq!(std::fs::metadata(path)?.len(), 16_000 * 4);

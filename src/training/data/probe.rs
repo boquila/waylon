@@ -21,7 +21,8 @@ pub(super) struct Features {
 impl Features {
     pub(super) fn batch(&self, loader: &Loader<'_>, ids: &[usize]) -> Batch<TensorData> {
         let [c, h, w] = self.shape;
-        let mut features = Vec::with_capacity(ids.len() * c * h * w);
+        let windows = ids.len() * loader.bag_size;
+        let mut features = Vec::with_capacity(windows * c * h * w);
         let classes = loader.spec.class_names.len();
         let mut labels = vec![0.; ids.len() * classes];
         for (row, &id) in ids.iter().enumerate() {
@@ -31,7 +32,7 @@ impl Features {
             }
         }
         Batch {
-            input: TensorData::new(features, [ids.len(), c, h, w]),
+            input: TensorData::new(features, [windows, c, h, w]),
             encoded: true,
             labels,
             sources: Vec::new(),
@@ -47,8 +48,10 @@ impl Loader<'_> {
         let Some(features) = &self.cached else {
             return 0;
         };
-        let used =
-            features.rows.len() * features.shape.iter().product::<usize>() * size_of::<f32>();
+        let used = features.rows.len()
+            * self.bag_size
+            * features.shape.iter().product::<usize>()
+            * size_of::<f32>();
         options
             .cache_mb
             .saturating_mul(1024 * 1024)
@@ -63,33 +66,33 @@ impl Loader<'_> {
         notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
     ) -> Result<()> {
         let limit = options.cache_mb.saturating_mul(1024 * 1024) / size_of::<f32>();
-        let windows = self.len();
-        let size = self.spec.audio.window_samples();
+        let windows = self.len().saturating_mul(self.bag_size);
+        let covered = self
+            .spec
+            .audio
+            .window_samples()
+            .saturating_mul(self.bag_size);
         if options.train_backbone != BackboneTuning::Frozen
             || !matches!(self.spec.task, ModelTask::Classify | ModelTask::Tag)
             || self.augment != &AugmentConfig::disabled()
             || options.teacher.is_some()
             || windows.saturating_mul(self.spec.architecture.embedding_dim()) > limit
-            || self.storage.iter().any(|s| match s {
-                Storage::Memory(pcm) => pcm.len() > size,
-                Storage::Source(len) => *len > size,
-                Storage::Disk(_) => true,
-            })
+            || self.storage.iter().any(|s| s.len() > covered)
         {
             return Ok(());
         }
-        // Each recording has exactly one fixed window. Replace the largest
+        // All windows are deterministic. Replace the largest
         // in-memory buffers first, so PCM plus cached feature bytes never
         // exceed the larger of the initial and final cache sizes.
-        debug_assert_eq!(windows, self.records.len());
-        let mut order: Vec<_> = (0..windows).collect();
+        debug_assert_eq!(self.len(), self.records.len());
+        let mut order: Vec<_> = (0..self.len()).collect();
         order.sort_by_key(|&i| {
             Reverse(match &self.storage[i] {
                 Storage::Memory(v) => v.len(),
                 _ => 0,
             })
         });
-        let mut rows = vec![Vec::new(); windows];
+        let mut rows = vec![Vec::new(); self.len()];
         // The entire encoder is frozen. Use the same folded convolutions and
         // attention kernels as inference, keeping the checkpoint graph intact.
         let mut encoder = model.valid();
@@ -111,13 +114,13 @@ impl Loader<'_> {
                 notify(TrainingEvent::Cache { seen, windows })?;
             }
             let batch = values(output)?;
-            for (&id, values) in ids.iter().zip(batch.chunks_exact(width)) {
+            for (&id, values) in ids.iter().zip(batch.chunks_exact(width * self.bag_size)) {
                 if let Storage::Memory(pcm) = &mut self.storage[id] {
                     *pcm = Vec::new();
                 }
                 rows[id] = values.to_vec();
             }
-            seen += ids.len();
+            seen += ids.len() * self.bag_size;
             notify(TrainingEvent::Cache { seen, windows })?;
         }
         self.storage = Vec::new();

@@ -68,6 +68,9 @@ pub struct PredictArgs {
         help_heading = "Detections"
     )]
     iou: f32,
+    /// Keep each detection in the window nearest its time center before suppression.
+    #[arg(long, hide_short_help = true, help_heading = "Detections")]
+    trim_overlap: bool,
     /// Return window and recording embeddings instead of labels.
     #[arg(long)]
     embeddings: bool,
@@ -174,6 +177,10 @@ impl PredictArgs {
         } else {
             predictor.task()
         };
+        ensure!(
+            !self.trim_overlap || task == ModelTask::Detect,
+            "--trim-overlap requires detection output"
+        );
         match task {
             ModelTask::Detect => ensure!(
                 self.top_k.is_none() && !self.aggregate,
@@ -208,6 +215,7 @@ impl PredictArgs {
             aggregate: self.aggregate,
             rolling_floor: self.rolling_floor,
             max_detections: self.max_detections.map(NonZeroUsize::get),
+            trim_overlap: self.trim_overlap,
             embeddings: self.embeddings,
             patch_embeddings: self.patch_embeddings,
         };

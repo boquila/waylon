@@ -2,6 +2,21 @@
 //!
 //! The same artifact carries the feature extractor, model architecture, ordered
 //! output labels and tensor values through training, validation and inference.
+//!
+//! ```no_run
+//! use waylon::Model;
+//!
+//! # fn main() -> waylon::Result<()> {
+//! let model = Model::new("best.bpk")?;
+//! let prediction = model.inference("recording.wav")?;
+//! for event in prediction.detections().unwrap_or_default() {
+//!     println!("{:.3} s  {}", event.start_time, event.class_name);
+//! }
+//! # Ok(()) }
+//! ```
+//!
+//! [`Predictor`] also accepts mono samples and encoded audio through [`AudioSource`].
+//! Use [`Predictor::stream`] for live input and [`Predictor::index`] for repeated searches.
 
 pub use anyhow::Result;
 pub use burn::tensor::Device;

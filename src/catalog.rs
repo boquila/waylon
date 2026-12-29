@@ -22,6 +22,14 @@ impl fmt::Display for ModelTask {
     }
 }
 
+impl std::str::FromStr for ModelTask {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        <Self as ValueEnum>::from_str(name, false)
+    }
+}
+
 impl ModelTask {
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -126,16 +134,26 @@ impl fmt::Display for ModelId {
     }
 }
 
+impl std::str::FromStr for ModelId {
+    type Err = String;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        <Self as ValueEnum>::from_str(name, false)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
     fn cli_and_serialization_names_agree() {
         for &id in ModelId::value_variants() {
+            assert_eq!(id.as_str().parse::<ModelId>(), Ok(id));
             assert_eq!(id.to_possible_value().unwrap().get_name(), id.as_str());
             assert_eq!(serde_json::to_value(id).unwrap(), id.as_str());
         }
         for &task in ModelTask::value_variants() {
+            assert_eq!(task.as_str().parse::<ModelTask>(), Ok(task));
             assert_eq!(task.to_possible_value().unwrap().get_name(), task.as_str());
             assert_eq!(serde_json::to_value(task).unwrap(), task.as_str());
         }

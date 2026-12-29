@@ -33,6 +33,10 @@ impl Predictor {
     /// uses the stream's preceding audio across calls.
     pub fn stream(&self, options: WindowOptions) -> Result<LiveStream<'_>> {
         ensure!(!options.aggregate, "live streams emit individual windows");
+        ensure!(
+            !options.trim_overlap,
+            "--trim-overlap requires a complete recording"
+        );
         Ok(LiveStream {
             model: self,
             options,
