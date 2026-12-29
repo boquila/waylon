@@ -176,7 +176,7 @@ struct Settings {
         help_heading = "Augmentation"
     )]
     gain_db: Option<f32>,
-    /// Stop after this many epochs without improvement. Zero disables.
+    /// Stop after N epochs without a better validation score (or lower loss with --no-val). Zero disables.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     patience: Option<usize>,
     /// Confidence threshold for tags and detections.

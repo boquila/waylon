@@ -90,6 +90,44 @@ fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
 }
 
 #[test]
+fn validation_ties_do_not_reset_patience_across_resume() -> Result<()> {
+    let p = Project::demo("classify");
+    // Give the two classes identical validation audio. Every epoch must
+    // score exactly 50%, even as the training objective improves.
+    let val = p.path().join("demo/val");
+    for path in waylon::recording_paths(val.join("low"))? {
+        fs::copy(&path, val.join("high").join(path.file_name().unwrap()))?;
+    }
+    p.run(&[
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--no-augment",
+        "--epochs",
+        "2",
+        "--patience",
+        "3",
+        "--json",
+    ]);
+    let events = records(&p.run(&[
+        "train",
+        "--resume",
+        "runs/train/checkpoints/last",
+        "--epochs",
+        "8",
+        "--json",
+    ]));
+    assert_eq!(events[1]["epoch"], 3);
+    assert_eq!(events[2]["fitness"], 0.5);
+    let finish = events.last().unwrap();
+    assert_eq!(finish["early_stopped"], true);
+    assert_eq!(finish["epochs"], 4);
+    Ok(())
+}
+
+#[test]
 fn config_replay_and_machine_output_are_reproducible() -> Result<()> {
     let p = Project::demo("classify");
     let config = p.path().join("settings/experiment.yaml");

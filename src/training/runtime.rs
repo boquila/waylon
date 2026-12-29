@@ -494,6 +494,15 @@ fn train_inner(
     let mut validation_cache =
         crate::predictor::ValidationCache::new(loader.validation_budget(options));
     let mut steps = state.history.last().map_or(0, |e| e.optimizer_steps);
+    // A lower training loss can break a tie for best weights. Only an
+    // actual gain on validation resets patience, including across resumes.
+    let mut last_gain = state.best_epoch;
+    if options.validation_enabled && last_gain > 0 {
+        let best = state.history[last_gain - 1].fitness;
+        if let Some(first) = state.history.iter().find(|e| e.fitness == best) {
+            last_gain = first.epoch;
+        }
+    }
     if benchmark.is_some() {
         device.sync()?;
     }
@@ -603,9 +612,15 @@ fn train_inner(
         // Warmup and distillation optimize different objectives. Without
         // validation, start comparing losses again at the phase boundary.
         let new_objective = metrics.is_none() && options.self_distill_after == Some(epoch - 1);
-        let improved = state.best_epoch == 0 || new_objective || {
+        let gained = state.best_epoch == 0
+            || new_objective
+            || fitness > state.history[state.best_epoch - 1].fitness;
+        if gained {
+            last_gain = epoch;
+        }
+        let improved = gained || {
             let best = &state.history[state.best_epoch - 1];
-            fitness > best.fitness || (fitness == best.fitness && mean < best.loss)
+            fitness == best.fitness && mean < best.loss
         };
         state.history.push(Epoch {
             epoch,
@@ -617,7 +632,7 @@ fn train_inner(
         if improved {
             state.best_epoch = epoch;
         }
-        let stop = options.patience > 0 && epoch - state.best_epoch >= options.patience;
+        let stop = options.patience > 0 && epoch - last_gain >= options.patience;
         let end = epoch == options.epochs || stop;
         let save = improved || end || epoch % options.checkpoint_interval == 0;
         report::epoch(&root, &state, metrics.as_ref())?;

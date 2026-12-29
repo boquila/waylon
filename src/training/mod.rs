@@ -110,6 +110,8 @@ pub struct TrainOptions {
     pub max_detections: Option<usize>,
     pub export_artifacts: bool,
     pub checkpoint_interval: usize,
+    /// Epochs without a strictly better validation score or, without
+    /// validation, lower training loss. Zero disables early stopping.
     pub patience: usize,
 }
 
