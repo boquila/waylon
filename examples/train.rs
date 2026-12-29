@@ -8,7 +8,7 @@ use waylon::{
 };
 
 fn main() -> Result<()> {
-    let root = Path::new("target/waylon-example");
+    let root = Path::new("runs/waylon-example");
     let clips = root.join("clips");
     let data = clips.join("data.yaml");
     if !data.exists() {

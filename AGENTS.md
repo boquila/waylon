@@ -1,7 +1,7 @@
 # Waylon
 
 Use stable Rust from the crate root. CPU is the default.
-Put scratch files in `target/` and local data, weights and logs in `.waylon-local/`.
+Keep `target/` disposable. Save training runs in `runs/` and private data, weights and logs in `.waylon-local/`.
 For benchmarks, read `.waylon-local/HANDOFF.md` if present.
 
 ## Where to start

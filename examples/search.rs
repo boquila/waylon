@@ -1,11 +1,13 @@
 //! Run the train example first to generate these files.
 
+use std::path::Path;
 use waylon::{Model, Result, SearchOptions};
 
 fn main() -> Result<()> {
-    let model = Model::new("target/waylon-example/train/exports/best.bpk")?;
-    let query = "target/waylon-example/clips/val/low/000.wav";
-    let source = "target/waylon-example/train/sequence.wav";
+    let root = Path::new("runs/waylon-example");
+    let model = Model::new(root.join("train/exports/best.bpk"))?;
+    let query = root.join("clips/val/low/000.wav");
+    let source = root.join("train/sequence.wav");
     let options = SearchOptions {
         top_k: 3,
         ..Default::default()

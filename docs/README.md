@@ -25,7 +25,7 @@ Try `--query a.wav b.wav --negative wind.wav --per-recording 1`. For a single se
 
 ## Rust
 
-Run `cargo add waylon` in your project. From a Waylon checkout, try the [training](../examples/train.rs) and [search](../examples/search.rs) examples.
+Run `cargo add waylon` in your project. In this checkout, [training](../examples/train.rs) and [search](../examples/search.rs) share `runs/waylon-example/`.
 
 ```console
 cargo run --release --example train
