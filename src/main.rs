@@ -1,5 +1,9 @@
 use clap::{Parser, Subcommand};
-use std::{path::PathBuf, process::ExitCode};
+use std::{
+    io::{self, Write},
+    path::PathBuf,
+    process::ExitCode,
+};
 use waylon::{ModelSpec, ModelTask, Result};
 
 #[cfg(feature = "training")]
@@ -213,6 +217,25 @@ enum Command {
     },
 }
 
+/// False means a consumer such as `head` has enough output. Only stdout
+/// writes belong here. File writes, checks and child processes must still fail.
+fn stdout(write: impl FnOnce(&mut dyn Write) -> io::Result<()>) -> Result<bool> {
+    let mut out = io::BufWriter::new(io::stdout().lock());
+    match write(&mut out).and_then(|_| out.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn print_pretty_json(value: &impl serde::Serialize) -> Result<()> {
+    stdout(|out| {
+        serde_json::to_writer_pretty(&mut *out, value)?;
+        writeln!(out)
+    })?;
+    Ok(())
+}
+
 fn run(cmd: Command) -> Result<()> {
     match cmd {
         Command::Models {
@@ -279,24 +302,27 @@ fn run(cmd: Command) -> Result<()> {
                 return catalog_cli::classes(&spec.class_names, &filter, json);
             }
             if json {
-                println!("{}", serde_json::to_string_pretty(&spec)?);
-            } else {
-                println!(
+                return print_pretty_json(&spec);
+            }
+            stdout(|out| {
+                writeln!(
+                    out,
                     "{}  {}  {} classes  {}-D embedding",
                     spec.architecture,
                     spec.task,
                     spec.class_names.len(),
                     spec.architecture.embedding_dim()
-                );
-                println!(
+                )?;
+                writeln!(
+                    out,
                     "{} Hz  {} s window  {} s stride  {} bands × {} frames",
                     spec.audio.sample_rate,
                     spec.audio.window_size,
                     spec.audio.stride,
                     spec.audio.n_bins,
                     spec.audio.frames()
-                );
-            }
+                )
+            })?;
         }
     }
     Ok(())

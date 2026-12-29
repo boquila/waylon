@@ -178,7 +178,7 @@ impl Predictor {
             self.visit_score_sources(sources, options, read_mode, |id, start, end, scores| {
                 tracks[id].push(
                     self.class_names(),
-                    self.options.confidence,
+                    options.confidence.unwrap_or(self.options.confidence),
                     self.report_classes.as_deref(),
                     start,
                     end,

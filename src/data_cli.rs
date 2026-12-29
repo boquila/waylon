@@ -161,9 +161,9 @@ pub fn run(args: DataArgs) -> Result<()> {
                     .unwrap_or_else(dataset::default_workers),
             )?;
             if args.json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                crate::print_pretty_json(&report)?;
             } else {
-                print!("{}", report.text());
+                crate::stdout(|out| write!(out, "{}", report.text()))?;
             }
             ensure!(
                 !(base.check || inspection.check) || report.issues.is_empty(),

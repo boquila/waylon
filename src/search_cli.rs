@@ -1,10 +1,6 @@
 use crate::InferenceDevice;
 use clap::Args;
-use std::{
-    io::{self, Write},
-    num::NonZeroUsize,
-    path::PathBuf,
-};
+use std::{num::NonZeroUsize, path::PathBuf};
 use waylon::{Result, SearchOptions};
 
 #[derive(Debug, Args)]
@@ -51,14 +47,21 @@ impl IndexArgs {
     pub fn run(self) -> Result<()> {
         let (model, options) = self.embed.load()?;
         let windows = model.index(self.source, &self.output, options)?;
-        if self.json {
-            println!(
-                "{}",
-                serde_json::json!({"output": self.output, "windows": windows})
-            );
-        } else {
-            println!("Indexed {windows} windows in {}", self.output.display());
-        }
+        crate::stdout(|out| {
+            if self.json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::json!({"output": self.output, "windows": windows})
+                )
+            } else {
+                writeln!(
+                    out,
+                    "Indexed {windows} windows in {}",
+                    self.output.display()
+                )
+            }
+        })?;
         Ok(())
     }
 }
@@ -93,11 +96,11 @@ impl SearchArgs {
             Some(path) => model.open_index(path)?.search(self.query, options)?,
             None => model.search(self.query, self.source, options)?,
         };
-        let mut out = io::stdout().lock();
-        if self.json {
-            serde_json::to_writer(&mut out, &matches)?;
-            writeln!(out)?;
-        } else {
+        crate::stdout(|out| {
+            if self.json {
+                serde_json::to_writer(&mut *out, &matches)?;
+                return writeln!(out);
+            }
             writeln!(out, "cosine\tstart_s\tend_s\tfile")?;
             for hit in matches {
                 writeln!(
@@ -109,7 +112,8 @@ impl SearchArgs {
                     hit.source.display()
                 )?;
             }
-        }
+            Ok(())
+        })?;
         Ok(())
     }
 }

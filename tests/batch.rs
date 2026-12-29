@@ -78,11 +78,21 @@ fn cli_finds_and_reuses_literal_names() -> Result<()> {
         .collect::<Vec<_>>();
     ids.sort_unstable();
     assert_eq!(ids, [1, 2]);
+    for flags in [
+        &["--confidence", "1"][..],
+        &["--aggregate", "--confidence", "1"],
+    ] {
+        let filtered = p.run(&[&predict[..], flags].concat());
+        assert_eq!(filtered.trim(), "[]");
+    }
     fs::write(path, "  \n\n")?;
     for (flags, reason) in [
         (&["--classes", "names.txt"][..], "no class names"),
         (&["--max-detections", "1"], "use --top-k"),
         (&["--embeddings", "--top-k", "1"], "no labels to rank"),
+        (&["--embeddings", "--confidence", "0.5"], "no confidence"),
+        (&["--iou", "0.5"], "--iou requires detection"),
+        (&["--confidence", "1.1"], "between 0 and 1"),
         (&["--class", "noise"], "unknown class"),
         (&["--class", "Noise", "--class", "Noise"], "duplicate class"),
         (

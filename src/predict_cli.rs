@@ -57,23 +57,18 @@ pub struct PredictArgs {
     /// Keep the strongest N detections across each recording after suppression.
     #[arg(long, value_name = "N")]
     max_detections: Option<NonZeroUsize>,
-    /// Minimum probability for tags, active frames or detections.
-    #[arg(long, default_value_t = 0.25)]
-    confidence: f32,
+    /// Minimum probability to report. Defaults to 0 for classes and 0.25 for tags and events.
+    #[arg(long)]
+    confidence: Option<f32>,
     /// Export all class probabilities per window or segment frame as JSON.
     #[arg(long, conflicts_with_all = [
         "class", "classes", "embeddings", "patch_embeddings", "top_k", "aggregate",
         "confidence", "iou", "max_detections", "trim_overlap", "csv", "include_empty", "plot",
     ])]
     scores: bool,
-    /// Class-aware detection suppression threshold in time × frequency.
-    #[arg(
-        long,
-        default_value_t = 0.45,
-        hide_short_help = true,
-        help_heading = "Detections"
-    )]
-    iou: f32,
+    /// Suppress detections overlapping in time × frequency. Default IoU is 0.45.
+    #[arg(long, hide_short_help = true, help_heading = "Detections")]
+    iou: Option<f32>,
     /// Keep each detection in the window nearest its time center before suppression.
     #[arg(long, hide_short_help = true, help_heading = "Detections")]
     trim_overlap: bool,
@@ -167,10 +162,10 @@ impl PredictArgs {
                 }
             }
         }
-        let options = PredictOptions {
-            confidence: self.confidence,
-            iou: self.iou,
-        };
+        let mut options = PredictOptions::default();
+        if let Some(iou) = self.iou {
+            options.iou = iou;
+        }
         let names = match self.classes {
             Some(path) => {
                 let text = fs::read_to_string(&path)
@@ -199,6 +194,14 @@ impl PredictArgs {
         ensure!(
             !self.trim_overlap || task == ModelTask::Detect,
             "--trim-overlap requires detection output"
+        );
+        ensure!(
+            self.iou.is_none() || task == ModelTask::Detect,
+            "--iou requires detection output"
+        );
+        ensure!(
+            self.confidence.is_none() || task != ModelTask::Embeddings,
+            "embeddings have no confidence scores. Omit --confidence"
         );
         match task {
             ModelTask::Detect => ensure!(
@@ -252,6 +255,7 @@ impl PredictArgs {
             batch: self.batch.get(),
             stride: self.stride,
             top_k: self.top_k.map(NonZeroUsize::get),
+            confidence: self.confidence,
             aggregate: self.aggregate,
             rolling_floor: self.rolling_floor,
             max_detections: self.max_detections.map(NonZeroUsize::get),
@@ -361,7 +365,7 @@ impl PredictArgs {
                         table.write(std::path::absolute(&job.path)?, &prediction)?;
                     }
                     job.save_files(&prediction, info, format, self.include_empty)?;
-                    if self.json {
+                    let open = if self.json {
                         print_json(&job.path, folder, |out| {
                             if folder {
                                 serde_json::to_writer(out, &Payload(&prediction))?;
@@ -369,11 +373,13 @@ impl PredictArgs {
                                 serde_json::to_writer_pretty(out, &Payload(&prediction))?;
                             }
                             Ok(())
-                        })?;
+                        })?
                     } else if !self.quiet {
-                        show(&job.path, prediction);
-                    }
-                    Ok(())
+                        crate::stdout(|out| show(out, &job.path, prediction))?
+                    } else {
+                        true
+                    };
+                    Ok(open || table.is_some())
                 },
             )?;
             if let Some(table) = table {
@@ -392,13 +398,19 @@ fn visit_predictions<T>(
     jobs: &[Job],
     batch: usize,
     mut predict: impl FnMut(&[Job]) -> Result<Vec<Result<T>>>,
-    mut visit: impl FnMut(&Job, T) -> Result<()>,
+    mut visit: impl FnMut(&Job, T) -> Result<bool>,
 ) -> Result<()> {
     let mut failed = 0;
     for chunk in jobs.chunks(batch) {
         for (job, result) in chunk.iter().zip(predict(chunk)?) {
             match result {
-                Ok(prediction) => visit(job, prediction)?,
+                Ok(prediction) => {
+                    // A closed pipe ends a stream. Finish requested files even
+                    // when the consumer stops reading their console summaries.
+                    if !visit(job, prediction)? && job.output.is_none() && job.plot.is_none() {
+                        return Ok(());
+                    }
+                }
                 Err(error) => {
                     eprintln!("warning: skipping {} ({error:#})", job.path.display());
                     failed += 1;
@@ -445,21 +457,20 @@ fn output_key(path: &Path) -> Result<PathBuf> {
 fn print_json(
     source: &Path,
     folder: bool,
-    write: impl FnOnce(&mut dyn Write) -> Result<()>,
-) -> Result<()> {
-    let mut out = io::BufWriter::new(io::stdout().lock());
-    if folder {
-        out.write_all(br#"{"source":"#)?;
-        serde_json::to_writer(&mut out, source)?;
-        out.write_all(br#","prediction":"#)?;
-    }
-    write(&mut out)?;
-    if folder {
-        out.write_all(b"}")?;
-    }
-    writeln!(out)?;
-    out.flush()?;
-    Ok(())
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<bool> {
+    crate::stdout(|out| {
+        if folder {
+            out.write_all(br#"{"source":"#)?;
+            serde_json::to_writer(&mut *out, source)?;
+            out.write_all(br#","prediction":"#)?;
+        }
+        write(out)?;
+        if folder {
+            out.write_all(b"}")?;
+        }
+        writeln!(out)
+    })
 }
 
 // Keep the CLI's untagged JSON while allowing large spatial embeddings to
@@ -512,37 +523,40 @@ pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     })
 }
 
-fn show(path: &Path, prediction: Prediction) {
-    println!("{}", path.display());
+fn show(out: &mut dyn Write, path: &Path, prediction: Prediction) -> io::Result<()> {
+    writeln!(out, "{}", path.display())?;
     if prediction.is_empty() {
-        println!("  No results");
+        writeln!(out, "  No results")?;
     }
     match prediction {
         Prediction::Classifications(items) | Prediction::Tags(items) => {
             for p in items {
-                println!(
+                writeln!(
+                    out,
                     "  {:8.3}–{:.3} s  {:6.2}%  {}",
                     p.start_time,
                     p.end_time,
                     100. * p.confidence,
                     p.class_name
-                );
+                )?;
             }
         }
         Prediction::Segments(items) => {
             for p in items {
-                println!(
+                writeln!(
+                    out,
                     "  {:8.3}–{:.3} s  {:6.2}%  {}",
                     p.start_time,
                     p.end_time,
                     100. * p.confidence,
                     p.class_name
-                );
+                )?;
             }
         }
         Prediction::Detections(items) => {
             for p in items {
-                println!(
+                writeln!(
+                    out,
                     "  {:8.3}–{:.3} s  {:.1}–{:.1} Hz  {:6.2}%  {}",
                     p.start_time,
                     p.end_time,
@@ -550,14 +564,20 @@ fn show(path: &Path, prediction: Prediction) {
                     p.high_freq,
                     100. * p.confidence,
                     p.class_name
-                );
+                )?;
             }
         }
-        Prediction::Embeddings(e) => show_embeddings(e.windows.len(), e.audio_embedding.len()),
+        Prediction::Embeddings(e) => {
+            show_embeddings(out, e.windows.len(), e.audio_embedding.len())?
+        }
     }
+    Ok(())
 }
 
-fn show_embeddings(count: usize, dimension: usize) {
+fn show_embeddings(out: &mut dyn Write, count: usize, dimension: usize) -> io::Result<()> {
     let plural = if count == 1 { "" } else { "s" };
-    println!("  {count} window{plural}, {dimension}-dimensional embedding");
+    writeln!(
+        out,
+        "  {count} window{plural}, {dimension}-dimensional embedding"
+    )
 }

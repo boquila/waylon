@@ -50,15 +50,18 @@ pub(super) fn scores(
         },
         |job, row| {
             let count = row.count;
-            row.finish(job, folder, json, None)?;
+            let open = row.finish(job, folder, json, None)?;
             if !quiet && !json {
-                println!(
-                    "{}  {count} rows × {} classes",
-                    job.path.display(),
-                    names.len()
-                );
+                return crate::stdout(|out| {
+                    writeln!(
+                        out,
+                        "{}  {count} rows × {} classes",
+                        job.path.display(),
+                        names.len()
+                    )
+                });
             }
-            Ok(())
+            Ok(open)
         },
     )
 }
@@ -115,12 +118,14 @@ pub(super) fn embeddings(
             for value in &mut sum {
                 *value /= count as f32;
             }
-            row.finish(job, folder, json, Some(&sum))?;
+            let open = row.finish(job, folder, json, Some(&sum))?;
             if !quiet && !json {
-                println!("{}", job.path.display());
-                show_embeddings(count, sum.len());
+                return crate::stdout(|out| {
+                    writeln!(out, "{}", job.path.display())?;
+                    show_embeddings(out, count, sum.len())
+                });
             }
-            Ok(())
+            Ok(open)
         },
     )
 }
@@ -167,7 +172,13 @@ impl Windows {
         Ok(())
     }
 
-    fn finish(self, job: &Job, folder: bool, json: bool, embedding: Option<&[f32]>) -> Result<()> {
+    fn finish(
+        self,
+        job: &Job,
+        folder: bool,
+        json: bool,
+        embedding: Option<&[f32]>,
+    ) -> Result<bool> {
         if let Some(mut writer) = self.output {
             writer.write_all(b"]")?;
             if let Some(mean) = embedding {
@@ -184,12 +195,12 @@ impl Windows {
                 // The shared stdout formatter supplies its own newline.
                 let bytes = file.stream_position()? - 1;
                 file.rewind()?;
-                print_json(&job.path, folder, |out| {
+                return print_json(&job.path, folder, |out| {
                     io::copy(&mut file.take(bytes), out)?;
                     Ok(())
-                })?;
+                });
             }
         }
-        Ok(())
+        Ok(true)
     }
 }

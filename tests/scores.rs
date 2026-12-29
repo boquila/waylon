@@ -43,6 +43,82 @@ struct Row {
 }
 
 #[test]
+fn closed_stdout_ends_streams_but_preserves_files_and_errors() -> Result<()> {
+    let (p, _) = fixture(ModelTask::Classify)?;
+    let closed = |args: &[&str]| -> std::io::Result<std::process::Output> {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(p.path())
+            .env("RAYON_NUM_THREADS", "2")
+            .args(args)
+            .stdout(writer)
+            .output()
+    };
+    for args in [
+        &["models", "--json"][..],
+        &["info", "--model", "model.bpk", "--classes"],
+        &["data", "inspect", "--path", "demo"],
+        &[
+            "search",
+            "--model",
+            "model.bpk",
+            "--query",
+            CLIP,
+            "--source",
+            CLIP,
+            "--json",
+        ],
+    ] {
+        let output = closed(args)?;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    // The second file should only be needed when writing output files.
+    let root = p.path();
+    fs::create_dir(root.join("audio"))?;
+    fs::copy(root.join(CLIP), root.join("audio/a.wav"))?;
+    fs::write(root.join("audio/b.wav"), b"broken")?;
+    let predict = ["predict", "--model", "model.bpk", "--source", "audio"];
+    for flags in [&[][..], &["--json"], &["--scores"], &["--embeddings"]] {
+        let output = closed(&[&predict[..], flags].concat())?;
+        assert!(
+            output.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+    }
+    let csv = [&predict[..], &["--csv", "rows.csv"]].concat();
+    assert!(!closed(&csv)?.status.success());
+    assert!(!root.join("rows.csv").exists());
+    fs::copy(root.join(CLIP), root.join("audio/b.wav"))?;
+    assert!(closed(&csv)?.status.success());
+    let rows = fs::read_to_string(root.join("rows.csv"))?;
+    assert!(rows.contains("a.wav") && rows.contains("b.wav"));
+    let scores = [&predict[..], &["--scores", "--json", "-o", "out"]].concat();
+    assert!(closed(&scores)?.status.success());
+    assert!(root.join("out/b.wav.json").exists());
+    fs::write(root.join(CLIP), b"broken")?;
+    let check = closed(&[
+        "data",
+        "inspect",
+        "--path",
+        "demo",
+        "--verify-audio",
+        "--check",
+    ])?;
+    assert!(!check.status.success());
+    assert!(String::from_utf8_lossy(&check.stderr).contains("dataset check failed"));
+    Ok(())
+}
+
+#[test]
 fn all_scores_match_the_api_in_artifact_order_including_stitched_frames() -> Result<()> {
     for task in [ModelTask::Classify, ModelTask::Tag, ModelTask::Segment] {
         let (p, model) = fixture(task)?;

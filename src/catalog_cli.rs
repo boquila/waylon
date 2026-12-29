@@ -20,13 +20,16 @@ pub fn classes(names: &[String], filter: &str, json: bool) -> Result<()> {
         })
         .collect();
     if json {
-        println!("{}", serde_json::to_string_pretty(&matches)?);
+        crate::print_pretty_json(&matches)?;
     } else if matches.is_empty() {
         eprintln!("No matching classes.");
     } else {
-        for class in matches {
-            println!("{}", class.class_name);
-        }
+        crate::stdout(|out| {
+            for class in matches {
+                writeln!(out, "{}", class.class_name)?;
+            }
+            Ok(())
+        })?;
     }
     Ok(())
 }
@@ -75,51 +78,61 @@ pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: b
         .collect();
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&entries)?);
-        return Ok(());
+        return crate::print_pretty_json(&entries);
     }
-    if entries.is_empty() {
-        println!("No matching models. Run 'waylon models' to see every architecture.");
-        return Ok(());
-    }
-    let tasks = if downloads {
-        "Download tasks (default first)"
-    } else {
-        "Training tasks"
-    };
-    println!(
-        "{:<20} {:>7} {:>7} {:>10}   {tasks}",
-        "Architecture", "Seconds", "Hz", "Input"
-    );
-    for entry in &entries {
-        let [bins, frames] = entry.input_size;
-        let size = format!("{bins}×{frames}");
-        let name = format!(
-            "{}{}",
-            entry.architecture,
-            if entry.pretrained { "*" } else { "" }
-        );
-        let tasks = entry
-            .tasks
-            .iter()
-            .map(|t| t.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        println!(
-            "{name:<20} {:>7} {:>7} {size:>10}   {tasks}",
-            entry.window_size, entry.sample_rate
-        );
-    }
-    if entries.iter().any(|e| e.pretrained) {
-        if downloads {
-            let flag = task.map(|t| format!(" --task {t}")).unwrap_or_default();
-            println!(
-                "\n* Download with 'waylon pack-weights --architecture <name> --pretrained{flag}'"
+    crate::stdout(|out| {
+        if entries.is_empty() {
+            return writeln!(
+                out,
+                "No matching models. Run 'waylon models' to see every architecture."
             );
-        } else {
-            println!("\n* See 'waylon models --pretrained' for downloadable tasks.");
         }
-    }
+        let tasks = if downloads {
+            "Download tasks (default first)"
+        } else {
+            "Training tasks"
+        };
+        writeln!(
+            out,
+            "{:<20} {:>7} {:>7} {:>10}   {tasks}",
+            "Architecture", "Seconds", "Hz", "Input"
+        )?;
+        for entry in &entries {
+            let [bins, frames] = entry.input_size;
+            let size = format!("{bins}×{frames}");
+            let name = format!(
+                "{}{}",
+                entry.architecture,
+                if entry.pretrained { "*" } else { "" }
+            );
+            let tasks = entry
+                .tasks
+                .iter()
+                .map(|t| t.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(
+                out,
+                "{name:<20} {:>7} {:>7} {size:>10}   {tasks}",
+                entry.window_size, entry.sample_rate
+            )?;
+        }
+        if entries.iter().any(|e| e.pretrained) {
+            if downloads {
+                let flag = task.map(|t| format!(" --task {t}")).unwrap_or_default();
+                writeln!(
+                    out,
+                    "\n* Download with 'waylon pack-weights --architecture <name> --pretrained{flag}'"
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "\n* See 'waylon models --pretrained' for downloadable tasks."
+                )?;
+            }
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -132,9 +145,9 @@ pub fn check_gpu(json: bool) -> Result<()> {
         .try_into_vec_as::<f32>()?;
     anyhow::ensure!(result == [4., 9.], "incorrect WGPU computation");
     if json {
-        println!("{}", serde_json::to_string_pretty(&info)?);
+        crate::print_pretty_json(&info)?;
     } else {
-        println!("WGPU ready · {info}");
+        crate::stdout(|out| writeln!(out, "WGPU ready · {info}"))?;
     }
     Ok(())
 }

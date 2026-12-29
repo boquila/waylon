@@ -65,6 +65,10 @@ pub struct WindowOptions {
     /// Class results per window. Defaults to five for classification and
     /// all tags above the confidence threshold for multi-label models.
     pub top_k: Option<usize>,
+    /// Minimum score to report. Defaults to zero for classification and
+    /// the predictor's confidence threshold for tags, events and segments.
+    /// Does not filter raw probabilities returned by [`Predictor::visit_scores`].
+    pub confidence: Option<f32>,
     /// Rank once per recording. Average class scores by window duration or
     /// take the maximum tag scores before applying class and result limits.
     pub aggregate: bool,
@@ -87,6 +91,7 @@ impl Default for WindowOptions {
             batch: 1,
             stride: None,
             top_k: None,
+            confidence: None,
             aggregate: false,
             rolling_floor: false,
             max_detections: None,
@@ -523,6 +528,10 @@ impl Predictor {
             !options.aggregate || matches!(mode, ModelTask::Classify | ModelTask::Tag),
             "aggregation requires classification or tagging scores"
         );
+        ensure!(
+            options.confidence.is_none() || mode != ModelTask::Embeddings,
+            "embeddings have no confidence scores"
+        );
         if mode == ModelTask::Segment {
             return self.infer_segments(sources, options, read_mode);
         }
@@ -539,13 +548,7 @@ impl Predictor {
                         if options.aggregate {
                             output.scores.add(mode, span.start, span.end, row, None);
                         } else {
-                            self.rank(
-                                &mut output.classes,
-                                row,
-                                options.top_k,
-                                span.start,
-                                span.end,
-                            );
+                            self.rank(&mut output.classes, row, options, span.start, span.end);
                         }
                     }
                 }
@@ -560,7 +563,7 @@ impl Predictor {
                             map,
                             [h, w],
                             &self.spec,
-                            self.options.confidence,
+                            options.confidence.unwrap_or(self.options.confidence),
                             self.report_classes.as_deref(),
                         );
                         recordings[span.recording].detect(
@@ -588,7 +591,7 @@ impl Predictor {
                 self.rank(
                     &mut recording.classes,
                     &scores,
-                    options.top_k,
+                    options,
                     0.,
                     info.duration() as f32,
                 );
@@ -604,13 +607,18 @@ impl Predictor {
         &self,
         out: &mut Vec<Classification>,
         row: &[f32],
-        top_k: Option<usize>,
+        options: WindowOptions,
         start: f32,
         end: f32,
     ) {
         let tagging = self.task() == ModelTask::Tag;
-        let limit = top_k.unwrap_or(if tagging { usize::MAX } else { 5 });
-        let threshold = if tagging { self.options.confidence } else { 0. };
+        let limit = options
+            .top_k
+            .unwrap_or(if tagging { usize::MAX } else { 5 });
+        let threshold =
+            options
+                .confidence
+                .unwrap_or(if tagging { self.options.confidence } else { 0. });
         for class_id in postprocess::ranked(row, limit, threshold, self.report_classes.as_deref()) {
             out.push(Classification {
                 class_id,
@@ -934,6 +942,12 @@ impl Predictor {
     }
 
     pub(crate) fn window_stride(&self, options: WindowOptions) -> Result<usize> {
+        ensure!(
+            options
+                .confidence
+                .is_none_or(|value| (0.0..=1.0).contains(&value)),
+            "confidence threshold must be between 0 and 1"
+        );
         ensure!(
             options.batch > 0 && options.top_k != Some(0) && options.max_detections != Some(0),
             "batch size, top-k and max-detections must be positive"
