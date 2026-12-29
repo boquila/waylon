@@ -63,13 +63,7 @@ impl Audio {
 
     /// Check raw sample data, including buffers modified by the caller.
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.sample_rate > 0, "sample rate must be positive");
-        ensure!(!self.samples.is_empty(), "audio has no samples");
-        ensure!(
-            self.samples.iter().all(|x| x.is_finite()),
-            "audio contains a non-finite sample"
-        );
-        Ok(())
+        validate_mono(&self.samples, self.sample_rate)
     }
 
     /// Decode the first supported audio track of a recording.
@@ -122,15 +116,30 @@ impl Audio {
     /// Only the last window may need right padding. The iterator stops as soon as
     /// the last real sample is covered, including when windows overlap.
     pub fn windows(&self, window_samples: usize, stride_samples: usize) -> Result<Windows<'_>> {
+        Windows::new(&self.samples, window_samples, stride_samples)
+    }
+}
+
+fn validate_mono(samples: &[f32], sample_rate: u32) -> Result<()> {
+    ensure!(sample_rate > 0, "sample rate must be positive");
+    ensure!(!samples.is_empty(), "audio has no samples");
+    ensure!(
+        samples.iter().all(|x| x.is_finite()),
+        "audio contains a non-finite sample"
+    );
+    Ok(())
+}
+
+impl<'a> Windows<'a> {
+    fn new(samples: &'a [f32], window_samples: usize, stride_samples: usize) -> Result<Self> {
         validate_window(window_samples, stride_samples)?;
-        ensure!(!self.samples.is_empty(), "audio has no samples");
+        ensure!(!samples.is_empty(), "audio has no samples");
         Ok(Windows {
-            samples: &self.samples,
+            samples,
             window_samples,
             stride_samples,
             next: 0,
-            remaining: 1 + self
-                .samples
+            remaining: 1 + samples
                 .len()
                 .saturating_sub(window_samples)
                 .div_ceil(stride_samples),
@@ -211,10 +220,26 @@ pub enum AudioSource<'a> {
     Path(Cow<'a, Path>),
     Audio(Cow<'a, Audio>),
     Encoded(Cow<'a, [u8]>),
+    /// Borrowed, decoded mono PCM and sample rate in Hz.
+    Samples(&'a [f32], u32),
 }
 
 impl<'a> AudioSource<'a> {
-    /// Decode once. Borrowed PCM stays borrowed.
+    /// Borrow a mono buffer for inference without copying the recording.
+    /// A pair of samples and sample rate works anywhere a path does.
+    ///
+    /// ```no_run
+    /// # fn predict(samples: &[f32]) -> waylon::Result<()> {
+    /// let model = waylon::Model::new("model.bpk")?;
+    /// let prediction = model.inference((samples, 16_000))?;
+    /// # Ok(()) }
+    /// ```
+    pub fn mono(samples: &'a [f32], sample_rate: u32) -> Self {
+        Self::Samples(samples, sample_rate)
+    }
+
+    /// Decode once. A borrowed [`Audio`] stays borrowed. Use
+    /// [`Self::visit_windows`] for zero-copy access to full PCM windows.
     pub fn decode(self) -> Result<Cow<'a, Audio>> {
         match self {
             Self::Audio(audio) => {
@@ -223,6 +248,21 @@ impl<'a> AudioSource<'a> {
             }
             other => Ok(Cow::Owned(other.collect_pcm(None)?)),
         }
+    }
+}
+
+impl<'a, S: AsRef<[f32]> + ?Sized> From<(&'a S, u32)> for AudioSource<'a> {
+    fn from((samples, rate): (&'a S, u32)) -> Self {
+        Self::mono(samples.as_ref(), rate)
+    }
+}
+
+impl From<(Vec<f32>, u32)> for AudioSource<'static> {
+    fn from((samples, sample_rate): (Vec<f32>, u32)) -> Self {
+        Self::from(Audio {
+            samples,
+            sample_rate,
+        })
     }
 }
 

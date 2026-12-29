@@ -22,7 +22,7 @@ cargo run --release --example train
 cargo run --release --example search -- --model target/waylon-example/train/exports/best.bpk --query target/waylon-example/clips/val/low/000.wav --source target/waylon-example/train/sequence.wav --top-k 3
 ```
 
-Stream long files with `visit_scores` or `visit_embeddings`. Browse the API with `cargo doc --open --no-deps`.
+Pass mono PCM with `model.inference((samples, 16_000))?`. Stream long files with `visit_scores` or `visit_embeddings`.
 
 ## ONNX
 

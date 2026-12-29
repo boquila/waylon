@@ -17,6 +17,8 @@ pub const CHANNELS: usize = 1024;
 pub(super) const STAGES: [(usize, usize); 5] =
     [(64, 1), (128, 2), (256, 2), (512, 6), (CHANNELS, 2)];
 
+super::fold::layers!(MobileNetV1 => layers);
+
 #[derive(Module, Debug)]
 pub struct MobileNetV1 {
     layers: Vec<ConvNorm>,

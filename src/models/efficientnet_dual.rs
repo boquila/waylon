@@ -26,6 +26,9 @@ pub(super) const STAGES: [(usize, usize, usize, usize); 4] = [
     (192, 1536, 4, 48),
 ];
 
+super::fold::layers!(Block => expand, depthwise);
+super::fold::layers!(EfficientNetDual => stem, blocks, top);
+
 fn norm(width: usize, momentum: f64) -> BatchNormConfig {
     // Burn weights the current batch, Keras weights the previous estimate.
     BatchNormConfig::new(width)

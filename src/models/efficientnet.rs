@@ -72,6 +72,15 @@ pub(super) struct ConvNorm {
     pub(super) bn: BatchNorm,
 }
 
+impl super::fold::Fold for ConvNorm {
+    fn fold(&mut self) {
+        super::fold::fold_conv(&mut self.conv, &self.bn);
+    }
+}
+
+super::fold::layers!(MbConv => expand, depthwise, project);
+super::fold::layers!(EfficientNet => stem, blocks, top);
+
 impl ConvNorm {
     pub(super) fn new(config: Conv2dConfig, device: &Device) -> Self {
         let out = config.channels[1];
@@ -90,7 +99,7 @@ impl ConvNorm {
     }
 
     pub(super) fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        super::batch_norm(&self.bn, self.conv.forward(x))
+        super::fold::forward(&self.conv, &self.bn, x)
     }
 }
 

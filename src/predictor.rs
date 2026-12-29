@@ -132,14 +132,14 @@ impl Predictor {
         checkpoint: impl Into<PathBuf>,
         options: PredictOptions,
     ) -> Result<Self> {
-        Self::with_options_on_device(checkpoint, crate::default_wgpu_device().0, options)
+        Self::with_options_on_device(checkpoint, crate::try_wgpu_device()?.0, options)
     }
 
     /// Validate model metadata and initialize the default WGPU device.
     #[cfg(feature = "gpu")]
     pub fn prepare_gpu(checkpoint: impl AsRef<Path>) -> Result<String> {
         ModelSpec::from_burnpack(checkpoint)?;
-        Ok(crate::default_wgpu_device().1)
+        Ok(crate::try_wgpu_device()?.1.to_string())
     }
     pub fn with_options_on_device(
         checkpoint: impl Into<PathBuf>,
@@ -214,6 +214,25 @@ impl Predictor {
         options: PredictOptions,
         device: Device,
     ) -> Result<Self> {
+        let mut predictor = Self::raw(spec, net, options, device)?;
+        predictor.net.prepare_for_inference();
+        Ok(predictor)
+    }
+
+    /// Keep the original module structure when exporting named tensors.
+    #[cfg(feature = "onnx")]
+    pub(crate) fn for_export(path: &Path) -> Result<Self> {
+        let device = Device::flex();
+        let (spec, net) = artifact::load(path, &device)?;
+        Self::raw(spec, net, PredictOptions::default(), device)
+    }
+
+    fn raw(
+        spec: ModelSpec,
+        net: AudioNet,
+        options: PredictOptions,
+        device: Device,
+    ) -> Result<Self> {
         ensure!(
             !device.is_autodiff(),
             "prediction requires an inference device"
@@ -237,12 +256,13 @@ impl Predictor {
     }
     /// Share the loaded tensors while changing postprocessing thresholds.
     pub fn with_thresholds(&self, options: PredictOptions) -> Result<Self> {
-        Self::from_parts(
-            self.spec.clone(),
-            self.net.clone(),
-            options,
-            self.device.clone(),
-        )
+        Ok(Self {
+            spec: self.spec.clone(),
+            frontend: self.frontend.clone(),
+            net: self.net.clone(),
+            options: options.validate()?,
+            device: self.device.clone(),
+        })
     }
     pub fn task(&self) -> ModelTask {
         self.spec.task
@@ -641,12 +661,14 @@ impl Predictor {
         crate::audio::validate_window(cfg.window_samples(), stride)?;
         let [f, t] = self.input_size();
         let mut spans = Vec::new();
-        let mut features = Vec::new();
-        let mut flush = |spans: &mut Vec<Span>, features: &mut Vec<f32>| -> Result<()> {
+        let mut features = crate::features::FeatureBatch::new(&self.frontend, options.batch);
+        let mut flush = |spans: &mut Vec<Span>,
+                         features: &mut crate::features::FeatureBatch<'_>|
+         -> Result<()> {
             let count = spans.len();
             if count != 0 {
                 let x = Tensor::from_data(
-                    TensorData::new(std::mem::take(features), [count, 1, f, t]),
+                    TensorData::new(features.take()?, [count, 1, f, t]),
                     &self.device,
                 );
                 action(spans, x)?;
@@ -659,8 +681,7 @@ impl Predictor {
         for (recording, source) in sources.enumerate() {
             let info =
                 source.visit_windows(cfg.sample_rate, cfg.window_samples(), stride, |window| {
-                    features.try_reserve(f * t)?;
-                    features.extend(self.frontend.extract(window.samples)?);
+                    features.push(window.samples)?;
                     spans.push(Span {
                         recording,
                         start: window.start_time,

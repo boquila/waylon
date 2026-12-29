@@ -12,9 +12,12 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 mod ast;
+mod batch;
 mod denoise;
 mod dual;
 mod v2;
+
+pub(crate) use batch::FeatureBatch;
 
 /// Spacing and shape of analysis filters.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -573,21 +576,35 @@ impl Frontend {
     /// Extract frequency-major `[n_bins, frames]` features from one mono model
     /// window at `config.sample_rate`. Short inputs are right-padded with silence.
     pub fn extract(&self, window: &[f32]) -> Result<Vec<f32>> {
-        let config = &self.config;
-        let samples = config.window_samples();
-        ensure!(window.len() <= samples, "audio exceeds one model window");
+        ensure!(
+            window.len() <= self.config.window_samples(),
+            "audio exceeds one model window"
+        );
         ensure!(
             window.iter().all(|v| v.is_finite()),
             "non-finite sample in model input"
         );
+        self.transform_window(self.pad(window))
+    }
+
+    fn pad(&self, window: &[f32]) -> Vec<f32> {
+        let config = &self.config;
+        let samples = config.window_samples();
         let [left, right] = config.padding();
         let mut padded = vec![0.0; left + samples + right];
         padded[left..left + window.len()].copy_from_slice(window);
+        padded
+    }
+
+    fn transform_window(&self, mut padded: Vec<f32>) -> Result<Vec<f32>> {
+        let config = &self.config;
         let fft = match &self.transform {
             Transform::Single(fft) => fft,
             Transform::Dual(plan) => return plan.extract(&self.primary, padded),
         };
         if config.framing == Framing::Reflect {
+            let samples = config.window_samples();
+            let [left, _] = config.padding();
             for i in 1..=left {
                 padded[left - i] = padded[left + i];
                 padded[left + samples - 1 + i] = padded[left + samples - 1 - i];

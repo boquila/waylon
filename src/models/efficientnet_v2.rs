@@ -27,6 +27,9 @@ pub(super) const FUSED: [(usize, usize, usize); 3] = [(24, 2, 1), (48, 4, 4), (6
 pub(super) const STAGES: [(usize, usize, usize, usize); 3] =
     [(128, 6, 4, 2), (160, 9, 6, 1), (256, 15, 6, 2)];
 
+super::fold::layers!(FusedBlock => spatial, project);
+super::fold::layers!(EfficientNetV2 => stem, fused, blocks, top);
+
 fn conv3(input: usize, output: usize, stride: usize, device: &Device) -> ConvNorm {
     let cfg = Conv2dConfig::new([input, output], [3, 3])
         .with_stride([stride; 2])

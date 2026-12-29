@@ -18,6 +18,17 @@ pub(super) struct ConvBn {
     norm: BatchNorm,
 }
 
+impl super::fold::Fold for ConvBn {
+    fn fold(&mut self) {
+        super::fold::fold_conv(&mut self.conv, &self.norm);
+    }
+}
+
+super::fold::layers!(Residual => first, second);
+super::fold::layers!(Stage => depthwise, project, residual);
+super::fold::layers!(Compact => stages);
+super::fold::layers!(Detector => up_mid, up_fine, refine);
+
 impl ConvBn {
     pub(super) fn new(
         input: usize,
@@ -37,7 +48,7 @@ impl ConvBn {
     }
 
     fn linear(&self, x: Tensor<4>) -> Tensor<4> {
-        super::batch_norm(&self.norm, self.conv.forward(x))
+        super::fold::forward(&self.conv, &self.norm, x)
     }
 
     pub(super) fn forward(&self, x: Tensor<4>) -> Tensor<4> {

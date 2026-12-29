@@ -7,6 +7,7 @@ mod compact;
 pub mod efficientnet;
 pub mod efficientnet_dual;
 pub mod efficientnet_v2;
+mod fold;
 pub mod mobilenet;
 pub mod net2d;
 #[cfg(feature = "training")]

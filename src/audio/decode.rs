@@ -22,6 +22,10 @@ impl AudioSource<'_> {
         mut emit: impl FnMut(&[f32], u32) -> Result<()>,
     ) -> Result<()> {
         match self {
+            Self::Samples(samples, rate) => {
+                super::validate_mono(samples, rate)?;
+                emit(samples, rate)
+            }
             Self::Audio(audio) => {
                 audio.validate()?;
                 emit(&audio.samples, audio.sample_rate)

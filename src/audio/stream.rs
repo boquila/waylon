@@ -3,7 +3,7 @@
 use anyhow::{Context, ensure};
 use rubato::{FftFixedInOut, Resampler};
 
-use super::{Audio, AudioSource, Result, validate_window};
+use super::{Audio, AudioSource, Result, Windows, validate_mono, validate_window};
 
 /// Counts from actual decoded frames, including a resampler's trimmed tail.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -107,18 +107,22 @@ impl AudioSource<'_> {
         stride_samples: usize,
         mut visit: impl FnMut(StreamWindow<'_>) -> Result<()>,
     ) -> Result<AudioInfo> {
-        validate_window(window_samples, stride_samples)?;
-        if let Self::Audio(audio) = &self
-            && audio.sample_rate == sample_rate
-        {
-            audio.validate()?;
+        let pcm = match &self {
+            Self::Audio(audio) if audio.sample_rate == sample_rate => {
+                Some(audio.samples.as_slice())
+            }
+            Self::Samples(samples, rate) if *rate == sample_rate => Some(*samples),
+            _ => None,
+        };
+        if let Some(samples) = pcm {
+            validate_mono(samples, sample_rate)?;
             let info = AudioInfo {
                 sample_rate,
                 source_rate: sample_rate,
-                samples: audio.samples.len(),
-                source_samples: audio.samples.len(),
+                samples: samples.len(),
+                source_samples: samples.len(),
             };
-            for w in audio.windows(window_samples, stride_samples)? {
+            for w in Windows::new(samples, window_samples, stride_samples)? {
                 visit(StreamWindow::new(
                     &w.samples,
                     w.start_sample,
@@ -129,6 +133,7 @@ impl AudioSource<'_> {
             return Ok(info);
         }
 
+        validate_window(window_samples, stride_samples)?;
         let mut buffer = Vec::new();
         let mut offset = 0;
         let mut start = 0;
@@ -216,12 +221,14 @@ impl AudioSource<'_> {
                 c.input.resize(c.frames, 0.0);
                 info.emit(c.process(length - info.samples)?, &mut visit)?;
             }
+            c.recycle();
         }
         Ok(info)
     }
 }
 
 struct Converter {
+    rates: (usize, usize),
     resampler: FftFixedInOut<f32>,
     frames: usize,
     delay: usize,
@@ -229,8 +236,22 @@ struct Converter {
     output: Vec<Vec<f32>>,
 }
 
+// Short clips often cost more to plan than to resample. Keep one small plan
+// per decoding thread. Take it out of the slot while visiting user callbacks
+// so nested decoders can use a separate filter state.
+thread_local! {
+    static LAST_CONVERTER: std::cell::Cell<Option<Converter>> = const { std::cell::Cell::new(None) };
+}
+
 impl Converter {
     fn new(source: usize, target: usize) -> Result<Self> {
+        let rates = (source, target);
+        if let Some(mut cached) = LAST_CONVERTER.take().filter(|c| c.rates == rates) {
+            cached.resampler.reset();
+            cached.delay = cached.resampler.output_delay();
+            cached.input.clear();
+            return Ok(cached);
+        }
         // At least 512 samples at the lower rate. Rubato rounds this up to
         // whole periods of the rational ratio. Bound the scratch space even
         // if a damaged header reports an extreme sample rate.
@@ -243,12 +264,19 @@ impl Converter {
         let resampler = FftFixedInOut::<f32>::new(source, target, block, 1)?;
         let frames = resampler.input_frames_next();
         Ok(Self {
+            rates,
             frames,
             delay: resampler.output_delay(),
             input: Vec::with_capacity(frames),
             output: resampler.output_buffer_allocate(true),
             resampler,
         })
+    }
+
+    fn recycle(self) {
+        if self.frames.max(self.resampler.output_frames_max()) <= 4096 {
+            LAST_CONVERTER.set(Some(self));
+        }
     }
 
     fn process(&mut self, remaining: usize) -> Result<&[f32]> {

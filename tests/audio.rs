@@ -184,6 +184,7 @@ fn streamed_windows_match_whole_recordings_and_preserve_original_times() -> Resu
             AudioSource::from(&encoded),
             AudioSource::from(encoded.clone()),
             AudioSource::from(&audio),
+            AudioSource::from((&audio.samples, input)),
         ] {
             let mut eager = expected.windows(size, stride)?;
             let info = source.visit_windows(output, size, stride, |w| {
@@ -202,6 +203,58 @@ fn streamed_windows_match_whole_recordings_and_preserve_original_times() -> Resu
             assert_eq!(info.sample_rate, output);
             assert_eq!(info.samples, expected.samples.len());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn resampling_sessions_do_not_share_filter_history() -> Result<()> {
+    let loud = Audio::new(vec![1.; 900], 44_100)?;
+    let silent = Audio::new(vec![0.; 900], 44_100)?;
+    let original = loud.resample(16_000)?;
+    let mut again = Vec::new();
+    AudioSource::from(&loud).visit_samples(16_000, |chunk| {
+        let inner = silent.resample(16_000)?;
+        assert!(inner.samples.iter().all(|&sample| sample == 0.));
+        again.extend_from_slice(chunk);
+        Ok(())
+    })?;
+    assert_eq!(again, original.samples);
+    assert!(
+        silent
+            .resample(16_000)?
+            .samples
+            .into_iter()
+            .all(|s| s == 0.)
+    );
+    assert_eq!(loud.resample(16_000)?, original);
+    Ok(())
+}
+
+#[test]
+fn borrowed_pcm_uses_the_original_storage_and_validates_before_delivery() -> Result<()> {
+    let pcm = [0.1, 0.2, 0.3, 0.4];
+    let mut count = 0;
+    AudioSource::from((&pcm, 16000)).visit_windows(16000, 2, 2, |window| {
+        assert_eq!(window.samples.as_ptr(), pcm[count..].as_ptr());
+        count += 2;
+        Ok(())
+    })?;
+    assert_eq!(count, pcm.len());
+    let decoded = AudioSource::mono(&pcm, 16000).decode()?;
+    assert_eq!(decoded, AudioSource::from((pcm.to_vec(), 16000)).decode()?);
+    for (samples, rate) in [
+        (&[][..], 16000),
+        (&pcm[..], 0),
+        (&[0., f32::NAN][..], 16000),
+    ] {
+        let source = AudioSource::from((samples, rate));
+        assert!(
+            source
+                .visit_windows(rate, 1, 1, |_| panic!("invalid PCM delivered"))
+                .is_err()
+        );
+        assert!(AudioSource::mono(samples, rate).inspect().is_err());
     }
     Ok(())
 }
