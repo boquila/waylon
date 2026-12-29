@@ -13,7 +13,7 @@ sounds/
 ```
 
 ```console
-waylon data inspect --path sounds --verify-audio --check
+waylon data inspect --path sounds --check-duplicates --check
 waylon train --architecture tiny-cnn --data sounds --epochs 30
 ```
 

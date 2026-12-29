@@ -180,7 +180,7 @@ impl AudioSource<'_> {
         })
     }
 
-    fn stream(
+    pub(crate) fn stream(
         self,
         target: Option<u32>,
         mut visit: impl FnMut(&[f32], AudioInfo) -> Result<()>,

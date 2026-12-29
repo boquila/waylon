@@ -39,7 +39,10 @@ struct Inspection {
     /// Decode sources, check event bounds, and report duration and sample rates.
     #[arg(long, help_heading = "Inspection options")]
     verify_audio: bool,
-    /// Fail if inspection finds invalid recordings or shared files/groups.
+    /// Also find exact copies across splits by decoded mono samples and rate. Implies --verify-audio.
+    #[arg(long, help_heading = "Inspection options")]
+    check_duplicates: bool,
+    /// Fail if inspection finds invalid recordings or split leaks.
     #[arg(long, help_heading = "Inspection options")]
     check: bool,
     /// Parallel readers. Defaults to available cores capped at four.
@@ -147,18 +150,24 @@ pub fn run(args: DataArgs) -> Result<()> {
     let base = args.inspection;
     ensure!(
         matches!(command, DataCommand::Inspect { .. })
-            || (!base.verify_audio && !base.check && base.workers.is_none()),
-        "--verify-audio, --check and --workers apply to inspection only"
+            || (!base.verify_audio
+                && !base.check_duplicates
+                && !base.check
+                && base.workers.is_none()),
+        "--verify-audio, --check-duplicates, --check and --workers apply to inspection only"
     );
     match command {
         DataCommand::Inspect { source, inspection } => {
-            let report = dataset::inspect(
+            let report = dataset::inspect_with_options(
                 path(source)?,
-                base.verify_audio || inspection.verify_audio,
-                inspection
-                    .workers
-                    .or(base.workers)
-                    .unwrap_or_else(dataset::default_workers),
+                dataset::InspectOptions {
+                    verify_audio: base.verify_audio || inspection.verify_audio,
+                    check_duplicates: base.check_duplicates || inspection.check_duplicates,
+                    workers: inspection
+                        .workers
+                        .or(base.workers)
+                        .unwrap_or_else(dataset::default_workers),
+                },
             )?;
             if args.json {
                 crate::print_pretty_json(&report)?;

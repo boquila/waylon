@@ -3,7 +3,9 @@ use std::{fs, path::Path, process::Command};
 use tempfile::tempdir;
 use waylon::{
     Audio, AudioConfig, AudioSource, ModelTask, Result,
-    dataset::{Dataset, SplitOptions, convert, demo, inspect, split},
+    dataset::{
+        Dataset, InspectOptions, SplitOptions, convert, demo, inspect, inspect_with_options, split,
+    },
 };
 
 fn wav(path: &Path) -> Result<()> {
@@ -134,6 +136,14 @@ fn hard_links_cannot_cross_splits_or_disguise_held_out_backgrounds() -> Result<(
     fs::write(root.join("val.csv"), "path,label\nalias.wav,pulse\n")?;
     fs::write(root.join("data.yaml"), "train: train.csv\nval: val.csv\n")?;
     assert_eq!(inspect(root, false, 1)?.split_leaks, 1);
+    let report = inspect_with_options(
+        root,
+        InspectOptions {
+            check_duplicates: true,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!((report.split_leaks, report.duplicate_audio), (1, Some(0)));
     assert!(
         Dataset::load(root)
             .unwrap_err()
@@ -157,6 +167,87 @@ fn hard_links_cannot_cross_splits_or_disguise_held_out_backgrounds() -> Result<(
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("background recording belongs"), "{stderr}");
     }
+    Ok(())
+}
+
+#[test]
+fn copied_audio_is_checked_across_splits_by_native_mono_samples_and_rate() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    for split in ["train", "val", "test"] {
+        fs::create_dir(root.join(split))?;
+    }
+    let original = root.join("train/first.wav");
+    let samples: Vec<_> = (0..4099).map(|i| (i % 5) as f32 * 0.25 - 0.5).collect();
+    Audio::new(samples.clone(), 16000)?.write_wav(&original)?;
+    fs::copy(&original, root.join("train/same-split.wav"))?;
+    fs::copy(&original, root.join("val/renamed.wav"))?;
+    Audio::new(samples.clone(), 8000)?.write_wav(root.join("val/different-rate.wav"))?;
+    // Same mono waveform, different channels, bit depth and packet boundaries.
+    let mut wav = hound::WavWriter::create(
+        root.join("test/stereo.wav"),
+        hound::WavSpec {
+            channels: 2,
+            sample_rate: 16000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )?;
+    for sample in samples {
+        let value = (sample * 32768.) as i16;
+        wav.write_sample(value + 128)?;
+        wav.write_sample(value - 128)?;
+    }
+    wav.finalize()?;
+    let normal = inspect(root, true, 1)?;
+    assert_eq!((normal.split_leaks, normal.duplicate_audio), (0, None));
+    let run = |workers| {
+        inspect_with_options(
+            root,
+            InspectOptions {
+                check_duplicates: true,
+                workers,
+                ..Default::default()
+            },
+        )
+    };
+    let report = run(2)?;
+    assert_eq!(report.text(), run(1)?.text());
+    assert!(report.verified_audio);
+    assert_eq!((report.split_leaks, report.duplicate_audio), (2, Some(2)));
+    assert_eq!(report.sample_rates, normal.sample_rates);
+    assert_eq!(
+        report.totals.duration_seconds,
+        normal.totals.duration_seconds
+    );
+    assert!(report.issues[0].path.ends_with("renamed.wav"));
+    assert!(report.issues[1].path.ends_with("stereo.wav"));
+    for (issue, split) in report.issues.iter().zip(["val", "test"]) {
+        assert!(
+            issue
+                .message
+                .contains(&format!("{split} audio matches train"))
+        );
+        assert!(issue.message.contains("first.wav"));
+    }
+
+    let exe = env!("CARGO_BIN_EXE_waylon");
+    let output = Command::new(exe)
+        .args(["data", "inspect", "--path"])
+        .arg(root)
+        .args(["--check-duplicates", "--check", "--json"])
+        .output()?;
+    assert!(!output.status.success());
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)?,
+        serde_json::to_value(report)?
+    );
+    let output = Command::new(exe)
+        .args(["data", "--check-duplicates", "inspect", "--path"])
+        .arg(root)
+        .output()?;
+    assert!(output.status.success());
+    assert!(String::from_utf8(output.stdout)?.contains("val audio matches train"));
     Ok(())
 }
 
@@ -205,6 +296,7 @@ fn data_help_only_lists_supported_flags_and_both_path_positions_work() -> Result
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout)?;
         assert_eq!(help.contains("--verify-audio"), subcommand == "inspect");
+        assert_eq!(help.contains("--check-duplicates"), subcommand == "inspect");
         assert_eq!(help.contains("--path"), subcommand != "demo");
     }
 

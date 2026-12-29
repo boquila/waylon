@@ -10,7 +10,10 @@ mod split;
 mod transform;
 
 pub use demo::demo;
-pub use inspect::{ClassCount, DatasetReport, Issue, SplitReport, default_workers, inspect};
+pub use inspect::{
+    ClassCount, DatasetReport, InspectOptions, Issue, SplitReport, default_workers, inspect,
+    inspect_with_options,
+};
 pub use resample::{ResampleReport, resample};
 pub use split::{PartitionReport, SplitOptions, split};
 pub use transform::{ConvertOptions, TransformReport, convert, convert_with_options};
