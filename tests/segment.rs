@@ -119,6 +119,8 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
             "0.4",
             "--median-frames",
             "3",
+            "--hysteresis",
+            "0.75",
             "--cache-mb",
             cache,
         ])
@@ -127,10 +129,14 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
     train("resume", "0", "1");
     let last = "runs/resume/checkpoints/last";
     p.run(&["train", "--resume", last, "--epochs", "2", "--workers", "1"]);
-    assert_eq!(
-        waylon::training::checkpoint_validation_options(p.path().join(last))?.median_frames,
-        3
-    );
+    let saved = waylon::training::checkpoint_validation_options(p.path().join(last))?;
+    assert_eq!(saved.median_frames, 3);
+    assert_eq!(saved.hysteresis, 0.75);
+    for ratio in ["0", "1.1", "NaN"] {
+        let out = p.invoke(&["val", "--checkpoint", last, "--hysteresis", ratio]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("hysteresis"));
+    }
     assert_eq!(
         p.run(&["val", "--checkpoint", last, "--json"]),
         p.run(&[
@@ -141,6 +147,8 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
             "demo",
             "--median-frames",
             "3",
+            "--hysteresis",
+            "0.75",
             "--batch",
             "7",
             "--json",
@@ -163,6 +171,8 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
             "0.16",
             "--median-frames",
             "3",
+            "--hysteresis",
+            "0.75",
             "--batch",
             "7",
             "--json",
@@ -192,6 +202,8 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
             "--no-augment",
             "--median-frames",
             "3",
+            "--hysteresis",
+            "0.75",
             "--cache-mb",
             budget,
         ]);

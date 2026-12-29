@@ -24,7 +24,7 @@ mod median;
 mod segment;
 pub(crate) use aggregate::RecordingScores;
 pub(crate) use median::validate_median;
-pub(crate) use segment::{ScoreVisitor, Segments};
+pub(crate) use segment::{ScoreVisitor, Segments, validate_hysteresis};
 
 #[cfg(feature = "training")]
 mod validation_cache;
@@ -74,6 +74,9 @@ pub struct WindowOptions {
     /// Smooth each class's stitched segmentation scores with an odd-width
     /// median filter, including for raw score visitors. One disables it.
     pub median_frames: usize,
+    /// Extend a segment to adjacent frames at this fraction of the confidence
+    /// threshold. One disables hysteresis. Raw scores are unaffected.
+    pub hysteresis: f32,
     /// Rank once per recording. Average class scores by window duration or
     /// take the maximum tag scores before applying class and result limits.
     pub aggregate: bool,
@@ -98,6 +101,7 @@ impl Default for WindowOptions {
             top_k: None,
             confidence: None,
             median_frames: 1,
+            hysteresis: 1.,
             aggregate: false,
             rolling_floor: false,
             max_detections: None,
@@ -436,6 +440,7 @@ impl Predictor {
         let windows = WindowOptions {
             aggregate: self.task() == ModelTask::Tag,
             median_frames: settings.median_frames,
+            hysteresis: settings.hysteresis,
             trim_overlap: settings.trim_overlap,
             max_detections: settings.max_detections,
             ..Default::default()
@@ -1063,6 +1068,7 @@ impl Predictor {
             self.task()
         };
         validate_median(task, options.median_frames)?;
+        validate_hysteresis(task, options.hysteresis)?;
         ensure!(
             options
                 .confidence

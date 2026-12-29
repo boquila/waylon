@@ -9,7 +9,7 @@ waylon models --pretrained
 waylon predict --pretrained mobilenet-v1 --source recording.wav
 ```
 
-For start and end times use [frame-wise MobileNet](https://github.com/theMoro/EfficientSED).
+For times use [frame-wise MobileNet](https://github.com/theMoro/EfficientSED). Try `--hysteresis 0.75` to extend events to quieter edges.
 
 ```console
 waylon predict --pretrained fmn04 --source recording.wav --confidence 0.5 --median-frames 9

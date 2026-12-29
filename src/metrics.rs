@@ -383,7 +383,8 @@ impl Metrics {
     }
 
     /// Find a shared validation cutoff for tags, detections or time segments.
-    /// Segment event F1 uses a 0.05 grid plus the configured confidence.
+    /// Segment event F1 uses a 0.05 grid plus the configured confidence,
+    /// respecting [`Self::with_hysteresis`] at each cutoff.
     /// Use [`Self::finish`] on test data to keep the operating point fixed.
     pub fn finish_validation(self) -> Result<ValidationMetrics> {
         self.finish_inner(true)

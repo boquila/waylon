@@ -7,44 +7,91 @@ use anyhow::{Context, ensure};
 use burn::tensor::TensorData;
 use std::path::Path;
 
-#[derive(Default)]
+pub(crate) fn validate_hysteresis(task: ModelTask, ratio: f32) -> Result<()> {
+    ensure!(
+        task == ModelTask::Segment || ratio == 1.,
+        "--hysteresis requires time segmentation"
+    );
+    ensure!(
+        ratio > 0. && ratio <= 1.,
+        "--hysteresis must be greater than 0 and at most 1"
+    );
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+struct Run {
+    start: f32,
+    event: Option<usize>,
+}
+
+/// A contiguous run at the lower threshold becomes an event only when its
+/// peak reaches the higher threshold. Keep just its onset until then.
+/// See [Cances et al., section 2](https://arxiv.org/abs/1906.06909).
 pub(crate) struct Segments {
-    active: Vec<Option<usize>>,
-    pub events: Vec<Segment>,
+    active: Vec<Option<Run>>,
+    events: Vec<Segment>,
+    high: f32,
+    low: f32,
+    end: f32,
 }
 
 impl Segments {
+    pub fn new(threshold: f32, ratio: f32) -> Self {
+        Self {
+            active: Vec::new(),
+            events: Vec::new(),
+            high: threshold,
+            low: threshold * ratio,
+            end: 0.,
+        }
+    }
+
     pub fn push(
         &mut self,
         names: &[String],
-        threshold: f32,
         selected: Option<&[bool]>,
         start: f32,
         end: f32,
         scores: &[f32],
     ) {
         self.active.resize(names.len(), None);
+        if self.end != start {
+            self.active.fill(None);
+        }
+        self.end = end;
         for (id, (&confidence, current)) in scores.iter().zip(&mut self.active).enumerate() {
-            if confidence < threshold || selected.is_some_and(|mask| !mask[id]) {
+            if confidence < self.low || selected.is_some_and(|mask| !mask[id]) {
                 *current = None;
                 continue;
             }
-            if let Some(i) = *current
-                && self.events[i].end_time == start
-            {
+            let run = current.get_or_insert(Run { start, event: None });
+            if let Some(i) = run.event {
                 self.events[i].end_time = end;
                 self.events[i].confidence = self.events[i].confidence.max(confidence);
-                continue;
+            } else if confidence >= self.high {
+                run.event = Some(self.events.len());
+                self.events.push(Segment {
+                    class_id: id,
+                    class_name: names[id].clone(),
+                    confidence,
+                    start_time: run.start,
+                    end_time: end,
+                });
             }
-            *current = Some(self.events.len());
-            self.events.push(Segment {
-                class_id: id,
-                class_name: names[id].clone(),
-                confidence,
-                start_time: start,
-                end_time: end,
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<Segment> {
+        if self.low < self.high {
+            // Different classes can reach the high threshold out of onset order.
+            self.events.sort_unstable_by(|a, b| {
+                a.start_time
+                    .total_cmp(&b.start_time)
+                    .then(a.class_id.cmp(&b.class_id))
             });
         }
+        self.events
     }
 }
 
@@ -242,12 +289,12 @@ impl Predictor {
         read_mode: ReadMode<'_, 'p>,
     ) -> Result<Vec<Result<(Prediction, AudioInfo)>>> {
         let mut tracks = Vec::new();
-        tracks.resize_with(sources.len(), Segments::default);
+        let high = options.confidence.unwrap_or(self.options.confidence);
+        tracks.resize_with(sources.len(), || Segments::new(high, options.hysteresis));
         let info =
             self.visit_score_sources(sources, options, read_mode, |id, start, end, scores| {
                 tracks[id].push(
                     self.class_names(),
-                    options.confidence.unwrap_or(self.options.confidence),
                     self.report_classes.as_deref(),
                     start,
                     end,
@@ -258,7 +305,7 @@ impl Predictor {
         Ok(info
             .into_iter()
             .zip(tracks)
-            .map(|(info, track)| info.map(|info| (Prediction::Segments(track.events), info)))
+            .map(|(info, track)| info.map(|info| (Prediction::Segments(track.finish()), info)))
             .collect())
     }
 
@@ -294,6 +341,38 @@ mod tests {
     use super::*;
     use crate::{Device, ModelId, ModelSpec, ModelTask, PredictOptions};
     use burn::{module::Param, tensor::Tensor};
+
+    #[test]
+    fn hysteresis_retains_shoulders_and_orders_by_true_onset() {
+        let names = ["early", "late", "quiet"].map(String::from);
+        let mut events = Segments::new(0.8, 0.75);
+        let rows = [
+            [0.6, 0.0, 0.79],
+            [0.7, 0.9, 0.79],
+            [0.8, 0.6, 0.79],
+            [0.95, 0.0, 0.79],
+            [0.6, 0.7, 0.79],
+        ];
+        for (i, row) in rows.iter().enumerate() {
+            events.push(&names, None, i as f32, (i + 1) as f32, row);
+        }
+        // The gap ends the active event and discards the next pending onset.
+        events.push(&names, Some(&[false, true, true]), 6., 7., &[1., 0.8, 0.8]);
+        let actual = events
+            .finish()
+            .into_iter()
+            .map(|s| (s.class_id, s.start_time, s.end_time, s.confidence))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            actual,
+            [
+                (0, 0., 5., 0.95),
+                (1, 1., 3., 0.9),
+                (1, 6., 7., 0.8),
+                (2, 6., 7., 0.8)
+            ]
+        );
+    }
 
     #[test]
     fn aligned_overlap_has_no_extra_frames_at_the_cut() -> Result<()> {

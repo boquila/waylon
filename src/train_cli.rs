@@ -217,6 +217,9 @@ struct Settings {
     /// Smooth validation segment scores with an odd median width (1–255 frames).
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     median_frames: Option<usize>,
+    /// Extend validation segments down to this fraction of the confidence threshold.
+    #[arg(long, hide_short_help = true, help_heading = "Validation")]
+    hysteresis: Option<f32>,
     /// Overlap threshold for suppressing duplicate detections.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     val_iou: Option<f32>,
@@ -302,6 +305,7 @@ impl Settings {
             select,
             val_confidence,
             median_frames,
+            hysteresis,
             val_iou
         );
         Ok(())
@@ -404,13 +408,16 @@ pub struct ValArgs {
     confidence: Option<f32>,
     /// Reuse this epoch's validation cutoff and event settings, including on --split test.
     #[arg(long, conflicts_with_all = [
-        "confidence", "stride", "iou", "median_frames", "max_detections", "trim_overlap",
+        "confidence", "stride", "iou", "median_frames", "hysteresis", "max_detections", "trim_overlap",
         "rolling_floor",
     ])]
     best_f1: bool,
     /// Smooth segmentation scores with an odd median width (1–255 frames).
     #[arg(long, hide_short_help = true)]
     median_frames: Option<usize>,
+    /// Extend segments down to this fraction of the confidence threshold (0 < ratio <= 1).
+    #[arg(long, hide_short_help = true)]
+    hysteresis: Option<f32>,
     /// Detection suppression IoU. Defaults to the checkpoint or 0.45.
     #[arg(long)]
     iou: Option<f32>,
@@ -478,6 +485,7 @@ impl ValArgs {
             ValidationOptions {
                 confidence: self.confidence.unwrap_or(defaults.confidence),
                 median_frames: self.median_frames.unwrap_or(defaults.median_frames),
+                hysteresis: self.hysteresis.unwrap_or(defaults.hysteresis),
                 iou: self.iou.unwrap_or(defaults.iou),
                 max_detections: self.max_detections.or(defaults.max_detections),
                 rolling_floor: self.rolling_floor,

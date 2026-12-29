@@ -122,6 +122,8 @@ pub struct TrainOptions {
     pub val_confidence: f32,
     /// Median width for validation of temporal segments. One disables smoothing.
     pub median_frames: usize,
+    /// Lower confidence ratio for validation segments. One disables hysteresis.
+    pub hysteresis: f32,
     pub val_iou: f32,
     pub max_detections: Option<usize>,
     /// Only score event centers in the nearest window during validation.
@@ -165,6 +167,7 @@ impl Default for TrainOptions {
             select: SelectionMetric::Auto,
             val_confidence: 0.25,
             median_frames: 1,
+            hysteresis: 1.,
             val_iou: 0.45,
             max_detections: None,
             trim_overlap: false,
@@ -296,6 +299,7 @@ impl TrainOptions {
             }
         );
         crate::predictor::validate_median(task, self.median_frames)?;
+        crate::predictor::validate_hysteresis(task, self.hysteresis)?;
         if let Some(after) = self.self_distill_after {
             ensure!(
                 after > 0,

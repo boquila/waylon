@@ -70,6 +70,7 @@ impl TrainOptions {
             batch: self.batch_size,
             confidence: self.val_confidence,
             median_frames: self.median_frames,
+            hysteresis: self.hysteresis,
             iou: self.val_iou,
             max_detections: self.max_detections,
             trim_overlap: self.trim_overlap,
@@ -196,6 +197,7 @@ pub(super) fn evaluate_with_cache(
         "max-detections requires a detector"
     );
     crate::predictor::validate_median(predictor.task(), options.median_frames)?;
+    crate::predictor::validate_hysteresis(predictor.task(), options.hysteresis)?;
     ensure!(
         !options.rolling_floor,
         "embedding validation uses independent crops"

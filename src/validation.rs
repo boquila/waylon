@@ -68,6 +68,8 @@ pub struct ValidationOptions {
     pub confidence: f32,
     /// Odd-width median over stitched frames before scoring temporal events.
     pub median_frames: usize,
+    /// Low-to-high threshold ratio for temporal events, in (0, 1].
+    pub hysteresis: f32,
     /// IoU for class-aware suppression of overlapping detection candidates.
     pub iou: f32,
     /// Limit detections per recording after class-aware suppression.
@@ -87,6 +89,7 @@ impl Default for ValidationOptions {
             stride: None,
             confidence: options.confidence,
             median_frames: 1,
+            hysteresis: 1.,
             iou: options.iou,
             max_detections: None,
             rolling_floor: false,
@@ -105,6 +108,7 @@ impl ValidationOptions {
         }
         .validate()?;
         crate::predictor::validate_median(task, self.median_frames)?;
+        crate::predictor::validate_hysteresis(task, self.hysteresis)?;
         ensure!(
             self.max_detections != Some(0),
             "max-detections must be positive"
@@ -166,12 +170,15 @@ pub(crate) fn validate_by(
     let mut metrics = Metrics::new(task, names.to_vec(), options.confidence)?;
     if options.split == Split::Test {
         metrics.skip_segment_sweep();
+    } else if options.hysteresis != 1. {
+        metrics = metrics.with_hysteresis(options.hysteresis)?;
     }
     let windows = WindowOptions {
         batch: options.batch,
         stride: options.stride,
         max_detections: options.max_detections,
         median_frames: options.median_frames,
+        hysteresis: options.hysteresis,
         rolling_floor: options.rolling_floor,
         trim_overlap: options.trim_overlap,
         ..Default::default()
@@ -225,18 +232,16 @@ pub(crate) fn validate_by(
             }
             ModelTask::Segment => {
                 let mut tracks = Vec::new();
-                tracks.resize_with(group.len(), || (Segments::default(), Vec::new()));
+                tracks.resize_with(group.len(), || {
+                    (
+                        Segments::new(options.confidence, options.hysteresis),
+                        Vec::new(),
+                    )
+                });
                 let info = scores(group, windows, &mut |id, start_time, end_time, scores| {
                     let (track, frames) = &mut tracks[id];
                     let scores: Vec<_> = model_ids.iter().map(|&i| scores[i]).collect();
-                    track.push(
-                        names,
-                        options.confidence,
-                        None,
-                        start_time,
-                        end_time,
-                        &scores,
-                    );
+                    track.push(names, None, start_time, end_time, &scores);
                     frames.push(WindowScores {
                         start_time,
                         end_time,
@@ -246,7 +251,7 @@ pub(crate) fn validate_by(
                 })?;
                 for ((recording, (track, frames)), info) in group.iter().zip(tracks).zip(info) {
                     recording.validate_info(info, predictor.audio_config())?;
-                    metrics.update_segments(&recording.intervals, &track.events, &frames)?;
+                    metrics.update_segments(&recording.intervals, &track.finish(), &frames)?;
                 }
             }
             ModelTask::Detect => {

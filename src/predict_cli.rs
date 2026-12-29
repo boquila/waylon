@@ -64,7 +64,7 @@ pub struct PredictArgs {
     confidence: Option<f32>,
     /// Use the model's best validation F1 cutoff and matching aggregation or event settings.
     #[arg(long, conflicts_with_all = [
-        "confidence", "stride", "iou", "median_frames", "max_detections", "trim_overlap",
+        "confidence", "stride", "iou", "median_frames", "hysteresis", "max_detections", "trim_overlap",
         "rolling_floor", "scores", "embeddings", "patch_embeddings",
     ])]
     best_f1: bool,
@@ -76,6 +76,15 @@ pub struct PredictArgs {
         help_heading = "Windowing"
     )]
     median_frames: usize,
+    /// Extend segments down to this fraction of the confidence threshold (0 < ratio <= 1).
+    #[arg(
+        long,
+        default_value_t = 1.,
+        conflicts_with = "scores",
+        hide_short_help = true,
+        help_heading = "Windowing"
+    )]
+    hysteresis: f32,
     /// Export all class probabilities per window or segment frame as JSON.
     #[arg(long, conflicts_with_all = [
         "class", "classes", "embeddings", "patch_embeddings", "top_k", "aggregate",
@@ -291,6 +300,7 @@ impl PredictArgs {
                 stride: self.stride,
                 confidence: self.confidence,
                 median_frames: self.median_frames,
+                hysteresis: self.hysteresis,
                 aggregate: self.aggregate,
                 rolling_floor: self.rolling_floor,
                 max_detections: self.max_detections.map(NonZeroUsize::get),

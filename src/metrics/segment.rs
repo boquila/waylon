@@ -3,6 +3,24 @@ use crate::{ModelTask, Result, Segment, WindowScores, dataset::Interval};
 use anyhow::ensure;
 
 impl Metrics {
+    /// Apply hysteresis to the segment validation sweep. A run at or above
+    /// `cutoff * ratio` must reach `cutoff` at least once. The default is 1.
+    /// Configure this before the first recording. Fixed-cutoff metrics still
+    /// use the events supplied to [`Self::update_segments`].
+    pub fn with_hysteresis(mut self, ratio: f32) -> Result<Self> {
+        crate::predictor::validate_hysteresis(self.task, ratio)?;
+        ensure!(
+            self.recordings == 0,
+            "set hysteresis before scoring recordings"
+        );
+        if let Some(grid) = &mut self.segment_grid {
+            for trial in &mut grid.trials {
+                trial.low = trial.cutoff * ratio;
+            }
+        }
+        Ok(self)
+    }
+
     pub(crate) fn skip_segment_sweep(&mut self) {
         self.segment_grid = None;
     }
@@ -101,13 +119,17 @@ impl Metrics {
 #[derive(Default)]
 pub(super) struct Grid {
     trials: Vec<Trial>,
+    // Both thresholds are monotonic. A run that reached its high cutoff
+    // also qualifies every lower trial, whose run began at least as early.
     active: usize,
+    qualified: usize,
     end: f32,
 }
 
 #[derive(Default)]
 struct Trial {
     cutoff: f32,
+    low: f32,
     counts: Counts,
     start: f32,
     // Scratch space for a single class in a single recording.
@@ -121,6 +143,7 @@ impl Grid {
             .chain([confidence])
             .map(|cutoff| Trial {
                 cutoff,
+                low: cutoff,
                 ..Default::default()
             })
             .collect();
@@ -134,14 +157,13 @@ impl Grid {
 
     fn push(&mut self, id: usize, frame: &WindowScores) {
         let score = frame.scores[id];
-        if self.active == 0 && score < self.trials[0].cutoff {
+        if self.active == 0 && score < self.trials[0].low {
             return;
         }
         if frame.start_time != self.end {
             self.close(id, 0);
         }
-        // The active trials are exactly the prefix at or below this score.
-        let next = self.trials.partition_point(|trial| trial.cutoff <= score);
+        let next = self.trials.partition_point(|trial| trial.low <= score);
         if next < self.active {
             self.close(id, next);
         } else {
@@ -150,17 +172,22 @@ impl Grid {
             }
             self.active = next;
         }
+        // A peak can arrive after several low frames. Keep the original onset.
+        let pending = &self.trials[self.qualified..next];
+        self.qualified += pending.partition_point(|trial| trial.cutoff <= score);
         self.end = frame.end_time;
     }
 
     fn close(&mut self, id: usize, keep: usize) {
-        for trial in &mut self.trials[keep..self.active] {
+        let retained = keep.min(self.qualified);
+        for trial in &mut self.trials[retained..self.qualified] {
             trial.events.push(Interval {
                 class_id: id,
                 start_time: trial.start,
                 end_time: self.end,
             });
         }
+        self.qualified = retained;
         self.active = keep;
     }
 
@@ -275,47 +302,90 @@ mod tests {
             frame(1.2, 1.5, [0.8, 0.95, 0.3]),
             frame(1.5, 1.55, [0., 1., 0.]),
         ];
-        let decode = |cutoff| {
-            let mut output = Segments::default();
+        let decode = |cutoff, ratio| {
+            let mut output = Segments::new(cutoff, ratio);
             for f in &frames {
-                output.push(&names, cutoff, None, f.start_time, f.end_time, &f.scores);
+                output.push(&names, None, f.start_time, f.end_time, &f.scores);
             }
-            output.events
+            output.finish()
         };
-        for configured in [0., 0.33, 0.95, 1.] {
-            let recordings = [&truth[..], &[]];
-            let mut sweep = Metrics::new(ModelTask::Segment, names.clone(), configured)?;
-            for labels in recordings {
-                sweep.update_segments(labels, &decode(configured), &frames)?;
-            }
-            let trials = sweep.segment_grid.unwrap().trials;
-            assert_eq!(trials.len(), if configured == 0.95 { 19 } else { 20 });
-            for trial in trials {
-                let mut oracle = Metrics::new(ModelTask::Segment, names.clone(), trial.cutoff)?;
-                oracle.skip_segment_sweep();
-                for labels in recordings {
-                    oracle.update_segments(labels, &decode(trial.cutoff), &frames)?;
+        for ratio in [1., 0.75, 0.4, 0.01] {
+            for configured in [0., 0.33, 0.95, 1.] {
+                let recordings = [&truth[..], &[]];
+                let mut sweep = Metrics::new(ModelTask::Segment, names.clone(), configured)?;
+                if ratio != 1. {
+                    sweep = sweep.with_hysteresis(ratio)?;
                 }
-                let report = oracle.finish()?;
-                let totals = report.classes.iter().fold([0; 3], |[n, p, tp], class| {
-                    [
-                        n + class.support,
-                        p + class.predictions,
-                        tp + class.true_positives,
-                    ]
-                });
-                assert_eq!(
-                    [
-                        trial.counts.positives,
-                        trial.counts.predicted,
-                        trial.counts.correct
-                    ],
-                    totals,
-                    "cutoff {}",
-                    trial.cutoff
-                );
+                for labels in recordings {
+                    sweep.update_segments(labels, &decode(configured, ratio), &frames)?;
+                }
+                let trials = sweep.segment_grid.unwrap().trials;
+                assert_eq!(trials.len(), if configured == 0.95 { 19 } else { 20 });
+                for trial in trials {
+                    let mut oracle = Metrics::new(ModelTask::Segment, names.clone(), trial.cutoff)?;
+                    oracle.skip_segment_sweep();
+                    for labels in recordings {
+                        oracle.update_segments(labels, &decode(trial.cutoff, ratio), &frames)?;
+                    }
+                    let report = oracle.finish()?;
+                    let totals = report.classes.iter().fold([0; 3], |[n, p, tp], class| {
+                        [
+                            n + class.support,
+                            p + class.predictions,
+                            tp + class.true_positives,
+                        ]
+                    });
+                    assert_eq!(
+                        [
+                            trial.counts.positives,
+                            trial.counts.predicted,
+                            trial.counts.correct
+                        ],
+                        totals,
+                        "ratio {ratio} cutoff {}",
+                        trial.cutoff
+                    );
+                }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn hysteresis_only_changes_the_validation_sweep() -> Result<()> {
+        let make = |task| Metrics::new(task, vec!["call".into()], 0.8);
+        for ratio in [0., -0.5, 1.1, f32::NAN] {
+            assert!(make(ModelTask::Segment)?.with_hysteresis(ratio).is_err());
+        }
+        assert!(make(ModelTask::Tag)?.with_hysteresis(0.75).is_err());
+        let truth = [Interval {
+            class_id: 0,
+            start_time: 0.,
+            end_time: 1.5,
+        }];
+        let frames = [0.6, 0.8, 0.6]
+            .into_iter()
+            .enumerate()
+            .map(|(i, score)| WindowScores {
+                start_time: i as f32 * 0.5,
+                end_time: (i + 1) as f32 * 0.5,
+                scores: vec![score],
+            })
+            .collect::<Vec<_>>();
+        let score = |ratio| -> Result<_> {
+            let mut metrics = make(ModelTask::Segment)?.with_hysteresis(ratio)?;
+            // Deliberately omit the caller's fixed-cutoff events.
+            metrics.update_segments(&truth, &[], &frames)?;
+            Ok(metrics)
+        };
+        assert!(score(1.)?.with_hysteresis(0.75).is_err());
+        let single = score(1.)?.finish_validation()?;
+        let dual = score(0.75)?.finish_validation()?;
+        assert_eq!(single.best_confidence, Some(0.6));
+        assert_eq!(dual.best_confidence, Some(0.8));
+        assert_eq!(dual.best_f1, Some(1.));
+        assert_eq!(dual.f1, Some(0.));
+        assert_eq!(dual.map, single.map);
         Ok(())
     }
 }
