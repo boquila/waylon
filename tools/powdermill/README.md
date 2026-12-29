@@ -6,6 +6,14 @@ uv run tools/powdermill/prepare.py --out-dir .waylon-local/field --tags --segmen
 
 77 recordings, four days, 1.4 GB download (CC0). Train on days 1 and 3, validate on day 2, test on day 4. Tags and intervals use the 27 training species. Detection counts all calls.
 
+## Find similar calls
+
+```console
+uv run tools/powdermill/search.py .waylon-local/field/tag
+```
+
+Compare validation precision at 20 for nine species with one query, four queries or four queries plus four background clips.
+
 ## Tag three-second clips
 
 ```console
