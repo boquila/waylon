@@ -13,7 +13,7 @@ use super::{
 };
 use crate::{
     Device, ModelSpec, ModelTask, PredictOptions, Predictor, Result, artifact,
-    dataset::Dataset,
+    dataset::{Dataset, recording_id},
     models::AudioNet,
     validation::{Split, ValidationOptions},
 };
@@ -67,14 +67,13 @@ fn new_run_path(parent: &Path, name: &str, dry_run: bool) -> Result<PathBuf> {
 fn check_background(options: &TrainOptions, dataset: &Dataset) -> Result<()> {
     if let Some(path) = &options.background {
         ensure!(path.is_file(), "background must be an audio file");
-        ensure!(
-            !dataset
-                .val
-                .iter()
-                .chain(&dataset.test)
-                .any(|rec| &rec.path == path),
-            "background recording belongs to the validation or test split"
-        );
+        let background = recording_id(path)?;
+        for recording in dataset.val.iter().chain(&dataset.test) {
+            ensure!(
+                recording_id(&recording.path)? != background,
+                "background recording belongs to the validation or test split"
+            );
+        }
     }
     Ok(())
 }

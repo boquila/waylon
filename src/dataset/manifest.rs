@@ -270,7 +270,7 @@ pub(super) fn load(path: &Path) -> Result<Index> {
         .enumerate()
         .map(|(i, n)| (n.as_str(), i))
         .collect();
-    let overlaps = find_overlaps([("train", &train), ("val", &val), ("test", &test)]);
+    let overlaps = find_overlaps([("train", &train), ("val", &val), ("test", &test)])?;
     let mut directories = Vec::new();
     let mut groups = BTreeMap::new();
     for split in [&mut train, &mut val, &mut test] {
@@ -647,16 +647,20 @@ impl RawSplit {
     }
 }
 
-fn find_overlaps(splits: [(&str, &RawSplit); 3]) -> Vec<Issue> {
+fn find_overlaps(splits: [(&str, &RawSplit); 3]) -> Result<Vec<Issue>> {
     let mut files = BTreeMap::new();
     let mut groups = BTreeMap::new();
     let mut issues = Vec::new();
     for (name, split) in splits {
         for path in split.records.keys() {
-            if let Some(other) = files.insert(path, name) {
+            if let Some(other) = files.insert(super::recording_id(path)?, name) {
                 issues.push(Issue {
                     path: path.clone(),
-                    message: format!("recording occurs in {other} and {name}"),
+                    message: if other == name {
+                        format!("duplicate recording in {name}")
+                    } else {
+                        format!("recording occurs in {other} and {name}")
+                    },
                 });
             }
         }
@@ -671,5 +675,5 @@ fn find_overlaps(splits: [(&str, &RawSplit); 3]) -> Vec<Issue> {
             }
         }
     }
-    issues
+    Ok(issues)
 }

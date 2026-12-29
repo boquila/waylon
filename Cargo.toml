@@ -38,6 +38,9 @@ sha2 = "0.10"
 symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac", "aiff", "adpcm", "alac"] }
 tempfile = "3"
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1"
+
 # Enable AVX-512 in Flex's matrix multiplications. gemm detects support at
 # runtime and keeps its FMA and scalar paths for older CPUs.
 [target.'cfg(target_arch = "x86_64")'.dependencies]

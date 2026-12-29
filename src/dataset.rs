@@ -21,9 +21,31 @@ use crate::{
     audio::{Audio, AudioInfo},
     features::AudioConfig,
 };
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Compare physical recordings across split and background checks. Keeping
+/// only the file ID avoids holding an open descriptor for each recording.
+pub(crate) fn recording_id(path: &Path) -> Result<impl Ord + std::hash::Hash + use<>> {
+    let context = || format!("identifying recording {}", path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = path.metadata().with_context(context)?;
+        Ok((info.dev(), info.ino()))
+    }
+    #[cfg(windows)]
+    {
+        let file = std::fs::File::open(path).with_context(context)?;
+        let info = winapi_util::file::information(&file).with_context(context)?;
+        Ok((info.volume_serial_number(), info.file_index()))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.canonicalize().with_context(context)
+    }
+}
 
 /// One annotated time-frequency rectangle, with zero-based class ID.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

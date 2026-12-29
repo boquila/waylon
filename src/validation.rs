@@ -2,7 +2,7 @@
 
 use crate::{
     ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions,
-    dataset::{Dataset, Recording},
+    dataset::{Dataset, Recording, recording_id},
     metrics::{Metrics, ValidationMetrics},
     predictor::RecordingScores,
 };
@@ -29,7 +29,7 @@ impl fmt::Display for Split {
 }
 
 impl Split {
-    /// Require a nonempty split without repeated or shared recording paths.
+    /// Require a nonempty split without repeated or shared recordings.
     /// [`Dataset::load`] also checks source groups when reading a manifest.
     pub fn recordings(self, dataset: &Dataset) -> Result<&[Recording]> {
         let (held_out, other) = match self {
@@ -40,14 +40,14 @@ impl Split {
         let mut paths = HashSet::with_capacity(held_out.len());
         for recording in held_out {
             ensure!(
-                paths.insert(&recording.path),
+                paths.insert(recording_id(&recording.path)?),
                 "duplicate {self} recording {}",
                 recording.path.display()
             );
         }
         for recording in dataset.train.iter().chain(other) {
             ensure!(
-                !paths.contains(&recording.path),
+                !paths.contains(&recording_id(&recording.path)?),
                 "split leakage at {}",
                 recording.path.display()
             );
@@ -151,8 +151,8 @@ pub(crate) fn validate_by(
         ..Default::default()
     };
 
-    // Keep low-scoring candidates for the AP curves, even when the caller
-    // selected a high operating threshold for reporting precision and recall.
+    // AP and the suggested operating point need the complete ranking. Only
+    // reported precision, recall and F1 use the caller's confidence cutoff.
     let mut dataset_ids = Vec::new();
     let detector;
     let predictor = if task == ModelTask::Detect {
@@ -163,7 +163,7 @@ pub(crate) fn validate_by(
         // Only annotated classes may consume window or recording detection slots.
         detector = predictor
             .with_thresholds(PredictOptions {
-                confidence: options.confidence.min(0.001),
+                confidence: 0.0,
                 iou: options.iou,
             })?
             .with_class_ids(&model_ids);
@@ -386,6 +386,47 @@ mod tests {
             );
         }
         assert_eq!(actual.classes[0].support, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn low_scoring_detections_keep_the_same_ap_at_any_operating_point() -> Result<()> {
+        let (_dir, mut data, mut model) = fixture(ModelTask::Detect)?;
+        let head = model.net.detector.as_mut().unwrap();
+        head.heat.weight =
+            Param::from_tensor(Tensor::zeros(head.heat.weight.dims(), &Device::flex()));
+        head.heat.bias = Some(Param::from_data([-10.0, -8.0, -10.0], &Device::flex()));
+        let mut target = model
+            .with_thresholds(PredictOptions {
+                confidence: 0.0,
+                ..Default::default()
+            })?
+            .predict(&Audio::from_file(&data.val[0].path)?)?
+            .into_iter()
+            .find(|d| d.class_name == "a")
+            .unwrap()
+            .event();
+        target.class_id = 0;
+        data.val[0].events.push(target);
+        let options = ValidationOptions {
+            max_detections: Some(1),
+            ..Default::default()
+        };
+        let high = validate(&model, &data, options)?;
+        let low = validate(
+            &model,
+            &data,
+            ValidationOptions {
+                confidence: 0.0001,
+                ..options
+            },
+        )?;
+        assert_eq!(low.f1, Some(1.0));
+        assert_eq!(high.f1, Some(0.0));
+        assert_eq!(high.map50_95, Some(1.0));
+        assert_eq!(high.map50_95, low.map50_95);
+        assert_eq!(high.best_confidence, low.best_confidence);
+        assert_eq!(high.best_f1, Some(1.0));
         Ok(())
     }
 

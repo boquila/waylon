@@ -124,6 +124,43 @@ fn detect_groups_events_and_distinguishes_labels_from_recordings() -> Result<()>
 }
 
 #[test]
+fn hard_links_cannot_cross_splits_or_disguise_held_out_backgrounds() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("a.wav"))?;
+    wav(&root.join("b.wav"))?;
+    fs::hard_link(root.join("a.wav"), root.join("alias.wav"))?;
+    fs::write(root.join("train.csv"), "path,label\na.wav,pulse\n")?;
+    fs::write(root.join("val.csv"), "path,label\nalias.wav,pulse\n")?;
+    fs::write(root.join("data.yaml"), "train: train.csv\nval: val.csv\n")?;
+    assert_eq!(inspect(root, false, 1)?.split_leaks, 1);
+    assert!(
+        Dataset::load(root)
+            .unwrap_err()
+            .to_string()
+            .contains("leakage")
+    );
+    fs::write(root.join("train.csv"), "path,label\nb.wav,pulse\n")?;
+    let mut dataset = Dataset::load(root)?;
+    dataset.train[0].path = root.join("a.wav");
+    assert!(waylon::validation::Split::Val.recordings(&dataset).is_err());
+    #[cfg(feature = "training")]
+    {
+        let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .args(["train", "--architecture", "tiny-cnn", "--data"])
+            .arg(root)
+            .arg("--background")
+            .arg(root.join("a.wav"))
+            .arg("--dry-run")
+            .output()?;
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("background recording belongs"), "{stderr}");
+    }
+    Ok(())
+}
+
+#[test]
 fn train_rejects_split_leakage_and_inspection_reports_it() -> Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path();

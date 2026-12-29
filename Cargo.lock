@@ -6756,6 +6756,7 @@ dependencies = [
  "sha2",
  "symphonia",
  "tempfile",
+ "winapi-util",
 ]
 
 [[package]]
