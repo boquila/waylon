@@ -19,6 +19,8 @@ waylon train --architecture tiny-cnn --data sounds --epochs 30
 
 Put unlabeled recordings directly in a folder. `data.yaml` overrides folder defaults.
 
+For evaluation alone, pass `--data val` or `--data val.csv`. A validation YAML can omit `train`.
+
 ## Timed events
 
 Save as `data.yaml`. Omit `audio` for model defaults.

@@ -72,7 +72,8 @@ struct Manifest {
     task: ModelTask,
     #[serde(default)]
     path: PathBuf,
-    train: Sources,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    train: Option<Sources>,
     #[serde(skip_serializing_if = "Option::is_none")]
     val: Option<Sources>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -110,7 +111,7 @@ pub(super) fn write(
     let manifest = Manifest {
         task,
         path: ".".into(),
-        train: source("train").context("missing output training split")?,
+        train: Some(source("train").context("missing output training split")?),
         val: source("val"),
         test: source("test"),
         names: (!names.is_empty())
@@ -145,9 +146,47 @@ pub(super) fn directory_manifest(path: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn read(path: &Path, pretrain: bool) -> Result<(PathBuf, Manifest)> {
+#[derive(Clone, Copy)]
+pub(super) enum Mode {
+    Train { pretrain: bool },
+    Inspect,
+    Validate(ModelTask),
+}
+
+fn read(path: &Path, mode: Mode) -> Result<(PathBuf, Manifest)> {
     let path = fs::canonicalize(path)
         .with_context(|| format!("cannot open dataset {}", path.display()))?;
+    // A named held-out split can stand on its own. Never reinterpret an
+    // arbitrary training directory as validation or tune on a test split.
+    if let Mode::Validate(task) = mode {
+        let name = if path.is_dir() {
+            path.file_name()
+                .filter(|_| directory_manifest(&path).is_none() && !path.join("train").is_dir())
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
+        {
+            path.file_stem()
+        } else {
+            None
+        };
+        if let Some(name @ ("val" | "test")) = name.and_then(|n| n.to_str()) {
+            let manifest = Manifest {
+                task,
+                path: ".".into(),
+                train: None,
+                val: (name == "val").then(|| Sources::One(path.clone())),
+                test: (name == "test").then(|| Sources::One(path.clone())),
+                names: None,
+                nc: None,
+                audio: None,
+            };
+            return Ok((
+                path.parent().context("missing split directory")?.into(),
+                manifest,
+            ));
+        }
+    }
     let path = if path.is_dir() {
         if let Some(yaml) = directory_manifest(&path) {
             yaml
@@ -156,14 +195,17 @@ fn read(path: &Path, pretrain: bool) -> Result<(PathBuf, Manifest)> {
             let organized = path.join("train").is_dir();
             let train = if organized { "train" } else { "." };
             let manifest = Manifest {
-                task: if pretrain {
+                task: if matches!(
+                    mode,
+                    Mode::Train { pretrain: true } | Mode::Validate(ModelTask::Embeddings)
+                ) {
                     // Sites, dates and speakers may differ between splits.
                     ModelTask::Embeddings
                 } else {
                     folder_task(&path.join(train))?
                 },
                 path: ".".into(),
-                train: Sources::One(train.into()),
+                train: Some(Sources::One(train.into())),
                 val: source("val").filter(|_| organized),
                 test: source("test").filter(|_| organized),
                 names: None,
@@ -228,22 +270,31 @@ impl Index {
 }
 
 pub(super) fn load(path: &Path) -> Result<Index> {
-    load_with_mode(path, false)
+    load_with_mode(path, Mode::Train { pretrain: false })
 }
 
-pub(super) fn load_with_mode(path: &Path, pretrain: bool) -> Result<Index> {
-    let (root, manifest) = read(path, pretrain)?;
+pub(super) fn load_with_mode(path: &Path, mode: Mode) -> Result<Index> {
+    let (root, manifest) = read(path, mode)?;
     let task = manifest.task;
     if let Some(audio) = &manifest.audio {
         audio.validate()?;
     }
     let names = manifest.names.map(parse_names).transpose()?;
     let read_split = |sources| RawSplit::read(&root, sources, task, names.as_deref());
-    let mut train = read_split(manifest.train).context("invalid train split")?;
-    ensure!(
-        !train.records.is_empty(),
-        "training split contains no supported audio"
-    );
+    let mut train = if let Some(source) = manifest.train {
+        let split = read_split(source).context("invalid train split")?;
+        ensure!(
+            !split.records.is_empty(),
+            "training split contains no supported audio"
+        );
+        split
+    } else {
+        ensure!(
+            matches!(mode, Mode::Validate(_) | Mode::Inspect),
+            "dataset needs a train split"
+        );
+        RawSplit::default()
+    };
     let mut val = manifest
         .val
         .map(read_split)
@@ -256,17 +307,24 @@ pub(super) fn load_with_mode(path: &Path, pretrain: bool) -> Result<Index> {
         .transpose()
         .context("invalid test split")?
         .unwrap_or_default();
-    let class_names = names.unwrap_or_else(|| train.classes.iter().cloned().collect());
+    ensure!(
+        !train.records.is_empty() || !val.records.is_empty() || !test.records.is_empty(),
+        "dataset needs a nonempty train, val or test split"
+    );
+    let class_names = names.unwrap_or_else(|| {
+        if train.records.is_empty() {
+            val.classes.union(&test.classes).cloned().collect()
+        } else {
+            train.classes.iter().cloned().collect()
+        }
+    });
     if task == ModelTask::Embeddings {
         ensure!(
             class_names.is_empty(),
             "omit names for unlabeled embeddings data"
         );
     } else {
-        ensure!(
-            !class_names.is_empty(),
-            "provide names or labeled training data"
-        );
+        ensure!(!class_names.is_empty(), "provide names or labeled data");
     }
     if let Some(nc) = manifest.nc {
         ensure!(

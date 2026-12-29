@@ -248,7 +248,7 @@ pub fn inspect_with_options(
     let path = path.as_ref();
     let manifest::Index {
         dataset, overlaps, ..
-    } = manifest::load(path)?;
+    } = manifest::load_with_mode(path, manifest::Mode::Inspect)?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()?;

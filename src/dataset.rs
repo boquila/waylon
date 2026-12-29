@@ -230,14 +230,24 @@ impl Dataset {
         Ok(manifest::load(path.as_ref())?.disjoint()?.dataset)
     }
 
+    /// Load a dataset for evaluation. A manifest may omit `train`. A standalone
+    /// `val` or `test` class folder, CSV or TSV uses the supplied model task.
+    /// Files and groups must still be disjoint across the supplied splits.
+    pub fn for_validation(path: impl AsRef<Path>, task: ModelTask) -> Result<Self> {
+        Ok(
+            manifest::load_with_mode(path.as_ref(), manifest::Mode::Validate(task))?
+                .disjoint()?
+                .dataset,
+        )
+    }
+
     /// Load data as the trainer does. For pretraining, treat nested folders
     /// as unlabeled collections. Explicit manifests keep their declared task.
     #[cfg(feature = "training")]
     pub fn for_training(path: impl AsRef<Path>, pretrain: bool) -> Result<Self> {
         let path = path.as_ref();
-        let dataset = manifest::load_with_mode(path, pretrain)?
-            .disjoint()?
-            .dataset;
+        let mode = manifest::Mode::Train { pretrain };
+        let dataset = manifest::load_with_mode(path, mode)?.disjoint()?.dataset;
         // A stray WAV next to class folders must not silently switch a
         // supervised CLI run to a contrastive objective.
         ensure!(

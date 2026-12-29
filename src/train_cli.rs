@@ -372,7 +372,7 @@ pub struct ValArgs {
         requires = "data"
     )]
     pretrained: Option<ModelId>,
-    /// Dataset YAML or directory containing the selected split.
+    /// Dataset YAML, dataset directory, or a standalone val or test folder, CSV or TSV.
     #[arg(long, conflicts_with = "checkpoint")]
     data: Option<PathBuf>,
     /// Training checkpoint directory. Uses its saved dataset and defaults.

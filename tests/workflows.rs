@@ -777,6 +777,89 @@ fn unlabeled_folder_needs_no_yaml_for_pretraining_or_resume() -> Result<()> {
 }
 
 #[test]
+fn evaluation_needs_only_an_explicit_held_out_split() -> Result<()> {
+    for (task, val) in [
+        ("classify", "val"),
+        ("tag", "val.csv"),
+        ("detect", "val.csv"),
+        ("segment", "val.csv"),
+        ("embeddings", "val"),
+    ] {
+        let p = Project::demo(task);
+        let train = if task == "embeddings" {
+            "pretrain"
+        } else {
+            "train"
+        };
+        p.run(&[
+            train,
+            "--architecture",
+            "tiny-cnn",
+            "--data",
+            DATA,
+            "--epochs",
+            "1",
+        ]);
+        let validate = |data: &str, split: &str| {
+            json(p.run(&[
+                "val", "--model", MODEL, "--data", data, "--split", split, "--json",
+            ]))
+        };
+        let path = format!("demo/{val}");
+        let yaml = "demo/heldout.yaml";
+        fs::write(p.path().join(yaml), format!("task: {task}\nval: {val}\n"))?;
+        let expected = validate(yaml, "val");
+        assert_eq!(expected, validate(&path, "val"), "{task}");
+        // The same declared split can be inspected without training data.
+        let report = json(p.run(&["data", "inspect", "--path", yaml, "--json"]));
+        assert_eq!(report["recordings"], 8);
+        reject(
+            &p,
+            &[
+                train,
+                "--architecture",
+                "tiny-cnn",
+                "--data",
+                yaml,
+                "--dry-run",
+            ],
+            "needs a train split",
+        );
+        reject(
+            &p,
+            &["val", "--model", MODEL, "--data", &path, "--split", "test"],
+            "test split contains no recordings",
+        );
+        fs::write(p.path().join(yaml), format!("task: {task}\ntest: {val}\n"))?;
+        let test = validate(yaml, "test");
+        assert!(test.get("best_f1").is_none());
+        assert!(test.get("best_confidence").is_none());
+        if task == "classify" || task == "embeddings" {
+            assert_eq!(test, expected);
+        } else {
+            assert_eq!(test["f1"], expected["f1"]);
+        }
+        fs::write(
+            p.path().join(yaml),
+            format!("task: {task}\nval: {val}\ntest: {val}\n"),
+        )?;
+        reject(
+            &p,
+            &["val", "--model", MODEL, "--data", yaml],
+            "split leakage",
+        );
+        if task == "classify" {
+            reject(
+                &p,
+                &["val", "--model", MODEL, "--data", "demo/train"],
+                "val split contains no recordings",
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn pretraining_allows_distinct_site_folders_in_each_split() -> Result<()> {
     let p = Project::demo("classify");
     let sites = p.path().join("sites");

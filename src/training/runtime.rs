@@ -882,7 +882,7 @@ pub fn validate_with_options(
     let (model, ds) = match source {
         ValidationSource::Model { model, data } => {
             let model = Predictor::new_on_device(model, device)?;
-            let dataset = Dataset::for_training(data, model.task() == ModelTask::Embeddings)?;
+            let dataset = Dataset::for_validation(data, model.task())?;
             (model, dataset)
         }
         ValidationSource::Checkpoint(path) => {
