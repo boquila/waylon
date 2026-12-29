@@ -1,4 +1,4 @@
-use super::{Job, persist, print_json, save, show_embeddings, stage, visit_predictions};
+use super::{Job, JsonOutput, persist, save, show_embeddings, stage, visit_predictions};
 use serde::Serialize;
 use std::io::{self, BufWriter, Read, Seek, Write};
 use tempfile::NamedTempFile;
@@ -17,11 +17,10 @@ pub(super) fn scores(
     windows: WindowOptions,
     jobs: &[Job],
     skip_errors: bool,
-    folder: bool,
-    json: bool,
-    quiet: bool,
+    json: &mut JsonOutput,
 ) -> Result<()> {
     let names = predictor.class_names();
+    let capture = json.requested();
     visit_predictions(
         jobs,
         windows.batch,
@@ -34,7 +33,7 @@ pub(super) fn scores(
                     end_time,
                     scores,
                 };
-                rows[id].push(&chunk[id], json, Some(names), &row)
+                rows[id].push(&chunk[id], capture, Some(names), &row)
             };
             if skip_errors {
                 let infos = predictor.visit_scores_batch_results(sources, windows, visit)?;
@@ -50,18 +49,14 @@ pub(super) fn scores(
         },
         |job, row| {
             let count = row.count;
-            let open = row.finish(job, folder, json, None)?;
-            if !quiet && !json {
-                return crate::stdout(|out| {
-                    writeln!(
-                        out,
-                        "{}  {count} rows × {} classes",
-                        job.path.display(),
-                        names.len()
-                    )
-                });
-            }
-            Ok(open)
+            row.finish(job, json, None, |out| {
+                writeln!(
+                    out,
+                    "{}  {count} rows × {} classes",
+                    job.path.display(),
+                    names.len()
+                )
+            })
         },
     )
 }
@@ -71,12 +66,11 @@ pub(super) fn embeddings(
     mut windows: WindowOptions,
     jobs: &[Job],
     skip_errors: bool,
-    folder: bool,
-    json: bool,
-    quiet: bool,
+    json: &mut JsonOutput,
 ) -> Result<()> {
     // Text and SVG only display a dimension and window count.
-    windows.patch_embeddings &= json || jobs.iter().any(|job| job.output.is_some());
+    let capture = json.requested();
+    windows.patch_embeddings &= capture || jobs.iter().any(|job| job.output.is_some());
     visit_predictions(
         jobs,
         windows.batch,
@@ -92,7 +86,7 @@ pub(super) fn embeddings(
                 for (sum, &value) in sum.iter_mut().zip(&window.embedding) {
                     *sum += value;
                 }
-                row.push(&chunk[id], json, None, &window)
+                row.push(&chunk[id], capture, None, &window)
             };
             let infos = if skip_errors {
                 predictor.visit_embeddings_batch_results(sources, windows, visit)?
@@ -118,14 +112,10 @@ pub(super) fn embeddings(
             for value in &mut sum {
                 *value /= count as f32;
             }
-            let open = row.finish(job, folder, json, Some(&sum))?;
-            if !quiet && !json {
-                return crate::stdout(|out| {
-                    writeln!(out, "{}", job.path.display())?;
-                    show_embeddings(out, count, sum.len())
-                });
-            }
-            Ok(open)
+            row.finish(job, json, Some(&sum), |out| {
+                writeln!(out, "{}", job.path.display())?;
+                show_embeddings(out, count, sum.len())
+            })
         },
     )
 }
@@ -175,9 +165,9 @@ impl Windows {
     fn finish(
         self,
         job: &Job,
-        folder: bool,
-        json: bool,
+        json: &mut JsonOutput,
         embedding: Option<&[f32]>,
+        summary: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> Result<bool> {
         if let Some(mut writer) = self.output {
             writer.write_all(b"]")?;
@@ -191,16 +181,20 @@ impl Windows {
                 Some(path) => persist(temp, path)?,
                 None => temp.into_file(),
             };
-            if json {
-                // The shared stdout formatter supplies its own newline.
+            if json.requested() {
+                // Each destination supplies its own newline.
                 let bytes = file.stream_position()? - 1;
-                file.rewind()?;
-                return print_json(&job.path, folder, |out| {
-                    io::copy(&mut file.take(bytes), out)?;
-                    Ok(())
-                });
+                return json.write(
+                    &job.path,
+                    |out| {
+                        file.rewind()?;
+                        io::copy(&mut (&mut file).take(bytes), out)?;
+                        Ok(())
+                    },
+                    summary,
+                );
             }
         }
-        Ok(true)
+        json.summary(summary)
     }
 }

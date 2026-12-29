@@ -109,6 +109,121 @@ fn closed_stdout_ends_streams_but_preserves_files_and_errors() -> Result<()> {
 }
 
 #[test]
+fn combined_predictions_stream_to_one_report_in_source_order() -> Result<()> {
+    let (p, _) = fixture(ModelTask::Tag)?;
+    let dir = p.path().join("audio");
+    fs::create_dir_all(dir.join("nested"))?;
+    fs::copy(p.path().join(CLIP), dir.join("a, α.wav"))?;
+    fs::write(dir.join("broken.wav"), "invalid")?;
+    fs::copy(p.path().join(CLIP), dir.join("nested/z.wav"))?;
+    let predict = ["predict", "--model", "model.bpk", "--source", "audio"];
+    for (i, flags) in [&[][..], &["--scores"], &["--patch-embeddings"]]
+        .into_iter()
+        .enumerate()
+    {
+        let lines = format!("rows-{i}.jsonl");
+        let array = format!("rows-{i}.json");
+        let args = [&predict[..], flags].concat();
+        let strict = [&args[..], &["-o", &lines, "--quiet"]].concat();
+        assert!(!p.invoke(&strict).status.success());
+        assert!(!p.path().join(&lines).exists());
+
+        let saved = [
+            &args[..],
+            &["-o", &lines, "--json", "--skip-errors", "--batch", "3"],
+        ]
+        .concat();
+        let stdout = p.run(&saved);
+        assert_eq!(stdout, fs::read_to_string(p.path().join(&lines))?);
+        let rows = stdout
+            .lines()
+            .map(serde_json::from_str::<serde_json::Value>)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(rows.len(), 2);
+        for (row, path) in rows.iter().zip(["audio/a, α.wav", "audio/nested/z.wav"]) {
+            assert_eq!(
+                PathBuf::from(row["source"].as_str().unwrap()),
+                PathBuf::from(path)
+            );
+            assert!(!row["prediction"].is_null());
+        }
+        let joined = [&args[..], &["-o", &array, "--skip-errors", "--batch", "3"]].concat();
+        assert!(p.closed_stdout(&joined)?.status.success());
+        let results: Vec<serde_json::Value> =
+            serde_json::from_slice(&fs::read(p.path().join(&array))?)?;
+        assert_eq!(rows, results);
+        assert!(!p.invoke(&saved).status.success());
+        assert_eq!(stdout, fs::read_to_string(p.path().join(&lines))?);
+    }
+    let table = p.run(
+        &[
+            &predict[..],
+            &[
+                "-o",
+                "calls.csv",
+                "--quiet",
+                "--skip-errors",
+                "--confidence",
+                "0",
+            ],
+        ]
+        .concat(),
+    );
+    assert!(table.is_empty());
+    assert!(fs::read_to_string(p.path().join("calls.csv"))?.contains("nested"));
+    for flags in [
+        &["-o", "report.jsonl", "--skip-existing"][..],
+        &["-o", "events.csv", "--skip-existing"],
+        &["-o", "results.csv", "--scores"],
+        &["--plot", "out.svg"],
+    ] {
+        let args = [&predict[..], flags, &["--skip-errors"]].concat();
+        assert!(!p.invoke(&args).status.success());
+        assert!(!p.path().join(flags[1]).exists());
+    }
+    Ok(())
+}
+
+#[test]
+fn bad_output_suffixes_fail_before_loading_a_model() -> Result<()> {
+    let (p, _) = fixture(ModelTask::Tag)?;
+    for (flag, path, hint) in [
+        ("--plot", "chart.png", "SVG"),
+        ("-o", "chart.JPG", "SVG"),
+        ("-o", "output.WAV", "predictions"),
+        ("--csv", "table.flac", ".csv"),
+    ] {
+        let result = p.invoke(&[
+            "predict",
+            "--model",
+            "missing.bpk",
+            "--source",
+            CLIP,
+            flag,
+            path,
+        ]);
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains(hint));
+        assert!(!p.path().join(path).exists());
+    }
+    let flags = [
+        "predict",
+        "--model",
+        "model.bpk",
+        "--source",
+        CLIP,
+        "-o",
+        "one.jsonl",
+        "--quiet",
+    ];
+    assert!(p.run(&flags).is_empty());
+    let json = fs::read_to_string(p.path().join("one.jsonl"))?;
+    assert_eq!(json.lines().count(), 1);
+    assert!(serde_json::from_str::<serde_json::Value>(&json)?.is_array());
+    Ok(())
+}
+
+#[test]
 fn all_scores_match_the_api_in_artifact_order_including_stitched_frames() -> Result<()> {
     for task in [ModelTask::Classify, ModelTask::Tag, ModelTask::Segment] {
         let (p, model) = fixture(task)?;

@@ -10,7 +10,7 @@ waylon predict --model runs/detector/exports/best.bpk --source events/val --csv 
 waylon val --model runs/detector/exports/best.bpk --data events
 ```
 
-Choose new output paths. Open `plots/002.wav.svg` or read `results/002.wav.json` (seconds and Hz).
+Open `plots/002.wav.svg` or `results/002.wav.json` (seconds and Hz). Use `-o calls.jsonl` for one file.
 
 Filter with `--class low`. For overlapping windows, try `--trim-overlap` to reduce duplicate detections. For classes and tags, `--aggregate` ranks the whole recording.
 

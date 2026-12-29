@@ -13,7 +13,9 @@ use waylon::{
     tables::{PredictionCsv, RAVEN_SUFFIX},
 };
 
+mod output;
 mod windows;
+use output::JsonOutput;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, clap::ValueEnum)]
 enum Format {
@@ -86,13 +88,14 @@ pub struct PredictArgs {
     /// Keep each detection in the window nearest its time center before suppression.
     #[arg(long, hide_short_help = true, help_heading = "Detections")]
     trim_overlap: bool,
-    /// Return window and recording embeddings instead of labels.
+    /// Return window and recording embeddings as JSON.
     #[arg(long)]
     embeddings: bool,
     /// Include spatial features and shape. Implies --embeddings.
     #[arg(long, hide_short_help = true, help_heading = "Embeddings")]
     patch_embeddings: bool,
-    /// Save a file (.json, .csv, .selections.txt or .svg) or a directory for a folder.
+    /// Save a report (.json, .jsonl, .csv), a plot (.svg) or a Raven table (.selections.txt).
+    /// For a folder, use a report or a directory of per-recording files.
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Override the output format. Default JSON. Raven requires detections.
@@ -155,6 +158,17 @@ impl Job {
         }
         if let Some(output) = &self.output {
             match files.format {
+                Format::Json
+                    if output
+                        .extension()
+                        .is_some_and(|s| s.eq_ignore_ascii_case("jsonl")) =>
+                {
+                    save(output, |out| {
+                        serde_json::to_writer(&mut *out, &Payload(prediction))?;
+                        writeln!(out)?;
+                        Ok(())
+                    })?
+                }
                 Format::Json => save_json(output, &Payload(prediction))?,
                 Format::Csv => save(output, |writer| {
                     let mut table = files.csv(writer);
@@ -172,23 +186,7 @@ impl Job {
 impl PredictArgs {
     pub fn run(mut self) -> Result<()> {
         let folder = self.source.is_dir();
-        if !folder && let Some(file) = self.output.as_ref().and_then(|p| p.file_name()) {
-            let file = file.to_ascii_lowercase();
-            let name = file.to_string_lossy();
-            if name.ends_with(".svg") {
-                ensure!(
-                    self.format.is_none() && self.plot.is_none(),
-                    "use --plot for the SVG and --output for a separate results file"
-                );
-                self.plot = self.output.take();
-            } else if self.format.is_none() {
-                if name.ends_with(".csv") {
-                    self.format = Some(Format::Csv);
-                } else if name.ends_with(RAVEN_SUFFIX) {
-                    self.format = Some(Format::Raven);
-                }
-            }
-        }
+        let report = self.destinations(folder)?;
         let mut options = PredictOptions::default();
         if let Some(iou) = self.iou {
             options.iou = iou;
@@ -269,7 +267,7 @@ impl PredictArgs {
                 "--scores requires a classification, tagging or segmentation model"
             );
             ensure!(
-                format == Format::Json && self.plot.is_none(),
+                format == Format::Json && self.plot.is_none() && self.csv.is_none(),
                 "--scores requires JSON output"
             );
         }
@@ -315,19 +313,17 @@ impl PredictArgs {
             !(self.skip_existing || self.quiet)
                 || self.output.is_some()
                 || self.plot.is_some()
-                || self.csv.is_some(),
+                || self.csv.is_some()
+                || report.is_some(),
             "--skip-existing and --quiet require file output"
         );
-        if let Some(csv) = &self.csv {
-            require_new(csv)?;
-        }
         let extension = match format {
             Format::Json => ".json",
             Format::Csv => ".csv",
             Format::Raven => RAVEN_SUFFIX,
         };
         let single = if folder {
-            self.csv.as_deref()
+            self.csv.as_deref().or(report.as_deref())
         } else {
             self.csv.as_deref().or(self.output.as_deref())
         };
@@ -365,34 +361,26 @@ impl PredictArgs {
                 jobs.push(Job { path, output, plot });
             }
         }
+        let stdout = self.json
+            || ((self.scores || task == ModelTask::Embeddings)
+                && self.output.is_none()
+                && self.plot.is_none()
+                && report.is_none());
+        let mut json = JsonOutput::new(folder, stdout, self.quiet, report)?;
         if self.scores {
-            return windows::scores(
-                &predictor,
-                windows,
-                &jobs,
-                self.skip_errors,
-                folder,
-                self.json || self.output.is_none(),
-                self.quiet,
-            );
+            windows::scores(&predictor, windows, &jobs, self.skip_errors, &mut json)?;
+            return json.finish();
         }
         if task == ModelTask::Embeddings {
-            return windows::embeddings(
-                &predictor,
-                windows,
-                &jobs,
-                self.skip_errors,
-                folder,
-                self.json,
-                self.quiet,
-            );
+            windows::embeddings(&predictor, windows, &jobs, self.skip_errors, &mut json)?;
+            return json.finish();
         }
         let files = FileOptions {
             format,
             aggregate: windows.aggregate,
             include_empty: self.include_empty,
         };
-        let run = |writer: Option<&mut dyn Write>| -> Result<()> {
+        let mut run = |writer: Option<&mut dyn Write>| -> Result<()> {
             let mut table = writer.map(|w| files.csv(w));
             visit_predictions(
                 &jobs,
@@ -414,20 +402,18 @@ impl PredictArgs {
                         table.write(std::path::absolute(&job.path)?, &prediction)?;
                     }
                     job.save_files(&prediction, info, files)?;
-                    let open = if self.json {
-                        print_json(&job.path, folder, |out| {
+                    let open = json.write(
+                        &job.path,
+                        |out| {
                             if folder {
                                 serde_json::to_writer(out, &Payload(&prediction))?;
                             } else {
                                 serde_json::to_writer_pretty(out, &Payload(&prediction))?;
                             }
                             Ok(())
-                        })?
-                    } else if !self.quiet {
-                        crate::stdout(|out| show(out, &job.path, prediction))?
-                    } else {
-                        true
-                    };
+                        },
+                        |out| show(out, &job.path, &prediction),
+                    )?;
                     Ok(open || table.is_some())
                 },
             )?;
@@ -439,7 +425,8 @@ impl PredictArgs {
         match self.csv {
             Some(path) => save(&path, |writer| run(Some(writer))),
             None => run(None),
-        }
+        }?;
+        json.finish()
     }
 }
 
@@ -503,25 +490,6 @@ fn output_key(path: &Path) -> Result<PathBuf> {
     Ok(key)
 }
 
-fn print_json(
-    source: &Path,
-    folder: bool,
-    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
-) -> Result<bool> {
-    crate::stdout(|out| {
-        if folder {
-            out.write_all(br#"{"source":"#)?;
-            serde_json::to_writer(&mut *out, source)?;
-            out.write_all(br#","prediction":"#)?;
-        }
-        write(out)?;
-        if folder {
-            out.write_all(b"}")?;
-        }
-        writeln!(out)
-    })
-}
-
 // Keep the CLI's untagged JSON while allowing large spatial embeddings to
 // stream directly to the sink without a second heap tree or f64 conversion.
 struct Payload<'a>(&'a Prediction);
@@ -572,7 +540,7 @@ pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     })
 }
 
-fn show(out: &mut dyn Write, path: &Path, prediction: Prediction) -> io::Result<()> {
+fn show(out: &mut dyn Write, path: &Path, prediction: &Prediction) -> io::Result<()> {
     writeln!(out, "{}", path.display())?;
     if prediction.is_empty() {
         writeln!(out, "  No results")?;

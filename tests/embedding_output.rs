@@ -120,6 +120,20 @@ fn single_file_embeddings_keep_the_schema_with_and_without_patches() -> Result<(
             args.push("--patch-embeddings");
         }
         let row: Embeddings = serde_json::from_str(&project.run(&args))?;
+        let flag = if patches {
+            "--patch-embeddings"
+        } else {
+            "--embeddings"
+        };
+        let implicit: Embeddings = serde_json::from_str(&project.run(&[
+            "predict",
+            "--model",
+            "model.bpk",
+            "--source",
+            source,
+            flag,
+        ]))?;
+        assert_eq!(implicit, row);
         assert_eq!(
             row,
             model.predict_embeddings(project.path().join(source), patches)?
