@@ -460,7 +460,10 @@ fn folder_resume_writes_missing_outputs_and_reports_bad_inputs() -> Result<()> {
     fs::create_dir(&input)?;
     let audio = clips()?;
     audio[1].write_wav(input.join("a.wav"))?;
-    fs::write(input.join("b.wav"), b"bad")?;
+    // A bad fmt rate must return a decoder error even before the first packet.
+    let mut bad = fs::read(input.join("a.wav"))?;
+    bad[24..28].fill(0);
+    fs::write(input.join("b.wav"), bad)?;
     audio[2].write_wav(input.join("c.wav"))?;
     let base = [
         "predict",

@@ -6765,6 +6765,7 @@ dependencies = [
  "clap",
  "csv",
  "cubecl",
+ "extended",
  "hound",
  "llvm-sys",
  "mimalloc",

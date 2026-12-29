@@ -85,6 +85,61 @@ fn aiff_sound_chunk_header_is_excluded_from_the_frame_count() -> Result<()> {
     let audio = Audio::from_bytes(bytes)?;
     assert_eq!(audio.sample_rate, 44_100);
     assert_eq!(audio.samples, [0.0, 0.5, -1.0, 0.25]);
+    // Chunks after SSND must not become four extra PCM samples.
+    let mut tagged = bytes.to_vec();
+    tagged.extend_from_slice(b"ANNO\0\0\0\x04Test");
+    tagged[7] += 12;
+    assert_eq!(Audio::from_bytes(&tagged)?, audio);
+    tagged[28..38].fill(0);
+    let error = AudioSource::from(&tagged).inspect().unwrap_err();
+    assert!(error.to_string().contains("sample rate"), "{error}");
+    Ok(())
+}
+
+#[test]
+fn codec_padding_never_reaches_resampling_or_windowing() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    // FFmpeg -f lavfi -i anullsrc=r=16000:cl=mono -af atrim=end_sample=5000
+    // -c:a libvorbis -flags:a +bitexact -fflags +bitexact short.ogg
+    let vorbis = include_bytes!("fixtures/short.ogg");
+    // Same command with end_sample=55 and -c:a adpcm_ima_wav -block_size 32.
+    let ima = STANDARD.decode(concat!(
+        "UklGRlQAAABXQVZFZm10IBQAAAARAAEAgD4AAIA+AAAgAAQAAgA5AGZhY3QEAAAA",
+        "NwAAAGRhdGEgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+    ))?;
+    for (bytes, count) in [(vorbis.as_slice(), 5000), (ima.as_slice(), 55)] {
+        assert_eq!(Audio::from_bytes(bytes)?.samples.len(), count);
+        let mut lengths = vec![];
+        let info = AudioSource::from(bytes).visit_windows(32_000, count * 2, count * 2, |w| {
+            lengths.push(w.valid_samples);
+            Ok(())
+        })?;
+        assert_eq!(info.source_samples, count);
+        assert_eq!(lengths, [2 * count]);
+    }
+    Ok(())
+}
+
+#[test]
+fn flac_checks_known_streaminfo_totals_after_complete_blocks() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    // Five silent FLAC frames. Same source as short.ogg, with
+    // -c:a flac -flags:a +bitexact -fflags +bitexact -metadata_header_padding 0.
+    let mut bytes = STANDARD.decode(concat!(
+        "ZkxhQwAAACIEgASAAAALAAANA+gA8AAAE4i4XW+570Jg3PHOChsL/4DThAAADgYAAABmZm1wZWcAAAAA",
+        "//g1CAADAAAAakT/+DUIAQQAAAAGPP/4NQgCDQAAALK0//g1CAMKAAAA3sz/+HUIBAGH1QAAAKiX",
+    ))?;
+    assert_eq!(Audio::from_bytes(&bytes)?.samples.len(), 5000);
+    bytes.truncate(bytes.len() - 13);
+    let error = AudioSource::from(&bytes).inspect().unwrap_err();
+    assert!(
+        error.to_string().contains("expected 5000 frames"),
+        "{error}"
+    );
+    // Zero in the low 36 bits of STREAMINFO's packed field means unknown.
+    bytes[21] &= 0xf0;
+    bytes[22..26].fill(0);
+    assert_eq!(AudioSource::from(&bytes).inspect()?.samples, 4 * 1152);
     Ok(())
 }
 

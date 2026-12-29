@@ -264,6 +264,13 @@ pub(super) struct Timeline {
 }
 
 impl Timeline {
+    pub(super) fn limited(take: Option<u64>) -> Self {
+        Self {
+            take,
+            ..Default::default()
+        }
+    }
+
     pub(super) fn push(
         &mut self,
         mono: &[f32],
