@@ -2,6 +2,35 @@ use clap::ValueEnum;
 use serde::Serialize;
 use waylon::{ModelId, ModelTask, Result};
 
+pub fn classes(names: &[String], filter: &str, json: bool) -> Result<()> {
+    #[derive(Serialize)]
+    struct Class<'a> {
+        class_id: usize,
+        class_name: &'a str,
+    }
+
+    let query = filter.to_lowercase();
+    let matches: Vec<_> = names
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| query.is_empty() || name.to_lowercase().contains(&query))
+        .map(|(class_id, name)| Class {
+            class_id,
+            class_name: name,
+        })
+        .collect();
+    if json {
+        println!("{}", serde_json::to_string_pretty(&matches)?);
+    } else if matches.is_empty() {
+        eprintln!("No matching classes.");
+    } else {
+        for class in matches {
+            println!("{}", class.class_name);
+        }
+    }
+    Ok(())
+}
+
 #[derive(Serialize)]
 struct Entry {
     architecture: ModelId,

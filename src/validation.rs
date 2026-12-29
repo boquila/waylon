@@ -7,10 +7,7 @@ use crate::{
 };
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    collections::{HashMap, HashSet},
-    fmt,
-};
+use std::{collections::HashSet, fmt};
 
 /// Only held-out splits are selectable for evaluation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, clap::ValueEnum, Serialize, Deserialize)]
@@ -113,7 +110,7 @@ pub fn validate(
         "validation metrics require a supervised model"
     );
     let recordings = options.split.recordings(dataset)?;
-    let model_ids = model_class_ids(predictor.class_names(), &dataset.class_names)?;
+    let model_ids = predictor.class_ids(&dataset.class_names)?;
     let names = if task == ModelTask::Classify {
         predictor.class_names()
     } else {
@@ -134,10 +131,12 @@ pub fn validate(
         for (dataset_id, &model_id) in model_ids.iter().enumerate() {
             dataset_ids[model_id] = Some(dataset_id);
         }
-        detector = predictor.with_thresholds(PredictOptions {
-            confidence: options.confidence.min(0.001),
-            iou: options.iou,
-        })?;
+        detector = predictor
+            .with_thresholds(PredictOptions {
+                confidence: options.confidence.min(0.001),
+                iou: options.iou,
+            })?
+            .all_classes();
         &detector
     } else {
         predictor
@@ -200,28 +199,6 @@ pub fn validate(
         Split::Val => metrics.finish_validation(),
         Split::Test => metrics.finish(),
     }
-}
-
-fn model_class_ids(model: &[String], dataset: &[String]) -> Result<Vec<usize>> {
-    let ids: HashMap<_, _> = model
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (name, i))
-        .collect();
-    let mut seen = HashSet::new();
-    ensure!(
-        !dataset.is_empty(),
-        "the dataset must declare at least one class"
-    );
-    dataset
-        .iter()
-        .map(|name| {
-            ensure!(seen.insert(name), "duplicate dataset class {name:?}");
-            ids.get(name)
-                .copied()
-                .with_context(|| format!("dataset class {name:?} is absent from the model"))
-        })
-        .collect()
 }
 
 #[derive(Clone, Default)]
@@ -428,6 +405,10 @@ mod tests {
             let options = ValidationOptions::default();
             let expected = validate(&model, &data, options)?;
             assert_eq!(expected.recordings, 4);
+            assert_eq!(
+                validate(&model.with_classes(["extra"])?, &data, options)?,
+                expected
+            );
             for batch in [2, 3, 8] {
                 assert_eq!(
                     validate(&model, &data, ValidationOptions { batch, ..options })?,

@@ -2,9 +2,14 @@ use crate::{Detection, ModelSpec, event_iou};
 use std::collections::HashMap;
 
 /// Preserve ranking ties by class ID so CPU and GPU agree on all-zero logits.
-pub(crate) fn ranked(scores: &[f32], limit: usize, threshold: f32) -> Vec<usize> {
+pub(crate) fn ranked(
+    scores: &[f32],
+    limit: usize,
+    threshold: f32,
+    selected: Option<&[bool]>,
+) -> Vec<usize> {
     let mut ids: Vec<_> = (0..scores.len())
-        .filter(|&i| scores[i] >= threshold)
+        .filter(|&i| scores[i] >= threshold && selected.is_none_or(|mask| mask[i]))
         .collect();
     let cmp = |&a: &usize, &b: &usize| scores[b].total_cmp(&scores[a]).then(a.cmp(&b));
     if ids.len() > limit {
@@ -26,15 +31,25 @@ pub(crate) fn decode(
     grid: [usize; 2],
     spec: &ModelSpec,
     threshold: f32,
+    selected: Option<&[bool]>,
 ) -> Vec<Detection> {
     if spec.architecture == crate::ModelId::Net2d {
-        return crate::models::net2d::decode(data, &spec.class_names, &spec.audio, threshold);
+        return crate::models::net2d::decode_selected(
+            data,
+            &spec.class_names,
+            &spec.audio,
+            threshold,
+            selected,
+        );
     }
     let [height, width] = grid;
     let plane = width * height;
     let classes = spec.class_names.len();
     let mut peaks = Vec::new();
     for class in 0..classes {
+        if selected.is_some_and(|mask| !mask[class]) {
+            continue;
+        }
         let map = &data[class * plane..(class + 1) * plane];
         for (index, &logit) in map.iter().enumerate() {
             let confidence = sigmoid(logit);
@@ -135,7 +150,7 @@ mod tests {
         logits[1] = 8.;
         logits[2] = 7.;
         logits[9] = 6.;
-        let mut hits = decode(&logits, [2, 4], &spec, 0.2);
+        let mut hits = decode(&logits, [2, 4], &spec, 0.2, None);
         assert_eq!(hits.len(), 2);
         let hit = hits[0].clone();
         assert_eq!((hit.start_time, hit.end_time), (0.25, 0.5));
@@ -148,7 +163,26 @@ mod tests {
     }
 
     #[test]
+    fn selected_peaks_compete_for_the_entire_window_limit() {
+        let spec = ModelSpec::new(
+            ModelId::TinyCnn,
+            ModelTask::Detect,
+            vec!["a".into(), "b".into()],
+        );
+        let mut logits = vec![0.0; 6 * 600];
+        logits[..1200].fill(-20.);
+        for i in (0..600).step_by(2) {
+            logits[i] = 8.;
+        }
+        logits[610] = 6.;
+        let events = decode(&logits, [1, 600], &spec, 0.2, Some(&[false, true]));
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].class_id, 1);
+        assert_eq!(events[0].confidence, sigmoid(6.));
+    }
+
+    #[test]
     fn ranked_ties_keep_lowest_id() {
-        assert_eq!(ranked(&[0.4, 0.6, 0.4, 0.4], 2, 0.2), vec![1, 0]);
+        assert_eq!(ranked(&[0.4, 0.6, 0.4, 0.4], 2, 0.2, None), vec![1, 0]);
     }
 }

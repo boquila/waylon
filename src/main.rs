@@ -200,6 +200,9 @@ enum Command {
     Info {
         #[arg(long)]
         model: PathBuf,
+        /// List exact class names, optionally matching a case-insensitive substring.
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SUBSTRING")]
+        classes: Option<String>,
         #[arg(long)]
         json: bool,
     },
@@ -260,8 +263,15 @@ fn run(cmd: Command) -> Result<()> {
         Command::CheckGpu { json } => catalog_cli::check_gpu(json)?,
         Command::Data(args) => data_cli::run(args)?,
         Command::PackWeights(args) => args.run()?,
-        Command::Info { model, json } => {
+        Command::Info {
+            model,
+            classes,
+            json,
+        } => {
             let spec = ModelSpec::from_burnpack(&model)?;
+            if let Some(filter) = classes {
+                return catalog_cli::classes(&spec.class_names, &filter, json);
+            }
             if json {
                 println!("{}", serde_json::to_string_pretty(&spec)?);
             } else {

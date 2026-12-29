@@ -267,7 +267,7 @@ impl Metrics {
                 truth.len() == 1,
                 "classification requires exactly one ground-truth class"
             );
-            let top = ranked(scores, 5, 0.0);
+            let top = ranked(scores, 5, 0.0, None);
             self.classes[truth[0]].counts.positives += 1;
             self.classes[top[0]].counts.predicted += 1;
             self.classes[top[0]].counts.correct += usize::from(top[0] == truth[0]);

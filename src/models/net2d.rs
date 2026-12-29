@@ -225,6 +225,16 @@ pub fn decode(
     config: &AudioConfig,
     confidence: f32,
 ) -> Vec<Detection> {
+    decode_selected(data, names, config, confidence, None)
+}
+
+pub(crate) fn decode_selected(
+    data: &[f32],
+    names: &[String],
+    config: &AudioConfig,
+    confidence: f32,
+    selected: Option<&[bool]>,
+) -> Vec<Detection> {
     let width = config.frames();
     let height = config.n_bins;
     let classes = names.len();
@@ -238,11 +248,11 @@ pub fn decode(
         .map(|cell| foreground(data, classes, plane, cell))
         .collect();
 
-    // The local max filter is class-agnostic. Class selection occurs at each
-    // retained peak, after ranking by foreground probability.
+    // Keep the full foreground map for peak finding. Only eligible peaks
+    // compete for the 50 detection slots.
     let mut peaks = Vec::new();
-    for (cell, &(score, _)) in scores.iter().enumerate() {
-        if score < confidence || !score.is_finite() {
+    for (cell, &(score, id)) in scores.iter().enumerate() {
+        if score < confidence || !score.is_finite() || selected.is_some_and(|mask| !mask[id]) {
             continue;
         }
         let (row, col) = (cell / width, cell % width);
@@ -309,6 +319,14 @@ mod tests {
         assert_eq!(event.high_freq, 78_750.0);
         assert!(decode(&data, &names, &config, 0.81).is_empty());
         assert!(decode(&data[1..], &names, &config, 0.0).is_empty());
+        // Excluding the winning class cannot promote the lower nearby peak.
+        assert!(decode_selected(&data, &names, &config, 0.7, Some(&[true, false])).is_empty());
+        // More than 50 higher scores in class 0 must not hide the requested peak.
+        data[..51].fill(5.0);
+        assert_eq!(
+            decode_selected(&data, &names, &config, 0.7, Some(&[false, true])),
+            events
+        );
     }
 
     #[test]

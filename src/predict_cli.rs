@@ -40,6 +40,12 @@ pub struct PredictArgs {
     /// Results per window. Defaults to five classes or all above-threshold tags.
     #[arg(long)]
     top_k: Option<NonZeroUsize>,
+    /// Report this exact name before result limits. Repeat for more classes.
+    #[arg(long, value_name = "NAME", conflicts_with_all = ["classes", "embeddings", "patch_embeddings"])]
+    class: Vec<String>,
+    /// Read one exact name per line. List names with waylon info --model <MODEL> --classes.
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["embeddings", "patch_embeddings"])]
+    classes: Option<PathBuf>,
     /// Keep the strongest N detections across each recording after suppression.
     #[arg(long, hide_short_help = true, help_heading = "Detections")]
     max_detections: Option<NonZeroUsize>,
@@ -80,7 +86,31 @@ impl PredictArgs {
             confidence: self.confidence,
             iou: self.iou,
         };
-        let predictor = self.compute.load(self.model, options)?;
+        let names = match self.classes {
+            Some(path) => {
+                let text = fs::read_to_string(&path)
+                    .with_context(|| format!("reading classes from {}", path.display()))?;
+                let names: Vec<_> = text
+                    .trim_start_matches('\u{feff}')
+                    .lines()
+                    .filter(|line| !line.trim().is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                ensure!(
+                    !names.is_empty(),
+                    "{} contains no class names",
+                    path.display()
+                );
+                names
+            }
+            None => self.class,
+        };
+        let mut predictor = self.compute.load(self.model, options)?;
+        if !names.is_empty() {
+            predictor = predictor.with_classes(names).context(
+                "selecting classes (list names with waylon info --model <MODEL> --classes)",
+            )?;
+        }
         let format = self.format.unwrap_or_default();
         if format != Format::Json {
             ensure!(

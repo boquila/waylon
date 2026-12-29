@@ -81,7 +81,7 @@ impl Verifier {
         let freq_tol = 2e-6 * cfg.max_hz() + 2e-4;
         let tolerance = [SCORE_EPS, 0.0, time_tol, time_tol, freq_tol, freq_tol];
         let [_, h, w] = self.shape;
-        let mut expected = postprocess::decode(dense, [h, w], &self.spec, 0.0);
+        let mut expected = postprocess::decode(dense, [h, w], &self.spec, 0.0, None);
         let cutoff = if expected.len() == self.count {
             expected[self.count - 1].confidence
         } else {
@@ -206,7 +206,7 @@ mod tests {
         dense[..64].fill(-100.0);
         dense[9] = 4.0;
         dense[32 + 21] = 4.0;
-        let mut events = postprocess::decode(&dense, [4, 8], &verifier.spec, 0.1);
+        let mut events = postprocess::decode(&dense, [4, 8], &verifier.spec, 0.1, None);
         assert_eq!(events.len(), 2);
         events.reverse();
         let check = |events| verifier.compare(&dense, events, false, &mut [0.0; 6]);
@@ -240,7 +240,7 @@ mod tests {
         dense[2 * plane..].fill(1.0);
         dense[5] = 30.0;
         dense[6] = 40.0;
-        let mut events = postprocess::decode(&dense, [128, 500], &verifier.spec, 0.1);
+        let mut events = postprocess::decode(&dense, [128, 500], &verifier.spec, 0.1, None);
         assert_eq!(events.len(), 2);
         events.pop();
         assert!(

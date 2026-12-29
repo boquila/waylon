@@ -1,17 +1,18 @@
+mod common;
+
 use burn_store::{ModuleSnapshot, SafetensorsStore};
-use std::fs;
+use std::{fs, path::Path};
 use waylon::{
     Audio, AudioSource, Detection, Device, ModelId, ModelSpec, ModelTask, PredictOptions,
     Prediction, Predictor, Result, WindowOptions, WindowPrediction, pack_weights_to,
 };
 
-fn predictor(task: ModelTask) -> Result<Predictor> {
-    let dir = tempfile::tempdir()?;
-    let weights = dir.path().join("model.safetensors");
+fn artifact(dir: &Path, task: ModelTask, names: &[&str]) -> Result<()> {
+    let weights = dir.join("model.safetensors");
     let manifest = weights.with_extension("json");
     let pack = weights.with_extension("bpk");
     let id = ModelId::TinyCnn;
-    let mut spec = ModelSpec::new(id, task, vec!["a".into(), "b".into()]);
+    let mut spec = ModelSpec::new(id, task, names.iter().map(|s| s.to_string()).collect());
     if task == ModelTask::Embeddings {
         spec.class_names.clear();
     }
@@ -28,13 +29,78 @@ fn predictor(task: ModelTask) -> Result<Predictor> {
     }
     spec.init(&device)?.save_into(&mut store)?;
     pack_weights_to(id, weights, manifest, &pack)?;
+    Ok(())
+}
+
+fn predictor(task: ModelTask) -> Result<Predictor> {
+    let dir = tempfile::tempdir()?;
+    artifact(dir.path(), task, &["a", "b"])?;
     Predictor::with_options_from_bytes(
-        fs::read(pack)?,
+        fs::read(dir.path().join("model.bpk"))?,
         PredictOptions {
             confidence: 0.,
             ..Default::default()
         },
     )
+}
+
+#[test]
+fn cli_finds_and_reuses_literal_names() -> Result<()> {
+    let p = common::Project::demo("classify");
+    let names = ["Noise", "Call, α", "Call, β"];
+    artifact(p.path(), ModelTask::Classify, &names)?;
+    let info = ["info", "--model", "model.bpk", "--classes"];
+    assert_eq!(p.run(&info), "Noise\nCall, α\nCall, β\n");
+    let list = p.run(&[&info[..], &["CALL"]].concat());
+    assert_eq!(list, "Call, α\nCall, β\n");
+    let json: serde_json::Value =
+        serde_json::from_str(&p.run(&[&info[..], &["Β", "--json"]].concat()))?;
+    assert_eq!(
+        json,
+        serde_json::json!([{"class_id":2, "class_name":"Call, β"}])
+    );
+    let path = p.path().join("names.txt");
+    fs::write(&path, format!("\u{feff}{}\r\n", list.replace('\n', "\r\n")))?;
+    let predict = [
+        "predict",
+        "--model",
+        "model.bpk",
+        "--source",
+        "demo/val/low/000.wav",
+        "--json",
+    ];
+    let selected = p.run(&[&predict[..], &["--classes", "names.txt"]].concat());
+    let repeated = p.run(&[&predict[..], &["--class", names[2], "--class", names[1]]].concat());
+    assert_eq!(selected, repeated);
+    let mut ids = serde_json::from_str::<Vec<waylon::Classification>>(&selected)?
+        .into_iter()
+        .map(|row| row.class_id)
+        .collect::<Vec<_>>();
+    ids.sort_unstable();
+    assert_eq!(ids, [1, 2]);
+    fs::write(path, "  \n\n")?;
+    for (flags, reason) in [
+        (&["--classes", "names.txt"][..], "no class names"),
+        (&["--class", "noise"], "unknown class"),
+        (&["--class", "Noise", "--class", "Noise"], "duplicate class"),
+        (
+            &["--class", "Noise", "--classes", "names.txt"],
+            "cannot be used with",
+        ),
+        (&["--class", "Noise", "--embeddings"], "cannot be used with"),
+        (
+            &["--classes", "names.txt", "--patch-embeddings"],
+            "cannot be used with",
+        ),
+    ] {
+        let output = p.invoke(&[&predict[..], flags].concat());
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains(reason),
+            "{flags:?}"
+        );
+    }
+    Ok(())
 }
 
 // Changing the batch shape can change the reduction order of a matrix
@@ -339,6 +405,64 @@ fn live_windows(
     }
     rows.extend(stream.finish()?);
     Ok(rows)
+}
+
+#[test]
+fn class_selection_precedes_limits_in_files_and_live_windows() -> Result<()> {
+    let clip = &clips()?[0];
+    let options = WindowOptions {
+        top_k: Some(1),
+        max_detections: Some(1),
+        ..Default::default()
+    };
+    for task in [ModelTask::Classify, ModelTask::Tag, ModelTask::Detect] {
+        let model = predictor(task)?;
+        assert!(model.with_classes(Vec::<String>::new()).is_err());
+        let first = model.inference_with(clip, options)?;
+        let winner = match &first {
+            Prediction::Classifications(rows) | Prediction::Tags(rows) => rows[0].class_id,
+            Prediction::Detections(rows) => rows[0].class_id,
+            _ => unreachable!(),
+        };
+        let id = 1 - winner;
+        let selected = model
+            .with_classes([&model.class_names()[id]])?
+            .with_thresholds(model.options())?;
+        assert_eq!(selected.class_names(), model.class_names());
+        let result = selected.inference_with(clip, options)?;
+        assert_eq!(result.len(), 1);
+        assert_eq!(
+            live_windows(&selected, &clip.samples, options)?[0].prediction,
+            result
+        );
+        if let Some(rows) = result.classifications() {
+            let scores = model.predict_scores(clip, options)?;
+            assert_eq!(rows[0].class_id, id);
+            assert_eq!(rows[0].confidence, scores[0].scores[id]);
+            assert_eq!(selected.predict_scores(clip, options)?, scores);
+            assert_eq!(
+                selected.predict_embeddings(clip, false)?,
+                model.predict_embeddings(clip, false)?
+            );
+        } else {
+            let events = model.predict(clip)?;
+            let best = events
+                .iter()
+                .filter(|e| e.class_id == id)
+                .map(|e| e.confidence)
+                .max_by(f32::total_cmp);
+            let event = &result.detections().unwrap()[0];
+            assert_eq!(event.class_id, id);
+            assert_eq!(Some(event.confidence), best);
+        }
+        assert_eq!(selected.all_classes().inference_with(clip, options)?, first);
+    }
+    assert!(
+        predictor(ModelTask::Embeddings)?
+            .with_classes(["a"])
+            .is_err()
+    );
+    Ok(())
 }
 
 #[test]

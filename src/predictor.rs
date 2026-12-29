@@ -13,6 +13,7 @@ use burn::tensor::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     ops::Deref,
     path::{Path, PathBuf},
 };
@@ -111,6 +112,7 @@ pub struct Predictor {
     pub(crate) frontend: Frontend,
     pub(crate) device: Device,
     options: PredictOptions,
+    report_classes: Option<Vec<bool>>,
 }
 
 impl Predictor {
@@ -261,6 +263,7 @@ impl Predictor {
             spec,
             frontend,
             options: options.validate()?,
+            report_classes: None,
             device,
         })
     }
@@ -298,9 +301,58 @@ impl Predictor {
             frontend: self.frontend.clone(),
             net: self.net.clone(),
             options: options.validate()?,
+            report_classes: self.report_classes.clone(),
             device: self.device.clone(),
         })
     }
+
+    /// Report only these exact names before ranking or limiting detections.
+    /// Replaces any previous selection and keeps the original IDs and scores.
+    /// Raw scores, embeddings and validation are unaffected.
+    pub fn with_classes(&self, names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self> {
+        ensure!(
+            self.task() != ModelTask::Embeddings,
+            "embedding models have no classes"
+        );
+        let mut selected = vec![false; self.class_names().len()];
+        for id in self.class_ids(names)? {
+            selected[id] = true;
+        }
+        let mut predictor = self.with_thresholds(self.options)?;
+        predictor.report_classes = Some(selected);
+        Ok(predictor)
+    }
+
+    /// Clear the selection made by [`Self::with_classes`].
+    pub fn all_classes(mut self) -> Self {
+        self.report_classes = None;
+        self
+    }
+
+    pub(crate) fn class_ids(
+        &self,
+        names: impl IntoIterator<Item = impl AsRef<str>>,
+    ) -> Result<Vec<usize>> {
+        let lookup: HashMap<_, _> = self
+            .class_names()
+            .iter()
+            .enumerate()
+            .map(|(i, name)| (name.as_str(), i))
+            .collect();
+        let mut seen = HashSet::new();
+        let mut ids = Vec::new();
+        for name in names {
+            let name = name.as_ref();
+            let &id = lookup
+                .get(name)
+                .with_context(|| format!("unknown class {name:?}"))?;
+            ensure!(seen.insert(id), "duplicate class {name:?}");
+            ids.push(id);
+        }
+        ensure!(!ids.is_empty(), "provide at least one class name");
+        Ok(ids)
+    }
+
     pub fn task(&self) -> ModelTask {
         self.spec.task
     }
@@ -397,7 +449,12 @@ impl Predictor {
                         .iter()
                         .zip(scores.chunks_exact(self.class_names().len()))
                     {
-                        for class_id in postprocess::ranked(row, limit, threshold) {
+                        for class_id in postprocess::ranked(
+                            row,
+                            limit,
+                            threshold,
+                            self.report_classes.as_deref(),
+                        ) {
                             recordings[span.recording].classes.push(Classification {
                                 class_id,
                                 class_name: self.class_names()[class_id].clone(),
@@ -415,8 +472,13 @@ impl Predictor {
                     let [_, c, h, w] = raw.dims();
                     let data = values(raw)?;
                     for (span, map) in batch.iter().zip(data.chunks_exact(c * h * w)) {
-                        let decoded =
-                            postprocess::decode(map, [h, w], &self.spec, self.options.confidence);
+                        let decoded = postprocess::decode(
+                            map,
+                            [h, w],
+                            &self.spec,
+                            self.options.confidence,
+                            self.report_classes.as_deref(),
+                        );
                         for mut event in decoded {
                             event.start_time = (event.start_time + span.start).max(span.start);
                             event.end_time = (event.end_time + span.start).min(span.end);
