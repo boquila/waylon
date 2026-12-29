@@ -287,8 +287,9 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
     Ok(manifest)
 }
 
-pub(super) fn read_options(path: &Path) -> Result<TrainOptions> {
-    Ok(read_manifest(path)?.state.options)
+pub(super) fn read_validation(path: &Path) -> Result<(crate::ModelTask, TrainOptions)> {
+    let state = read_manifest(path)?.state;
+    Ok((state.spec.task, state.options))
 }
 
 fn read_payload(path: &Path, expected: &str, name: &str) -> Result<burn_pack::Bytes> {

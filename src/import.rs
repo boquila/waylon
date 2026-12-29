@@ -42,7 +42,7 @@ pub struct ImportOptions {
         help_heading = "Conversion"
     )]
     pub index_column: Option<String>,
-    /// Override the converted task. Use embeddings to drop a classification head.
+    /// Override the converted task. See 'waylon models --pretrained' for download options.
     #[arg(long)]
     pub task: Option<ModelTask>,
     /// Multiply EfficientNet-B0/B3 logits by this positive factor.
@@ -69,7 +69,19 @@ impl ModelId {
 
     /// A verified download is available, directly or via a format conversion.
     pub const fn has_pretrained_weights(self) -> bool {
-        self.has_official_weights() || matches!(self, Self::EfficientNetB3 | Self::Yolo11s)
+        !self.pretrained_tasks().is_empty()
+    }
+
+    /// Tasks available from the downloadable checkpoint, with the converter default first.
+    pub const fn pretrained_tasks(self) -> &'static [ModelTask] {
+        use ModelTask::{Classify, Detect, Embeddings, Tag};
+        match self {
+            Self::Cnn6 => &[Tag],
+            Self::MobileNetV1 | Self::AstBase => &[Tag, Classify, Embeddings],
+            Self::EfficientNetB3 => &[Classify, Tag, Embeddings],
+            Self::Yolo11s => &[Detect],
+            _ => &[],
+        }
     }
 
     fn converter(self) -> Result<&'static str> {
@@ -131,6 +143,12 @@ pub fn import_weights(
                 architecture.has_pretrained_weights(),
                 "no download for {architecture}. Use --source with local weights or run 'waylon models --pretrained'"
             );
+            if let Some(task) = options.task {
+                ensure!(
+                    architecture.pretrained_tasks().contains(&task),
+                    "no {task} download for {architecture}. Run 'waylon models --pretrained --task {task}'"
+                );
+            }
             ensure!(
                 options.labels.is_none(),
                 "pretrained downloads supply their own labels"

@@ -762,16 +762,26 @@ pub enum ValidationSource {
 
 /// Read the held-out evaluation settings used when this checkpoint was saved.
 pub fn checkpoint_validation_options(path: impl AsRef<Path>) -> Result<ValidationOptions> {
-    let options = checkpoint::read_options(path.as_ref())?;
-    Ok(ValidationOptions {
-        batch: options.batch_size,
-        confidence: options.val_confidence,
-        iou: options.val_iou,
-        max_detections: options.max_detections,
-        rolling_floor: false,
-        trim_overlap: options.trim_overlap,
-        split: Split::Val,
-    })
+    Ok(checkpoint_validation_settings(path)?.1)
+}
+
+/// Read the task and validation defaults without loading model weights.
+pub fn checkpoint_validation_settings(
+    path: impl AsRef<Path>,
+) -> Result<(ModelTask, ValidationOptions)> {
+    let (task, options) = checkpoint::read_validation(path.as_ref())?;
+    Ok((
+        task,
+        ValidationOptions {
+            batch: options.batch_size,
+            confidence: options.val_confidence,
+            iou: options.val_iou,
+            max_detections: options.max_detections,
+            rolling_floor: false,
+            trim_overlap: options.trim_overlap,
+            split: Split::Val,
+        },
+    ))
 }
 
 pub fn validate(checkpoint: PathBuf) -> Result<ValidationSummary> {

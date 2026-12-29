@@ -336,6 +336,14 @@ fn contrastive_pretraining_frozen_probe_and_distillation() -> Result<()> {
     let metrics = json(p.run(&["val", "--checkpoint", CHECKPOINT, "--json"]));
     assert_eq!(metrics["pairs"], 8);
     assert_eq!(metrics["batch"], 4);
+    for source in [
+        &["--checkpoint", CHECKPOINT][..],
+        &["--model", MODEL, "--data", DATA],
+    ] {
+        for flag in ["--confidence", "--iou", "--max-detections"] {
+            reject(&p, &[&["val"][..], source, &[flag, "1"]].concat(), flag);
+        }
+    }
     let clip = p.path().join(CLASS);
     let frozen = encoder.predict_embeddings(&clip, true)?;
     assert!(encoder.inference(&clip)?.embeddings().is_some());
@@ -355,6 +363,11 @@ fn contrastive_pretraining_frozen_probe_and_distillation() -> Result<()> {
     let probe_path = "runs/probe/exports/last.bpk";
     let probe = Model::new(p.path().join(probe_path))?;
     assert_eq!(probe.task(), ModelTask::Classify);
+    reject(
+        &p,
+        &["val", "--model", probe_path, "--data", DATA, "--iou", "0.5"],
+        "--iou",
+    );
     assert_eq!(probe.predict_embeddings(&clip, true)?, frozen);
     p.run(&[
         "train",

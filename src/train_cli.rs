@@ -3,7 +3,7 @@ use anyhow::{Context, ensure};
 use clap::{ArgGroup, Args};
 use std::path::PathBuf;
 use waylon::{
-    ModelId, Result,
+    ModelId, ModelSpec, ModelTask, Result,
     augmentation::AugmentConfig,
     training::{
         AudioOverrides, BackboneTuning, RuntimeOverrides, TrainOptions, TrainingInitialization,
@@ -321,10 +321,13 @@ impl TrainArgs {
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("source").required(true).multiple(false).args(["model","checkpoint"])))]
 pub struct ValArgs {
+    /// Inference Burnpack to evaluate with --data.
     #[arg(long, requires = "data")]
     model: Option<PathBuf>,
+    /// Dataset YAML or directory containing the selected split.
     #[arg(long, requires = "model")]
     data: Option<PathBuf>,
+    /// Training checkpoint directory. Uses its saved dataset and defaults.
     #[arg(long)]
     checkpoint: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "cpu")]
@@ -332,12 +335,13 @@ pub struct ValArgs {
     /// Defaults to the checkpoint setting or 8 for an inference artifact.
     #[arg(long)]
     batch: Option<usize>,
+    /// Dataset split to evaluate.
     #[arg(long, value_enum, default_value = "val")]
     split: Split,
-    /// Defaults to the checkpoint setting or 0.25 for an inference artifact.
+    /// Tag or detection threshold for precision and recall. Defaults to the checkpoint or 0.25.
     #[arg(long)]
     confidence: Option<f32>,
-    /// Defaults to the checkpoint setting or 0.45 for an inference artifact.
+    /// Detection suppression IoU. Defaults to the checkpoint or 0.45.
     #[arg(long)]
     iou: Option<f32>,
     /// Maximum detections kept per recording after suppression.
@@ -349,29 +353,39 @@ pub struct ValArgs {
     /// Keep detections from the nearest window center in overlapping regions.
     #[arg(long, hide_short_help = true)]
     trim_overlap: bool,
+    /// Print metrics as JSON.
     #[arg(long)]
     json: bool,
 }
 
 impl ValArgs {
     pub fn run(self) -> Result<()> {
-        let defaults = self
-            .checkpoint
-            .as_ref()
-            .map(runtime::checkpoint_validation_options)
-            .transpose()?
-            .unwrap_or(ValidationOptions {
-                batch: 8,
-                ..Default::default()
-            });
-        let source = if let Some(path) = self.checkpoint {
-            ValidationSource::Checkpoint(path)
+        let (source, task, defaults) = if let Some(path) = self.checkpoint {
+            let (task, defaults) = runtime::checkpoint_validation_settings(&path)?;
+            (ValidationSource::Checkpoint(path), task, defaults)
         } else {
-            ValidationSource::Model {
-                model: self.model.unwrap(),
-                data: self.data.unwrap(),
-            }
+            let model = self.model.unwrap();
+            let task = ModelSpec::from_burnpack(&model)?.task;
+            (
+                ValidationSource::Model {
+                    model,
+                    data: self.data.unwrap(),
+                },
+                task,
+                ValidationOptions {
+                    batch: 8,
+                    ..Default::default()
+                },
+            )
         };
+        ensure!(
+            self.confidence.is_none() || matches!(task, ModelTask::Tag | ModelTask::Detect),
+            "--confidence requires a tagger or detector"
+        );
+        ensure!(
+            task == ModelTask::Detect || (self.iou.is_none() && self.max_detections.is_none()),
+            "--iou and --max-detections require a detector"
+        );
         let result = runtime::validate_with_options(
             source,
             self.device.resolve()?,

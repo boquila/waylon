@@ -68,6 +68,42 @@ fn filters_use_the_same_catalog_as_the_model_loader() {
 }
 
 #[test]
+fn download_tasks_follow_converter_defaults_and_options() {
+    use ModelTask::{Classify, Detect, Embeddings, Tag};
+
+    let downloads = models(&["--pretrained"]);
+    for (model, tasks) in [
+        (ModelId::Cnn6, &[Tag][..]),
+        (ModelId::MobileNetV1, &[Tag, Classify, Embeddings]),
+        (ModelId::AstBase, &[Tag, Classify, Embeddings]),
+        (ModelId::EfficientNetB3, &[Classify, Tag, Embeddings]),
+        (ModelId::Yolo11s, &[Detect]),
+    ] {
+        let entry = downloads
+            .iter()
+            .find(|e| e["architecture"] == model.as_str())
+            .unwrap();
+        assert_eq!(entry["tasks"], serde_json::json!(tasks));
+        assert_eq!(model.pretrained_tasks(), tasks);
+    }
+
+    for task in ["classify", "embeddings"] {
+        let entries = models(&["--pretrained", "--task", task]);
+        assert!(entries.iter().all(|e| e["architecture"] != "cnn6"));
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["architecture"] == "efficientnet-b3")
+        );
+        let entries = models(&["--official", "--task", task]);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e["architecture"] != "cnn6"));
+    }
+    let tags = models(&["--pretrained", "--task", "tag"]);
+    assert!(tags.iter().any(|e| e["architecture"] == "cnn6"));
+}
+
+#[test]
 fn incompatible_weight_inputs_fail_before_conversion() {
     let prefix = ["pack-weights", "--architecture", "mobilenet-v1"];
     for invalid in [
@@ -99,6 +135,20 @@ fn incompatible_weight_inputs_fail_before_conversion() {
     let output = cli(&args);
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("--official supports"));
+    assert!(!dest.exists());
+
+    let output = cli(&[
+        "pack-weights",
+        "--architecture",
+        "cnn6",
+        "--pretrained",
+        "--task",
+        "embeddings",
+        "--output",
+        path,
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no embeddings download for cnn6"));
     assert!(!dest.exists());
 
     std::fs::write(&dest, b"preserve").unwrap();

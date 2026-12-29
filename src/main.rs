@@ -120,10 +120,10 @@ struct Args {
 enum Command {
     /// List architectures, input sizes and supported tasks.
     Models {
-        /// Only architectures trainable on this task.
+        /// Filter training tasks, or download tasks with --pretrained.
         #[arg(long)]
         task: Option<ModelTask>,
-        /// Only architectures with downloadable weights.
+        /// Show downloadable tasks with the default first.
         #[arg(long)]
         pretrained: bool,
         #[arg(long, hide = true, conflicts_with = "pretrained")]

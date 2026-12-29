@@ -44,12 +44,12 @@ struct Entry {
 }
 
 pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: bool) -> Result<()> {
+    let downloads = pretrained || official;
     let entries: Vec<_> = ModelId::value_variants()
         .iter()
         .copied()
         .filter(|model| !pretrained || model.has_pretrained_weights())
         .filter(|model| !official || model.has_official_weights())
-        .filter(|model| task.is_none_or(|t| model.supports(t)))
         .map(|architecture| {
             let audio = architecture.audio_config();
             Entry {
@@ -58,15 +58,20 @@ pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: b
                 window_size: audio.window_size,
                 input_size: [audio.n_bins, audio.frames()],
                 embedding_dim: architecture.embedding_dim(),
-                tasks: ModelTask::value_variants()
-                    .iter()
-                    .copied()
-                    .filter(|&task| architecture.supports(task))
-                    .collect(),
+                tasks: if downloads {
+                    architecture.pretrained_tasks().to_vec()
+                } else {
+                    ModelTask::value_variants()
+                        .iter()
+                        .copied()
+                        .filter(|&task| architecture.supports(task))
+                        .collect()
+                },
                 official: architecture.has_official_weights(),
                 pretrained: architecture.has_pretrained_weights(),
             }
         })
+        .filter(|entry| task.is_none_or(|t| entry.tasks.contains(&t)))
         .collect();
 
     if json {
@@ -77,8 +82,13 @@ pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: b
         println!("No matching models. Run 'waylon models' to see every architecture.");
         return Ok(());
     }
+    let tasks = if downloads {
+        "Download tasks (default first)"
+    } else {
+        "Training tasks"
+    };
     println!(
-        "{:<20} {:>7} {:>7} {:>10}   Tasks",
+        "{:<20} {:>7} {:>7} {:>10}   {tasks}",
         "Architecture", "Seconds", "Hz", "Input"
     );
     for entry in &entries {
@@ -101,7 +111,14 @@ pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: b
         );
     }
     if entries.iter().any(|e| e.pretrained) {
-        println!("\n* Download with 'waylon pack-weights --architecture <name> --pretrained'");
+        if downloads {
+            let flag = task.map(|t| format!(" --task {t}")).unwrap_or_default();
+            println!(
+                "\n* Download with 'waylon pack-weights --architecture <name> --pretrained{flag}'"
+            );
+        } else {
+            println!("\n* See 'waylon models --pretrained' for downloadable tasks.");
+        }
     }
     Ok(())
 }
