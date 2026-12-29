@@ -1,4 +1,4 @@
-//! Recording-level validation for classification, tagging and detection.
+//! Recording-level validation for classification, tagging, segmentation and detection.
 //!
 //! Compute AP from all supplied scores. The confidence threshold only controls
 //! precision, recall and F1. For detection, perform NMS and combine overlapping
@@ -12,10 +12,12 @@ use std::{
     fmt,
 };
 
+mod segment;
+
 const IOUS: [f32; 10] = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95];
 
-/// Per-class counts and ratios at the configured confidence. Detection
-/// precision and recall use IoU 0.50. AP is undefined without positives.
+/// Per-class counts and ratios at the configured confidence. Detections
+/// use IoU 0.50. Segments use onset and offset tolerances.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ClassMetrics {
     pub class_id: usize,
@@ -26,6 +28,7 @@ pub struct ClassMetrics {
     pub precision: f64,
     pub recall: f64,
     pub f1: f64,
+    /// Tag AP over recordings or segment AP over frames. Undefined without positives.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ap: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +50,7 @@ pub struct ValidationMetrics {
     pub top5: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub macro_f1: Option<f64>,
+    /// Mean AP across classes, using recording scores for tags and frame scores for segments.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub map: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -70,7 +74,7 @@ pub struct ValidationMetrics {
 }
 
 impl ValidationMetrics {
-    /// Checkpoint selection uses top-1 accuracy, tag mAP, or detection
+    /// Checkpoint selection uses top-1 accuracy, tag or frame mAP, or detection
     /// mAP50–95. A split with no positive examples receives zero fitness.
     pub fn fitness(&self) -> f64 {
         self.top1.or(self.map).or(self.map50_95).unwrap_or(0.0)
@@ -92,6 +96,17 @@ impl fmt::Display for ValidationMetrics {
                 );
             }
             ModelTask::Tag => write!(out, "  mAP {}", score(self.map))?,
+            ModelTask::Segment => {
+                return write!(
+                    out,
+                    "  frame mAP {}  event F1 {}  macro F1 {}  precision {}  recall {}",
+                    score(self.map),
+                    score(self.f1),
+                    score(self.macro_f1),
+                    score(self.precision),
+                    score(self.recall)
+                );
+            }
             ModelTask::Detect => write!(
                 out,
                 "  mAP50 {}  mAP50-95 {}",
@@ -142,7 +157,7 @@ fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
 
 struct Score {
     confidence: f32,
-    // Bit k records a match at IOUS[k]. Tagging uses only the first bit.
+    // Bit k records a match at IOUS[k]. Tags and frames use the first bit.
     hits: u16,
 }
 
@@ -189,8 +204,8 @@ impl Class {
                 .sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
         }
         if support > 0 {
-            if task == ModelTask::Tag {
-                result.ap = Some(tag_ap(&self.scores, support));
+            if matches!(task, ModelTask::Tag | ModelTask::Segment) {
+                result.ap = tag_ap(&self.scores);
             } else if task == ModelTask::Detect {
                 let ap = std::array::from_fn::<_, { IOUS.len() }, _>(|i| {
                     detection_ap(&self.scores, support, i)
@@ -243,13 +258,7 @@ impl Metrics {
         })
     }
 
-    /// Supply every class probability in class-table order. For classification,
-    /// pass one true ID. Tagging accepts any set of IDs, including an empty set.
-    pub fn update_scores(&mut self, truth: &[usize], scores: &[f32]) -> Result<()> {
-        ensure!(
-            self.task != ModelTask::Detect,
-            "use update_detections for a detection model"
-        );
+    fn check_scores(&self, scores: &[f32]) -> Result<()> {
         ensure!(
             scores.len() == self.classes.len(),
             "one probability per class is required"
@@ -258,6 +267,17 @@ impl Metrics {
             scores.iter().all(|s| (0.0..=1.0).contains(s)),
             "probabilities must be finite and between 0 and 1"
         );
+        Ok(())
+    }
+
+    /// Supply every class probability in class-table order. For classification,
+    /// pass one true ID. Tagging accepts any set of IDs, including an empty set.
+    pub fn update_scores(&mut self, truth: &[usize], scores: &[f32]) -> Result<()> {
+        ensure!(
+            matches!(self.task, ModelTask::Classify | ModelTask::Tag),
+            "update_scores requires classification or tagging"
+        );
+        self.check_scores(scores)?;
         ensure!(
             truth.iter().all(|&id| id < self.classes.len()),
             "unknown ground-truth class ID"
@@ -299,7 +319,7 @@ impl Metrics {
     pub fn update_detections(&mut self, truth: &[Event], predictions: &[Detection]) -> Result<()> {
         ensure!(
             self.task == ModelTask::Detect,
-            "use update_scores for classification or tagging"
+            "update_detections requires a detector"
         );
         // Validate first so a malformed recording never partially updates the report.
         for event in truth
@@ -368,7 +388,11 @@ impl Metrics {
     fn finish_inner(mut self, tune: bool) -> Result<ValidationMetrics> {
         ensure!(self.recordings > 0, "cannot evaluate an empty split");
         let classify = self.task == ModelTask::Classify;
-        let tune = tune && !classify && self.classes.iter().any(|c| c.counts.positives != 0);
+        // Changing a frame threshold can split or merge events. Ranking the
+        // existing segments by peak confidence cannot reproduce this.
+        let tune = tune
+            && matches!(self.task, ModelTask::Tag | ModelTask::Detect)
+            && self.classes.iter().any(|c| c.counts.positives != 0);
         let mut total = Counts::default();
         let mut classes = Vec::with_capacity(self.classes.len());
         for (id, (state, name)) in self.classes.iter_mut().zip(self.class_names).enumerate() {
@@ -480,7 +504,7 @@ fn match_event(targets: &mut [Target], prediction: &Event) -> u16 {
 
 // Each distinct score is one precision-recall threshold. Grouping ties avoids
 // an artificial ranking between recordings with identical probabilities.
-fn tag_ap(scores: &[Score], support: usize) -> f64 {
+fn tag_ap(scores: &[Score]) -> Option<f64> {
     let (mut seen, mut hits, mut sum) = (0, 0, 0.0);
     for group in scores.chunk_by(|a, b| a.confidence == b.confidence) {
         let gain = group.iter().filter(|s| s.hits != 0).count();
@@ -488,7 +512,9 @@ fn tag_ap(scores: &[Score], support: usize) -> f64 {
         hits += gain;
         sum += gain as f64 * ratio(hits, seen);
     }
-    sum / support as f64
+    // For segments, each overlapping frame is positive, independent of the
+    // number of annotated events that overlap it.
+    (hits != 0).then(|| sum / hits as f64)
 }
 
 // COCO-style precision envelope sampled at recall 0, 0.01, ..., 1. Only a

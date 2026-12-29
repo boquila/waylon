@@ -1,6 +1,6 @@
 //! Standalone spectrograms with predictions in source coordinates.
 
-use crate::{AudioInfo, AudioSource, Classification, Detection, Prediction, Result};
+use crate::{AudioInfo, AudioSource, Classification, Detection, Prediction, Result, Segment};
 use anyhow::ensure;
 use std::fmt::Write;
 
@@ -25,16 +25,27 @@ pub fn plot_svg<'a>(
     let caption = match prediction {
         Prediction::Classifications(items) => summary("class", items)?,
         Prediction::Tags(items) => summary("tag", items)?,
-        Prediction::Detections(events) => match events.len() {
-            1 => "1 detection".to_owned(),
-            count if count > MAX_EVENTS => format!("Top {MAX_EVENTS} of {count} detections"),
-            count => format!("{count} detections"),
-        },
+        Prediction::Detections(events) => event_count(events.len(), "detection"),
+        Prediction::Segments(events) => event_count(events.len(), "segment"),
         Prediction::Embeddings(e) => {
             return plot_embedding_svg(source, info, e.audio_embedding.len(), e.windows.len());
         }
     };
-    render(source.into(), info, &caption, prediction.detections())
+    render(
+        source.into(),
+        info,
+        &caption,
+        prediction.detections(),
+        prediction.segments(),
+    )
+}
+
+fn event_count(count: usize, kind: &str) -> String {
+    match count {
+        1 => format!("1 {kind}"),
+        count if count > MAX_EVENTS => format!("Top {MAX_EVENTS} of {count} {kind}s"),
+        count => format!("{count} {kind}s"),
+    }
 }
 
 /// Render a spectrogram after visiting embeddings without retaining the windows.
@@ -46,7 +57,7 @@ pub fn plot_embedding_svg<'a>(
 ) -> Result<String> {
     let plural = if windows == 1 { "" } else { "s" };
     let caption = format!("{dimension}-dimensional embedding   ·   {windows} window{plural}");
-    render(source.into(), info, &caption, None)
+    render(source.into(), info, &caption, None, None)
 }
 
 fn render(
@@ -54,6 +65,7 @@ fn render(
     info: AudioInfo,
     caption: &str,
     events: Option<&[Detection]>,
+    segments: Option<&[Segment]>,
 ) -> Result<String> {
     ensure!(
         info.source_rate > 0 && info.source_samples > 0,
@@ -66,6 +78,9 @@ fn render(
     let title = xml(&short(&name, 40));
     let image = spectrum::heatmap(source, info)?;
     let duration = info.duration();
+    let (timeline, extra) = segment_bars(segments.unwrap_or_default(), duration)?;
+    let height = 500 + extra;
+    let time_y = 483 + extra;
     let nyquist = f64::from(info.source_rate) / 2.0;
     let (time, unit) = if duration < 0.001 {
         (duration * 1e6, "µs")
@@ -85,16 +100,16 @@ fn render(
         decimal(time)
     );
     let mut svg = format!(
-        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" aria-labelledby="title description" width="1080" height="500" viewBox="0 0 1080 500" font-family="Inter, Segoe UI, DejaVu Sans, sans-serif" font-size="16" fill="#26354e">
+        r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" aria-labelledby="title description" width="1080" height="{height}" viewBox="0 0 1080 {height}" font-family="Inter, Segoe UI, DejaVu Sans, sans-serif" font-size="16" fill="#26354e">
 <title id="title">{title} — {caption}</title>
 <desc id="description">Spectrogram at {meta}. Frequency increases upwards. Power is relative to the recording peak.</desc>
-<rect width="1080" height="500" fill="#fafbfd"/>
+<rect width="1080" height="{height}" fill="#fafbfd"/>
 <text x="{LEFT}" y="40" font-weight="700" font-size="26" fill="#111e36">{title}</text>
 <text x="{LEFT}" y="68" font-size="17">{caption}</text>
 <text x="986" y="40" text-anchor="end" font-size="17">{meta}</text>
 <image x="{LEFT}" y="{TOP}" width="{WIDTH}" height="{HEIGHT}" preserveAspectRatio="none" xlink:href="data:image/png;base64,{image}"/>
 <text transform="translate(24 256) rotate(-90)" text-anchor="middle" font-weight="600" font-size="18">Frequency ({hz})</text>
-<text x="536" y="483" text-anchor="middle" font-weight="600" font-size="18">Time ({unit})</text>
+<text x="536" y="{time_y}" text-anchor="middle" font-weight="600" font-size="18">Time ({unit})</text>
 "##
     );
     for (position, label) in ticks(time, 8.0) {
@@ -133,6 +148,7 @@ fn render(
     if let Some(events) = events {
         annotate(&mut svg, events, duration, nyquist)?;
     }
+    svg.push_str(&timeline);
     svg.push_str("</svg>\n");
     Ok(svg)
 }
@@ -240,8 +256,81 @@ impl Rect {
     }
 }
 
+fn strongest<T>(events: &[T], score: impl Fn(&T) -> f32) -> Vec<&T> {
+    let mut top: Vec<&T> = Vec::new();
+    for event in events {
+        let index = top.partition_point(|old| score(old) >= score(event));
+        if index < MAX_EVENTS {
+            top.insert(index, event);
+            top.truncate(MAX_EVENTS);
+        }
+    }
+    top
+}
+
+fn label_width(text: &str) -> f64 {
+    18.0 + text
+        .chars()
+        .map(|ch| if ch.is_ascii() { 10.0 } else { 16.0 })
+        .sum::<f64>()
+}
+
+// Keep time-only annotations below the spectrogram. Assign each bar to
+// the first lane with space for both its interval and its label.
+fn segment_bars(events: &[Segment], duration: f64) -> Result<(String, usize)> {
+    const COLORS: [&str; 6] = [
+        "#006d63", "#9b5b00", "#536b02", "#84289d", "#ae460d", "#20549e",
+    ];
+    const LANE: usize = 38;
+    for event in events {
+        event.interval().validate()?;
+        ensure!(
+            event.end_time <= duration as f32 && (0.0..=1.0).contains(&event.confidence),
+            "segment outside recording or invalid confidence"
+        );
+    }
+    let mut top = strongest(events, |e| e.confidence);
+    top.sort_by(|a, b| a.start_time.total_cmp(&b.start_time));
+    let mut svg = String::new();
+    let mut ends = Vec::new();
+    for event in top {
+        let x = LEFT + WIDTH * f64::from(event.start_time) / duration;
+        let w = (WIDTH * f64::from(event.end_time - event.start_time) / duration).max(0.001);
+        let score = event.confidence * 100.0;
+        let text = format!("{} {score:.1}%", short(&event.class_name, 24));
+        let half = label_width(&text) / 2.0;
+        let center = (x + w / 2.0).clamp(LEFT + half, LEFT + WIDTH - half);
+        let left = x.min(center - half);
+        let right = (x + w).max(center + half);
+        let lane = ends
+            .iter()
+            .position(|&end| end + 4.0 <= left)
+            .unwrap_or(ends.len());
+        if lane == ends.len() {
+            ends.push(right);
+        } else {
+            ends[lane] = right;
+        }
+        let y = 462 + lane * LANE;
+        let color = COLORS[event.class_id % COLORS.len()];
+        writeln!(
+            svg,
+            r#"<g fill="{color}">
+<title>{} · {score:.1}% peak · {:.4}–{:.4} s</title>
+<rect x="{x:.3}" y="{y}" width="{w:.3}" height="8" rx="2" stroke="{color}"/>
+<text x="{center:.2}" y="{}" text-anchor="middle" font-family="Consolas, DejaVu Sans Mono, monospace" font-size="15" font-weight="700">{}</text>
+</g>"#,
+            xml(&short(&event.class_name, 120)),
+            event.start_time,
+            event.end_time,
+            y + 26,
+            xml(&text)
+        )?;
+    }
+    Ok((svg, LANE * ends.len()))
+}
+
 fn annotate(svg: &mut String, events: &[Detection], duration: f64, nyquist: f64) -> Result<()> {
-    let mut top: Vec<&Detection> = Vec::new();
     for event in events {
         ensure!(
             (0.0..=1.0).contains(&event.confidence)
@@ -253,12 +342,8 @@ fn annotate(svg: &mut String, events: &[Detection], duration: f64, nyquist: f64)
                 && event.high_freq <= nyquist as f32,
             "detection outside recording or invalid confidence"
         );
-        let index = top.partition_point(|old| old.confidence >= event.confidence);
-        if index < MAX_EVENTS {
-            top.insert(index, event);
-            top.truncate(MAX_EVENTS);
-        }
     }
+    let top = strongest(events, |e| e.confidence);
 
     const COLORS: [&str; 6] = [
         "#55ffdf", "#ffda67", "#c5ff76", "#efaaff", "#ffb08f", "#93d5ff",
@@ -301,11 +386,7 @@ fn annotate(svg: &mut String, events: &[Detection], duration: f64, nyquist: f64)
             short(&event.class_name, 24),
             100.0 * event.confidence
         );
-        let w = 18.0
-            + text
-                .chars()
-                .map(|ch| if ch.is_ascii() { 10.0 } else { 16.0 })
-                .sum::<f64>();
+        let w = label_width(&text);
         let h = 27.0;
         let x = bounds.x.min(LEFT + WIDTH - w);
         for y in [

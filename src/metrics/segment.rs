@@ -1,0 +1,146 @@
+use super::{Metrics, Score};
+use crate::{ModelTask, Result, Segment, WindowScores, dataset::Interval};
+use anyhow::ensure;
+
+impl Metrics {
+    /// Score one recording with segments decoded at the configured confidence
+    /// and all its nonoverlapping frames in chronological order. Each frame
+    /// supplies one probability per class in the evaluator's class order.
+    ///
+    /// F1 uses one-to-one event matching within each class. Allow 200 ms
+    /// onset error and the greater of 200 ms or 20% of the reference duration
+    /// for the offset. AP uses every frame overlapping a reference as positive.
+    pub fn update_segments(
+        &mut self,
+        truth: &[Interval],
+        predictions: &[Segment],
+        frames: &[WindowScores],
+    ) -> Result<()> {
+        ensure!(
+            self.task == ModelTask::Segment,
+            "update_segments requires segmentation"
+        );
+        ensure!(!frames.is_empty(), "expected at least one frame");
+        let mut last_end = 0.0;
+        for frame in frames {
+            ensure!(
+                last_end <= frame.start_time
+                    && frame.start_time < frame.end_time
+                    && frame.end_time.is_finite(),
+                "frames must be finite, ordered, nonnegative and nonoverlapping"
+            );
+            self.check_scores(&frame.scores)?;
+            last_end = frame.end_time;
+        }
+
+        let mut groups = vec![(Vec::new(), Vec::new()); self.classes.len()];
+        for &event in truth {
+            event.validate()?;
+            ensure!(event.class_id < groups.len(), "unknown reference class ID");
+            groups[event.class_id].0.push(event);
+        }
+        for prediction in predictions {
+            let event = prediction.interval();
+            event.validate()?;
+            ensure!(event.class_id < groups.len(), "unknown segment class ID");
+            ensure!(
+                (0.0..=1.0).contains(&prediction.confidence),
+                "invalid segment confidence"
+            );
+            if prediction.confidence >= self.confidence {
+                groups[event.class_id].1.push(event);
+            }
+        }
+
+        for (id, (mut targets, mut estimates)) in groups.into_iter().enumerate() {
+            let by_onset = |a: &Interval, b: &Interval| a.start_time.total_cmp(&b.start_time);
+            targets.sort_unstable_by(by_onset);
+            estimates.sort_unstable_by(by_onset);
+            let class = &mut self.classes[id];
+            class.counts.positives += targets.len();
+            class.counts.predicted += estimates.len();
+            class.counts.correct += matches(&targets, &estimates);
+
+            // The first unexpired reference starts earliest, even when
+            // same-class events overlap or nest. Frame intervals are half-open.
+            let mut active = targets.as_slice();
+            class.scores.reserve(frames.len());
+            for frame in frames {
+                while active
+                    .first()
+                    .is_some_and(|t| t.end_time <= frame.start_time)
+                {
+                    active = &active[1..];
+                }
+                let hit = active
+                    .first()
+                    .is_some_and(|t| t.start_time < frame.end_time);
+                class.scores.push(Score {
+                    confidence: frame.scores[id],
+                    hits: u16::from(hit),
+                });
+            }
+        }
+        self.recordings += 1;
+        Ok(())
+    }
+}
+
+// DCASE Task 4 event collars with sed_eval's optimal matching mode.
+// https://dcase.community/challenge2023/task-sound-event-detection-with-weak-labels-and-synthetic-soundscapes
+const COLLAR: f32 = 0.2;
+
+/// Maximum bipartite matching without a recording-length adjacency matrix.
+/// Find an augmenting path for each reference, revisiting earlier assignments
+/// when needed. Both lists are sorted by onset.
+fn matches(targets: &[Interval], estimates: &[Interval]) -> usize {
+    if targets.is_empty() || estimates.is_empty() {
+        return 0;
+    }
+    let mut owner = vec![None; estimates.len()];
+    let mut seen = vec![usize::MAX; estimates.len()];
+    let mut previous = vec![None; targets.len()];
+    let mut queue = Vec::new();
+    let mut count = 0;
+    for root in 0..targets.len() {
+        if count == estimates.len() {
+            break;
+        }
+        queue.clear();
+        queue.push(root);
+        let mut cursor = 0;
+        'search: while let Some(&current) = queue.get(cursor) {
+            cursor += 1;
+            let event = targets[current];
+            let offset = COLLAR.max(0.2 * (event.end_time - event.start_time));
+            let first = estimates.partition_point(|e| e.start_time + COLLAR < event.start_time);
+            for slot in first..estimates.len() {
+                let estimate = estimates[slot];
+                if estimate.start_time > event.start_time + COLLAR {
+                    break;
+                }
+                if seen[slot] == root
+                    || estimate.end_time + offset < event.end_time
+                    || event.end_time + offset < estimate.end_time
+                {
+                    continue;
+                }
+                seen[slot] = root;
+                if let Some(displaced) = owner[slot] {
+                    previous[displaced] = Some((current, slot));
+                    queue.push(displaced);
+                } else {
+                    owner[slot] = Some(current);
+                    let mut index = current;
+                    while let Some((parent, occupied)) = previous[index] {
+                        owner[occupied] = Some(parent);
+                        index = parent;
+                    }
+                    count += 1;
+                    break 'search;
+                }
+            }
+        }
+    }
+    count
+}

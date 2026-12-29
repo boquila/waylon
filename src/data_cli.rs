@@ -11,6 +11,7 @@ use waylon::{ModelId, ModelTask, Result, dataset};
   waylon data inspect --path sounds/data.yaml --verify-audio --check
   waylon data split --path clips --val 0.2 --test 0.1 --out-dir splits
   waylon data convert --path events/data.yaml --to classify --out-dir clips
+  waylon data convert --path events --to segment --out-dir intervals
   waylon data convert --path events/data.yaml --to tag --window-size 3 --out-dir tags
   waylon data convert --path events --to detect --architecture yolo11n --out-dir fitted
   waylon data resample --path clips/data.yaml --sample-rate 32000 --out-dir resampled")]
@@ -101,7 +102,7 @@ enum DataCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Crop events, aggregate tags, fit detector bands or remove labels.
+    /// Crop events, keep their times, aggregate tags, fit bands or remove labels.
     Convert {
         #[command(flatten)]
         source: Source,
@@ -111,13 +112,13 @@ enum DataCommand {
         /// For --to detect, clip events to this detector's default frequency range.
         #[arg(long, hide_possible_values = true)]
         architecture: Option<ModelId>,
-        /// New dataset directory. Detection CSVs reference the original recordings.
+        /// New dataset directory. Detect and segment reference the source recordings.
         #[arg(long)]
         out_dir: PathBuf,
         /// Seconds of context to add on both sides of classification clips.
         #[arg(long, default_value_t = 0.0)]
         padding: f32,
-        /// Split detections into non-overlapping tag clips of this many seconds.
+        /// Split timed events into non-overlapping tag clips of this many seconds.
         #[arg(long, value_name = "SECONDS")]
         window_size: Option<f32>,
         /// Preview counts without writing files.

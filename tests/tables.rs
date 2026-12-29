@@ -152,6 +152,10 @@ fn model(root: &Path, task: ModelTask) -> Result<()> {
     spec.audio.window_size = 0.32;
     spec.audio.stride = 0.16;
     spec.audio.n_bins = 32;
+    if task == ModelTask::Segment {
+        // Silence maps to zero so the randomly initialized head cannot saturate.
+        spec.audio.compression = waylon::features::Compression::Pcen;
+    }
     spec.init(&Device::flex())?
         .save_into(&mut SafetensorsStore::from_file(&weights))?;
     fs::write(&manifest, serde_json::to_vec(&spec)?)?;
@@ -185,6 +189,56 @@ fn predict_recognizes_single_file_output_suffixes() -> Result<()> {
         let contents = fs::read_to_string(root.join(name))?;
         assert!(contents.starts_with(prefix), "{name}");
     }
+    Ok(())
+}
+
+#[test]
+fn cli_include_empty_keeps_valid_negatives_and_skips_decoder_failures() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    model(root, ModelTask::Segment)?;
+    fs::create_dir(root.join("audio"))?;
+    Audio::new(vec![0.; 7654], 16000)?.write_wav(root.join("audio/a.wav"))?;
+    fs::write(root.join("audio/b.wav"), b"broken")?;
+    let predict = |source: &str, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(root)
+            .args([
+                "predict",
+                "--model",
+                "best.bpk",
+                "--confidence",
+                "1",
+                "--include-empty",
+                "--quiet",
+                "--source",
+                source,
+            ])
+            .args(flags)
+            .output()
+    };
+    let combined = predict("audio", &["--csv", "all.csv", "--skip-errors"])?;
+    assert!(
+        combined.status.success(),
+        "{}",
+        String::from_utf8_lossy(&combined.stderr)
+    );
+    assert!(String::from_utf8_lossy(&combined.stderr).contains("b.wav"));
+    assert!(predict("audio/a.wav", &["-o", "one.csv"])?.status.success());
+    let all = fs::read(root.join("all.csv"))?;
+    assert_eq!(all, fs::read(root.join("one.csv"))?);
+    let records = csv::Reader::from_reader(all.as_slice())
+        .into_records()
+        .collect::<csv::Result<Vec<_>>>()?;
+    assert_eq!(records.len(), 1);
+    assert!(Path::new(&records[0][0]).ends_with("audio/a.wav"));
+    assert!(records[0].iter().skip(1).all(str::is_empty));
+    assert!(
+        !predict("audio/a.wav", &["-o", "out.json"])?
+            .status
+            .success()
+    );
+    assert!(!root.join("out.json").exists());
     Ok(())
 }
 

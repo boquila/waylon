@@ -41,7 +41,8 @@ fn class_order(teacher: &ModelSpec, student: &ModelSpec, temperature: f32) -> Re
         "teacher temperature must be positive with a finite, nonzero square"
     );
     ensure!(
-        teacher.task != ModelTask::Detect && student.task != ModelTask::Detect,
+        !matches!(teacher.task, ModelTask::Detect | ModelTask::Segment)
+            && !matches!(student.task, ModelTask::Detect | ModelTask::Segment),
         "distillation supports classification, tagging and embedding pretraining"
     );
     ensure!(
@@ -180,7 +181,7 @@ impl Teacher {
         );
         let target = match self.model.forward(input) {
             Output::Logits(x) | Output::Embeddings(x) => x,
-            Output::Dense(_) => bail!("cannot distill detection outputs"),
+            Output::Dense(_) | Output::Frames(_) => bail!("cannot distill dense outputs"),
         };
         // The target stays constant when joined to the student graph, without
         // a host round trip or any recorded teacher operations.
@@ -198,7 +199,7 @@ impl Teacher {
                 self.temperature,
                 self.task == ModelTask::Tag,
             ),
-            ModelTask::Detect => bail!("cannot distill detection outputs"),
+            ModelTask::Detect | ModelTask::Segment => bail!("cannot distill dense outputs"),
         })
     }
 }

@@ -53,6 +53,7 @@ impl ModelId {
             Self::AstBase => AudioConfig::ast(),
             Self::Cnn6 => AudioConfig::cnn6(),
             Self::MobileNetV1 => AudioConfig::mobilenet_v1(),
+            Self::Fmn04 | Self::Fmn10 => AudioConfig::frame_mel(),
             Self::Net2d => AudioConfig::net2d(),
             Self::Yolo11n | Self::Yolo11s => AudioConfig::yolo11(),
             Self::EfficientNetV2S => AudioConfig::efficientnet_v2_s(),
@@ -77,6 +78,7 @@ impl ModelId {
             Self::EfficientNetDual if audio.compression != Compression::DualPower => "dual-power",
             Self::EfficientNetV2S if audio.compression != Compression::DbImage => "normalized dB",
             Self::Net2d if audio.compression != Compression::PcenDenoise => "PCEN denoising",
+            Self::Fmn04 | Self::Fmn10 if audio.compression != Compression::FrameMel => "frame-mel",
             Self::Yolo11n | Self::Yolo11s if audio.framing != Framing::Clip => "log-floor clip",
             _ => return Ok(()),
         };

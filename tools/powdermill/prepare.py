@@ -2,7 +2,7 @@
 # requires-python = ">=3.11"
 # dependencies = []
 # ///
-"""Prepare day-disjoint Powdermill detection data and optional three-second tags.
+"""Prepare day-disjoint Powdermill boxes, species intervals and three-second tags.
 
 Chronister et al. (2021), https://doi.org/10.1002/ecy.3329
 CC0 recordings and annotations, https://zenodo.org/records/4656848
@@ -121,9 +121,28 @@ def detection(root, out):
     return records
 
 
-def tags(source, records, out):
+def intervals(records, vocabulary, out):
+    """Keep the original recordings and the species names seen during training."""
+    out.mkdir()
+    for split, recordings in records.items():
+        ignored = 0
+        with (out / f"{split}.csv").open("w", newline="", encoding="utf-8") as file:
+            writer = csv.writer(file, lineterminator="\n")
+            writer.writerow(("path", "label", "start_time", "end_time", "group"))
+            for path, date, events in recordings:
+                audio = f"../detect/{path}"
+                kept = [e for e in events if e[0] in vocabulary]
+                ignored += len(events) - len(kept)
+                for code, start, end, *_ in kept:
+                    writer.writerow((audio, code, start, end, date))
+                if not kept:
+                    writer.writerow((audio, "", "", "", date))
+        print(f"{split}  {len(recordings)} recordings, {ignored} events outside training vocabulary")
+    (out / "data.yaml").write_text("task: segment\n" + SPLITS, encoding="utf-8")
+
+
+def tags(source, records, vocabulary, out):
     (out / "clips").mkdir(parents=True)
-    vocabulary = {event[0] for _, _, events in records["train"] for event in events}
     print(f"Tagging {len(vocabulary)} classes observed in training")
     for split, recordings in records.items():
         ignored = 0
@@ -150,9 +169,12 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", required=True, type=Path, help="Cache archives and create detect/data.yaml")
     parser.add_argument("--tags", action="store_true", help="Also create tag/data.yaml with 3-second WAVs")
+    parser.add_argument("--segments", action="store_true", help="Also create segment/data.yaml with species intervals")
     args = parser.parse_args()
     root = args.out_dir
-    for name in (["detect", "tag"] if args.tags else ["detect"]):
+    for name, enabled in (("detect", True), ("tag", args.tags), ("segment", args.segments)):
+        if not enabled:
+            continue
         if (root / name).exists() or (root / name).is_symlink():
             parser.error(f"{root / name} already exists. Choose a new directory.")
     root.mkdir(exist_ok=True, parents=True)
@@ -162,8 +184,13 @@ def main():
         records = detection(root, stage / "detect")
         (stage / "detect").rename(root / "detect")
         print(root / "detect/data.yaml", flush=True)
+        vocabulary = {event[0] for _, _, events in records["train"] for event in events}
+        if args.segments:
+            intervals(records, vocabulary, stage / "segment")
+            (stage / "segment").rename(root / "segment")
+            print(root / "segment/data.yaml")
         if args.tags:
-            tags(root / "detect", records, stage / "tag")
+            tags(root / "detect", records, vocabulary, stage / "tag")
             (stage / "tag").rename(root / "tag")
             print(root / "tag/data.yaml")
 

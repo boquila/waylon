@@ -34,7 +34,7 @@ pub struct ClassCount {
 #[derive(Debug, Clone, Serialize)]
 pub struct SplitReport {
     pub recordings: usize,
-    /// Event boxes for detection, distinct file/class pairs for classification and tagging.
+    /// Boxes or intervals for timed tasks, distinct file/class pairs otherwise.
     pub labels: usize,
     pub background_recordings: usize,
     pub audio_bytes: u64,
@@ -76,12 +76,12 @@ impl SplitReport {
         }
         for &id in &recording.labels {
             self.classes[id].recordings += 1;
-            if recording.events.is_empty() {
+            if recording.events.is_empty() && recording.intervals.is_empty() {
                 self.classes[id].labels += 1;
                 self.labels += 1;
             }
         }
-        for event in &recording.events {
+        for event in recording.occurrences() {
             self.classes[event.class_id].labels += 1;
             self.labels += 1;
         }

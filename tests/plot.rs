@@ -3,7 +3,7 @@ use std::{f32::consts::TAU, io::Cursor};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use waylon::{
     Audio, AudioInfo, AudioSource, Classification, Detection, Embeddings, Prediction, Result,
-    plot::plot_svg,
+    Segment, plot::plot_svg,
 };
 
 fn pixels(svg: &str) -> Result<(usize, Vec<u8>)> {
@@ -124,6 +124,35 @@ fn tiny_silent_clip_with_scores_embeddings_and_invalid_metadata() -> Result<()> 
     assert!(plot_svg(&audio, info, &prediction)?.contains("16-dimensional embedding"));
     assert!(plot_svg(&audio, AudioInfo::default(), &prediction).is_err());
     assert!(plot_svg(&audio, info, &Prediction::Detections(vec![event()])).is_err());
+    Ok(())
+}
+
+#[test]
+fn time_only_bars_use_source_times_and_separate_overlapping_labels() -> Result<()> {
+    let audio = Audio::new(vec![0.0; 8000], 8000)?;
+    let info = AudioSource::from(&audio).visit_samples(16_000, |_| Ok(()))?;
+    let segment = |class_id, start_time, end_time| Segment {
+        class_id,
+        class_name: format!("a<&{class_id}>"),
+        start_time,
+        end_time,
+        confidence: 0.875,
+    };
+    let events = Prediction::Segments(vec![
+        segment(1, 0.25, 0.625),
+        segment(0, 0.0, 0.5),
+        segment(0, 0.75, 1.0),
+    ]);
+    let svg = plot_svg(&audio, info, &events)?;
+    assert!(svg.contains("3 segments"));
+    assert!(svg.contains("a&lt;&amp;0&gt; 87.5%"));
+    assert!(svg.contains("87.5% peak · 0.2500–0.6250 s</title>"));
+    assert!(svg.contains(r#"x="86.000" y="462" width="450.000""#));
+    assert!(svg.contains(r#"x="311.000" y="500" width="337.500""#));
+    assert!(svg.contains(r#"x="761.000" y="462" width="225.000""#));
+    assert!(svg.contains(r#"viewBox="0 0 1080 576""#));
+    let invalid = Prediction::Segments(vec![segment(1, 0., 1.01)]);
+    assert!(plot_svg(&audio, info, &invalid).is_err());
     Ok(())
 }
 

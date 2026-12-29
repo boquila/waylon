@@ -67,6 +67,8 @@ pub enum Compression {
     LogFloor,
     /// Kaldi log-mel filterbanks with per-frame pre-emphasis and AST normalization.
     Kaldi,
+    /// Full-waveform pre-emphasis and normalized log power for frame-wise MobileNets.
+    FrameMel,
     /// Two squared mel projections of the real FFT, compressed by the encoder.
     DualPower,
     /// Power in dB relative to 1, with a floor at -100 dB.
@@ -142,6 +144,21 @@ impl Default for AudioConfig {
 }
 
 impl AudioConfig {
+    /// Ten seconds of 16 kHz audio as 128 bands by 1,000 centered frames.
+    /// See [EfficientSED](https://github.com/theMoro/EfficientSED/tree/e3449bfd1f4922b81d82410ed842653f462bfca8/models/efficient_cnns/fmn).
+    pub fn frame_mel() -> Self {
+        Self {
+            window_size: 10.,
+            stride: 10.,
+            win_length: Some(400),
+            n_bins: 128,
+            f_max: Some(7000.),
+            compression: Compression::FrameMel,
+            framing: Framing::Reflect,
+            ..Self::default()
+        }
+    }
+
     /// 96 complete 25 ms frames with a 10 ms hop and 64 mel bands.
     pub fn mobilenet_v1() -> Self {
         Self {
@@ -236,7 +253,12 @@ impl AudioConfig {
         match self.framing {
             Framing::Clip => floor::FRAMES,
             Framing::Same => self.window_samples().div_ceil(self.hop_length),
-            Framing::Reflect => (self.window_samples() / self.hop_length).saturating_add(1),
+            Framing::Reflect => {
+                let samples = self
+                    .window_samples()
+                    .saturating_sub(usize::from(self.compression == Compression::FrameMel));
+                (samples / self.hop_length).saturating_add(1)
+            }
             Framing::Valid => self
                 .window_samples()
                 .checked_sub(self.win_length.unwrap_or(self.n_fft))
@@ -318,6 +340,16 @@ impl AudioConfig {
         }
         if self.compression == Compression::Kaldi {
             ast::validate(self)?;
+        }
+        if self.compression == Compression::FrameMel {
+            ensure!(
+                *self
+                    == Self {
+                        stride: self.stride,
+                        ..Self::frame_mel()
+                    },
+                "frame-mel requires the frame-wise MobileNet frontend geometry"
+            );
         }
         if self.compression == Compression::DualPower {
             dual::validate(self)?;
@@ -413,7 +445,10 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
     };
     let edges: Vec<_> = if config.compression == Compression::DualPower {
         dual::edges(config)
-    } else if config.compression == Compression::Kaldi {
+    } else if matches!(
+        config.compression,
+        Compression::Kaldi | Compression::FrameMel
+    ) {
         ast::edges(config)
     } else {
         (0..rows + 2)
@@ -432,7 +467,7 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
             let hz = f64::from(config.sample_rate) * i as f64 / config.n_fft as f64;
             if matches!(
                 config.compression,
-                Compression::DualPower | Compression::Kaldi
+                Compression::DualPower | Compression::Kaldi | Compression::FrameMel
             ) {
                 f64::from(dual::mel(hz as f32))
             } else if config.scale == FrequencyScale::Mel && !area_normalized {
@@ -478,7 +513,7 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
     // its original amplitude. Other transforms use a periodic Hann.
     let (period, scale) = match config.compression {
         Compression::Log | Compression::Pcen => (active - 1, 2.0 / (active - 1) as f64),
-        Compression::Kaldi => (active - 1, 1.0),
+        Compression::Kaldi | Compression::FrameMel => (active - 1, 1.0),
         _ => (active, 1.0),
     };
     for (i, dst) in window[offset..offset + active].iter_mut().enumerate() {
@@ -486,7 +521,10 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
         // Match the single-precision window in the reference transform.
         if config.compression == Compression::DualPower {
             *dst = dual::hann(i, period);
-        } else if config.compression == Compression::Kaldi {
+        } else if matches!(
+            config.compression,
+            Compression::Kaldi | Compression::FrameMel
+        ) {
             let phase = (std::f64::consts::TAU / period as f64) as f32 * i as f32;
             *dst = 0.5 * (1.0 - phase.cos());
         } else if config.compression == Compression::PcenDenoise {
@@ -625,8 +663,16 @@ impl Frontend {
     fn transform_window(&self, mut padded: Vec<f32>) -> Result<Vec<f32>> {
         let config = &self.config;
         if config.framing == Framing::Reflect {
-            let samples = config.window_samples();
+            let mut samples = config.window_samples();
             let [left, _] = config.padding();
+            if config.compression == Compression::FrameMel {
+                // Conv1d([-0.97, 1]) on the complete, zero-filled recording
+                // precedes reflection, so it shortens the signal by one sample.
+                samples -= 1;
+                for i in left..left + samples {
+                    padded[i] = padded[i + 1] - 0.97 * padded[i];
+                }
+            }
             for i in 1..=left {
                 padded[left - i] = padded[left + i];
                 padded[left + samples - 1 + i] = padded[left + samples - 1 - i];
@@ -660,9 +706,10 @@ impl Frontend {
             fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch)?;
             for (dst, bin) in energy.iter_mut().zip(&spectrum) {
                 *dst = match config.compression {
-                    Compression::Decibels | Compression::DbImage | Compression::Kaldi => {
-                        bin.norm_sqr()
-                    }
+                    Compression::Decibels
+                    | Compression::DbImage
+                    | Compression::Kaldi
+                    | Compression::FrameMel => bin.norm_sqr(),
                     _ => bin.norm_sqr().sqrt(),
                 };
             }
@@ -714,6 +761,11 @@ impl Frontend {
             }
             Compression::Kaldi => {
                 result = ast::process(config, result);
+            }
+            Compression::FrameMel => {
+                for x in &mut result {
+                    *x = (x.max(1e-7).ln() + 4.5) / 5.;
+                }
             }
         }
         ensure!(

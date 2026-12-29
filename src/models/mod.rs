@@ -7,6 +7,7 @@ mod compact;
 pub mod efficientnet;
 pub mod efficientnet_dual;
 pub mod efficientnet_v2;
+pub mod fmn;
 mod fold;
 pub mod mobilenet;
 pub mod net2d;
@@ -40,6 +41,7 @@ impl ModelId {
             Self::AstTiny => ast::Variant::Tiny.channels(),
             Self::AstBase => ast::Variant::Base.channels(),
             Self::MobileNetV1 => mobilenet::CHANNELS,
+            Self::Fmn04 | Self::Fmn10 => fmn::channels(self),
             Self::Net2d => 32,
             Self::Yolo11n => 256,
             Self::Yolo11s => 512,
@@ -61,7 +63,7 @@ impl ModelId {
         ensure!(id.supports(task), "{id} does not support {task}");
         ensure!(
             (classes > 0) == (task != ModelTask::Embeddings),
-            "classification, tagging and detection need class names. Embeddings use an empty class table"
+            "supervised tasks need class names. Embeddings use an empty class table"
         );
         let labels = matches!(task, ModelTask::Classify | ModelTask::Tag);
         ensure!(
@@ -105,6 +107,12 @@ impl ModelId {
                 "efficientnet-dual expects 192 frequency bins × 511 frames"
             );
         }
+        if matches!(self, Self::Fmn04 | Self::Fmn10) {
+            ensure!(
+                [bins, frames] == [128, 1000],
+                "{self} expects 128 mel bands × 1000 frames"
+            );
+        }
         if self.is_yolo11() {
             ensure!(
                 [bins, frames] == [256, 256],
@@ -143,6 +151,7 @@ pub struct Encoder {
     compact: Option<Box<Compact>>,
     cnn6: Option<Box<Cnn6>>,
     mobilenet: Option<Box<mobilenet::MobileNetV1>>,
+    fmn: Option<Box<fmn::FrameMobileNet>>,
     efficientnet: Option<Box<EfficientNet>>,
     efficientnet_dual: Option<Box<efficientnet_dual::EfficientNetDual>>,
     efficientnet_v2: Option<Box<EfficientNetV2>>,
@@ -157,6 +166,7 @@ impl Encoder {
             compact: None,
             cnn6: None,
             mobilenet: None,
+            fmn: None,
             efficientnet: None,
             efficientnet_dual: None,
             efficientnet_v2: None,
@@ -193,6 +203,9 @@ impl Encoder {
             ModelId::MobileNetV1 => {
                 encoder.mobilenet = Some(Box::new(mobilenet::MobileNetV1::new(device)))
             }
+            ModelId::Fmn04 | ModelId::Fmn10 => {
+                encoder.fmn = Some(Box::new(fmn::FrameMobileNet::new(id, device)))
+            }
             _ => encoder.compact = Some(Box::new(Compact::new(id, device))),
         }
         encoder
@@ -206,6 +219,9 @@ impl Encoder {
             return model.forward(x);
         }
         if let Some(model) = &self.mobilenet {
+            return model.forward(x);
+        }
+        if let Some(model) = &self.fmn {
             return model.forward(x);
         }
         if let Some(model) = &self.efficientnet_v2 {
@@ -280,6 +296,7 @@ pub struct AudioNet {
     pub encoder: Encoder,
     pub(crate) classifier_norm: Option<LayerNorm>,
     pub(crate) classifier: Option<Linear>,
+    temporal: bool,
     pub(crate) prototypes: Option<PrototypeHead>,
     pub(crate) multihead: Option<MultiHead>,
     pub(crate) detector: Option<Detector>,
@@ -289,6 +306,8 @@ pub struct AudioNet {
 /// The graph boundary before activation functions, ranking or NMS.
 pub enum Output {
     Logits(Tensor<2>),
+    /// Independent class logits shaped [batch, time steps, classes].
+    Frames(Tensor<3>),
     Dense(Tensor<4>),
     Embeddings(Tensor<2>),
 }
@@ -349,7 +368,9 @@ impl AudioNet {
             ),
             multihead: (labels && id == ModelId::EfficientNetV2S)
                 .then(|| MultiHead::new(classes, device)),
-            classifier: (labels && prototypes == 0 && id != ModelId::EfficientNetV2S)
+            temporal: task == ModelTask::Segment,
+            classifier: (task == ModelTask::Segment
+                || (labels && prototypes == 0 && id != ModelId::EfficientNetV2S))
                 .then(|| LinearConfig::new(dim, classes).init(device)),
             prototypes: (prototypes != 0)
                 .then(|| PrototypeHead::new(dim, classes, prototypes, device)),
@@ -410,6 +431,14 @@ impl AudioNet {
             spatial_only(&grid);
             return Output::Logits(head.forward(grid));
         }
+        if self.temporal {
+            if let Some(capture) = capture {
+                let (grid, embedding) = self.encoder.encode(input);
+                capture(grid.clone(), embedding);
+                return self.frame_logits(grid);
+            }
+            return self.frame_logits(self.encoder.spatial(input));
+        }
         if self.multihead.is_none() && capture.is_none() {
             return self.forward_embedding(self.encoder.forward(input));
         }
@@ -433,10 +462,25 @@ impl AudioNet {
         }
     }
 
+    fn frame_logits(&self, grid: Tensor<4>) -> Output {
+        // Keep the compact encoders' four frequency bands at every time step.
+        // Other backbones project one vector per column of the feature grid.
+        let [_, _, bins, frames] = grid.dims();
+        let grid = if self.encoder.compact.is_some() {
+            burn::tensor::module::adaptive_avg_pool2d(grid, [4, frames])
+        } else if bins == 1 {
+            grid
+        } else {
+            grid.mean_dim(2)
+        };
+        let x = grid.flatten::<3>(1, 2).swap_dims(1, 2);
+        Output::Frames(self.classifier.as_ref().expect("frame head").forward(x))
+    }
+
     /// Retain the smallest frozen representation the trainable head needs.
     #[cfg(feature = "training")]
     pub(crate) fn frozen_features(&self, input: Tensor<4>) -> Tensor<4> {
-        if self.multihead.is_some() || self.prototypes.is_some() {
+        if self.temporal || self.multihead.is_some() || self.prototypes.is_some() {
             self.encoder.spatial(input)
         } else {
             self.encoder
@@ -448,6 +492,9 @@ impl AudioNet {
 
     #[cfg(feature = "training")]
     pub(crate) fn forward_frozen(&self, features: Tensor<4>) -> Output {
+        if self.temporal {
+            return self.frame_logits(features);
+        }
         if let Some(head) = &self.prototypes {
             return Output::Logits(head.forward(features));
         }
@@ -486,6 +533,7 @@ mod tests {
                 assert_eq!(embedding.dims(), [2, id.embedding_dim()]);
                 match output {
                     Output::Logits(x) => assert_eq!(x.dims(), [2, 3]),
+                    Output::Frames(x) => assert_eq!(x.dims(), [2, 4, 3]),
                     Output::Dense(x) => assert_eq!(x.dims(), [2, 7, 16, 18]),
                     Output::Embeddings(x) => {
                         assert_eq!(x.dims(), [2, id.embedding_dim()]);

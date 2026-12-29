@@ -72,7 +72,7 @@ def efficientnet_v2(g, x, spec):
         x = mbconv(g, x, root + f"blocks.{i}", stride, True, i not in (0, 6, 15))
     spatial = _flip_frequency(g, conv_norm(g, x, root + "top"))
     embedding = g.op("Flatten", _gem(g, spatial, root + "pool", [2, 3]), axis=1)
-    if spec["task"] == "embeddings":
+    if spec["task"] not in ("tag", "classify"):
         return spatial, embedding, None
     global_logits = linear(g, embedding, "multihead.global")
     time = _attention(g, spatial, "multihead.time_pool", 3)

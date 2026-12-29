@@ -12,6 +12,8 @@ pub enum ModelTask {
     Tag,
     /// Localize sound events in time and frequency.
     Detect,
+    /// Label time intervals, including simultaneous sounds.
+    Segment,
     /// Learn or extract a representation for each window.
     Embeddings,
 }
@@ -36,6 +38,7 @@ impl ModelTask {
             Self::Classify => "classify",
             Self::Tag => "tag",
             Self::Detect => "detect",
+            Self::Segment => "segment",
             Self::Embeddings => "embeddings",
         }
     }
@@ -63,6 +66,10 @@ pub enum ModelId {
     #[serde(rename = "mobilenet-v1")]
     #[value(name = "mobilenet-v1")]
     MobileNetV1,
+    /// Frame-wise MobileNetV3 at 0.4 width with a 40 ms output step.
+    Fmn04,
+    /// Frame-wise MobileNetV3 at full width with a 40 ms output step.
+    Fmn10,
     /// Coordinate convolutions, temporal self-attention and a skip decoder.
     Net2d,
     /// Nano three-scale detector on log-floor mel spectrograms.
@@ -101,6 +108,8 @@ impl ModelId {
             Self::AstBase => "ast-base",
             Self::Cnn6 => "cnn6",
             Self::MobileNetV1 => "mobilenet-v1",
+            Self::Fmn04 => "fmn04",
+            Self::Fmn10 => "fmn10",
             Self::Net2d => "net2d",
             Self::Yolo11n => "yolo11n",
             Self::Yolo11s => "yolo11s",

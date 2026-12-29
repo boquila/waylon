@@ -1,4 +1,4 @@
-use super::{Dataset, Recording, manifest};
+use super::{Dataset, Interval, Recording, manifest};
 use crate::{
     ModelId, ModelTask, Result,
     audio::{Audio, AudioSource, MAX_WAV_SAMPLES},
@@ -19,7 +19,7 @@ use std::{
 pub struct ConvertOptions {
     /// Seconds on each side of a classification event.
     pub padding: f32,
-    /// Non-overlapping clip duration in seconds for detection to tagging.
+    /// Non-overlapping clip duration in seconds for timed events to tags.
     pub window_size: Option<f32>,
     /// Required for detection to detection. Use this model's default frontend.
     pub architecture: Option<ModelId>,
@@ -42,8 +42,8 @@ pub struct TransformReport {
     pub dry_run: bool,
 }
 
-/// Convert detection events to individual labeled clips, collapse labels to
-/// recording-level tags, or remove all labels for unlabeled pretraining.
+/// Keep detection times for segmentation, crop labeled events, collapse labels
+/// to recording-level tags, or strip labels for unlabeled pretraining.
 ///
 /// Every recording and its derived clips stay in the original split. Temporal
 /// padding is measured in seconds on each side of classification crops.
@@ -66,7 +66,7 @@ pub fn convert(
     )
 }
 
-/// Like [`convert`], optionally splitting detections into native-rate tag clips.
+/// Like [`convert`], optionally splitting timed events into native-rate tag clips.
 /// A tag requires positive time overlap. Keep negatives and the unpadded tail.
 ///
 /// With `to = ModelTask::Detect`, set [`ConvertOptions::architecture`] to fit
@@ -97,8 +97,8 @@ pub fn convert_with_options(
     );
     if let Some(seconds) = window_size {
         ensure!(
-            dataset.task == ModelTask::Detect && to == ModelTask::Tag,
-            "--window-size only applies to detect to tag conversion"
+            matches!(dataset.task, ModelTask::Detect | ModelTask::Segment) && to == ModelTask::Tag,
+            "--window-size requires detect or segment data and --to tag"
         );
         ensure!(
             seconds.is_finite() && seconds > 0.0,
@@ -110,9 +110,13 @@ pub fn convert_with_options(
         "--architecture only applies to --to detect"
     );
     match (dataset.task, to) {
-        (ModelTask::Detect, ModelTask::Classify | ModelTask::Tag | ModelTask::Detect)
+        (ModelTask::Detect, ModelTask::Detect | ModelTask::Segment)
+        | (ModelTask::Detect | ModelTask::Segment, ModelTask::Classify | ModelTask::Tag)
         | (ModelTask::Classify, ModelTask::Tag)
-        | (ModelTask::Detect | ModelTask::Classify | ModelTask::Tag, ModelTask::Embeddings) => {}
+        | (
+            ModelTask::Detect | ModelTask::Segment | ModelTask::Classify | ModelTask::Tag,
+            ModelTask::Embeddings,
+        ) => {}
         (from, _) => bail!("cannot convert {from} to {to}"),
     }
     check_new_directory(out_dir)?;
@@ -131,6 +135,21 @@ pub fn convert_with_options(
     if to == ModelTask::Detect {
         let model = architecture.context("--to detect requires --architecture")?;
         report.fit_band(&mut index.dataset, model)?;
+    } else if to == ModelTask::Segment {
+        let data = &mut index.dataset;
+        for split in [&mut data.train, &mut data.val, &mut data.test] {
+            for record in split {
+                let info = AudioSource::from(&record.path).inspect()?;
+                record.check_bounds(info.source_samples, info.source_rate, data.audio.as_ref())?;
+                record.intervals = std::mem::take(&mut record.events)
+                    .into_iter()
+                    .map(Interval::from)
+                    .collect();
+                // Two bands can describe the same class at identical times.
+                Interval::sort_unique(&mut record.intervals);
+                report.output_labels += record.intervals.len();
+            }
+        }
     }
     let dataset = &index.dataset;
     for (name, split) in dataset.splits() {
@@ -156,7 +175,7 @@ pub fn convert_with_options(
         report.output_recordings += count;
         if to == ModelTask::Classify {
             report.output_labels += count;
-            report.skipped_backgrounds += split.iter().filter(|r| r.events.is_empty()).count();
+            report.skipped_backgrounds += split.iter().filter(|r| r.labels.is_empty()).count();
         } else if to == ModelTask::Tag {
             report.output_labels += split.iter().map(|r| r.labels.len()).sum::<usize>();
         }
@@ -171,7 +190,8 @@ pub fn convert_with_options(
                 None if to == ModelTask::Classify => Clips::Events(padding),
                 None => Clips::Whole,
             };
-            write_dataset(stage, &index, to, to != ModelTask::Detect, clips)
+            let copy = !matches!(to, ModelTask::Detect | ModelTask::Segment);
+            write_dataset(stage, &index, to, copy, clips)
         })?;
     }
     Ok(report)
@@ -232,7 +252,7 @@ impl TransformReport {
         mut visit: impl FnMut(&Audio, [usize; 2], &BTreeMap<usize, f32>) -> Result<()>,
     ) -> Result<()> {
         let mut start = 0usize;
-        let mut events = record.events.iter().peekable();
+        let mut events = record.occurrences().peekable();
         let mut active = BTreeMap::<usize, f32>::new();
         let mut emit = |clip: &Audio| -> Result<()> {
             let end = start
@@ -291,7 +311,10 @@ impl TransformReport {
 
 fn output_count(records: &[Recording], to: ModelTask) -> usize {
     if to == ModelTask::Classify {
-        records.iter().map(|r| r.events.len()).sum()
+        records
+            .iter()
+            .map(|r| r.events.len() + r.intervals.len())
+            .sum()
     } else {
         records.len()
     }
@@ -410,6 +433,9 @@ pub(super) fn write_mapped(
         let mut csv = csv::Writer::from_path(stage.join(format!("{split}.csv")))?;
         match to {
             ModelTask::Embeddings => csv.write_record(["path", "group"])?,
+            ModelTask::Segment => {
+                csv.write_record(["path", "group", "label", "start_time", "end_time"])?
+            }
             ModelTask::Detect => csv.write_record([
                 "path",
                 "group",
@@ -467,7 +493,7 @@ pub(super) fn write_mapped(
                     },
                 )?;
             } else if let Clips::Events(padding) = clips {
-                if record.events.is_empty() {
+                if record.labels.is_empty() {
                     continue;
                 }
                 let audio = Audio::from_file(&record.path)?;
@@ -478,7 +504,7 @@ pub(super) fn write_mapped(
                 )?;
                 let rate = audio.sample_rate as f32;
                 let n = audio.samples.len();
-                for (j, event) in record.events.iter().enumerate() {
+                for (j, event) in record.occurrences().enumerate() {
                     let start = (((event.start_time - padding) * rate).floor() as usize).min(n - 1);
                     let end =
                         (((event.end_time + padding) * rate).ceil() as usize).clamp(start + 1, n);
@@ -496,6 +522,19 @@ pub(super) fn write_mapped(
                 };
                 if to == ModelTask::Embeddings {
                     csv.write_record([file.as_str(), group])?;
+                } else if to == ModelTask::Segment {
+                    if record.intervals.is_empty() {
+                        csv.write_record([file.as_str(), group, "", "", ""])?;
+                    }
+                    for interval in &record.intervals {
+                        csv.serialize((
+                            &file,
+                            group,
+                            &dataset.class_names[interval.class_id],
+                            interval.start_time,
+                            interval.end_time,
+                        ))?;
+                    }
                 } else if to == ModelTask::Detect {
                     if record.events.is_empty() {
                         csv.write_record([file.as_str(), group, "", "", "", "", ""])?;

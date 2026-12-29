@@ -1,4 +1,8 @@
-use super::{TrainOptions, data::Batch, distill::Teacher};
+use super::{
+    TrainOptions,
+    data::{Batch, FrameLabels},
+    distill::Teacher,
+};
 use crate::{
     ModelSpec, ModelTask, Result,
     dataset::Event,
@@ -47,7 +51,7 @@ pub(super) fn loss(
     };
     let additional = if let (Some(teacher), Some(input)) = (teacher, teacher_input) {
         let (Output::Logits(v) | Output::Embeddings(v)) = &output else {
-            anyhow::bail!("distillation does not support detection");
+            anyhow::bail!("distillation does not support dense outputs");
         };
         Some(teacher.loss(input, v.clone())?)
     } else {
@@ -82,6 +86,10 @@ pub(super) fn loss(
             }
             Ok(value)
         }
+        Output::Frames(raw) => {
+            let duration = spec.audio.window_samples() as f64 / f64::from(spec.audio.sample_rate);
+            frame_loss(raw, &batch.frames, duration)
+        }
         Output::Dense(raw) if spec.architecture.is_yolo11() => {
             yolo11::loss(raw, &batch.events, spec)
         }
@@ -99,7 +107,48 @@ pub(super) fn loss(
     })
 }
 
-/// BCE with logits, stable at both extremes and valid for soft mixup labels.
+// Each frame receives every label it intersects. The two partition points
+// keep half-open edge ties identical to those used in frame AP.
+fn frame_loss(logits: Tensor<3>, rows: &[FrameLabels], duration: f64) -> Result<Tensor<1>> {
+    let [batch, frames, classes] = logits.dims();
+    ensure!(
+        rows.len() == batch,
+        "one interval list per training window is required"
+    );
+    let steps = batch * frames;
+    let mut targets = vec![0f32; steps * classes];
+    let mut mask = vec![0f32; steps];
+    let edges: Vec<_> = (0..=frames)
+        .map(|i| (duration * i as f64 / frames as f64) as f32)
+        .collect();
+    let mut count = 0;
+    for (row, labels) in rows.iter().enumerate() {
+        let [start, end] = labels.valid;
+        if start >= end {
+            continue;
+        }
+        let range = |start: f32, end: f32| {
+            let first = edges[1..].partition_point(|&right| right <= start);
+            let last = edges[..frames].partition_point(|&left| left < end);
+            row * frames + first..row * frames + last
+        };
+        let valid = range(start, end);
+        count += valid.len();
+        mask[valid].fill(1.);
+        for event in &labels.intervals {
+            ensure!(event.class_id < classes, "unknown interval class ID");
+            for step in range(event.start_time, event.end_time) {
+                targets[step * classes + event.class_id] = 1.;
+            }
+        }
+    }
+    let device = logits.device();
+    let y = Tensor::from_data(TensorData::new(targets, [steps, classes]), &device);
+    let mask = Tensor::<2>::from_data(TensorData::new(mask, [steps, 1]), &device);
+    let x = logits.reshape([steps, classes]);
+    Ok((binary_loss(x, y) * mask).sum() / (count.max(1) * classes) as f32)
+}
+
 // Max pooling matches recording-level tag validation. Apply it in logit
 // space to preserve stable BCE even when a sigmoid would round to 0 or 1.
 // See [Wang et al.](https://arxiv.org/abs/1810.09050) for other pooling rules.
@@ -116,7 +165,12 @@ fn pool_bags(logits: Tensor<2>, size: usize) -> Tensor<2> {
 }
 
 fn bce(x: Tensor<2>, y: Tensor<2>) -> Tensor<1> {
-    -(y.clone() * log_sigmoid(x.clone()) + (y.ones_like() - y) * log_sigmoid(-x)).mean()
+    binary_loss(x, y).mean()
+}
+
+/// BCE with logits, stable at both extremes and valid for soft mixup labels.
+fn binary_loss(x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
+    -(y.clone() * log_sigmoid(x.clone()) + (y.ones_like() - y) * log_sigmoid(-x))
 }
 
 /// BCE plus sigmoid focal loss (gamma two). Weight the positive and negative
@@ -331,6 +385,38 @@ fn onset(raw: Tensor<4>, events: &[Vec<Event>], spec: &ModelSpec) -> Result<Tens
 mod tests {
     use super::*;
     use crate::{Device, ModelId};
+
+    #[test]
+    fn temporal_targets_preserve_overlaps_and_ignore_padding() -> Result<()> {
+        use crate::dataset::Interval;
+        let device = Device::flex().autodiff();
+        let logits = Tensor::<3>::zeros([1, 5, 2], &device).require_grad();
+        let labels = FrameLabels {
+            valid: [0.2, 0.79],
+            intervals: vec![
+                Interval {
+                    class_id: 0,
+                    start_time: 0.2,
+                    end_time: 0.6,
+                },
+                Interval {
+                    class_id: 1,
+                    start_time: 0.55,
+                    end_time: 0.79,
+                },
+            ],
+        };
+        let loss = frame_loss(logits.clone(), &[labels], 1.)?;
+        assert!((loss.clone().into_scalar::<f32>() - std::f32::consts::LN_2).abs() < 1e-6);
+        let grad = crate::predictor::values(logits.grad(&loss.backward()).unwrap())?;
+        for (&value, sign) in grad
+            .iter()
+            .zip([0., 0., -1., 1., -1., -1., 1., -1., 0., 0.])
+        {
+            assert!((value - sign / 12.).abs() < 1e-6, "{grad:?}");
+        }
+        Ok(())
+    }
 
     #[test]
     fn weak_labels_choose_independent_peaks_per_tag_and_recording() -> Result<()> {

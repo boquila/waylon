@@ -37,6 +37,7 @@ impl Features {
             labels,
             sources: Vec::new(),
             events: Vec::new(),
+            frames: Vec::new(),
         }
     }
 }

@@ -9,7 +9,12 @@ waylon pack-weights --architecture mobilenet-v1 --pretrained
 waylon predict --model mobilenet-v1.bpk --source recording.wav
 ```
 
-See `waylon models --pretrained` for downloads, including [MobileNet V1](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet), [CNN6](https://doi.org/10.5281/zenodo.3987831) and [AST Base](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593).
+List downloads with `waylon models --pretrained`. For start and end times use [frame-wise MobileNet](https://github.com/theMoro/EfficientSED).
+
+```console
+waylon pack-weights --architecture fmn04 --pretrained
+waylon predict --model fmn04.bpk --source recording.wav --confidence 0.5
+```
 
 ## EfficientNet-B3
 

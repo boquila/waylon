@@ -1,4 +1,4 @@
-use crate::dataset::Event;
+use crate::dataset::{Event, Interval};
 use serde::{Deserialize, Serialize};
 
 /// A time-frequency box in source seconds and hertz, clipped to real audio.
@@ -21,6 +21,27 @@ impl Detection {
             end_time: self.end_time,
             low_freq: self.low_freq,
             high_freq: self.high_freq,
+        }
+    }
+}
+
+/// One contiguous run of active frames in source seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Segment {
+    pub class_id: usize,
+    pub class_name: String,
+    /// Peak class probability inside the interval.
+    pub confidence: f32,
+    pub start_time: f32,
+    pub end_time: f32,
+}
+
+impl Segment {
+    pub fn interval(&self) -> Interval {
+        Interval {
+            class_id: self.class_id,
+            start_time: self.start_time,
+            end_time: self.end_time,
         }
     }
 }
@@ -81,6 +102,7 @@ pub enum Prediction {
     Classifications(Vec<Classification>),
     Tags(Vec<Classification>),
     Detections(Vec<Detection>),
+    Segments(Vec<Segment>),
     Embeddings(Embeddings),
 }
 
@@ -103,6 +125,12 @@ impl Prediction {
             _ => None,
         }
     }
+    pub fn segments(&self) -> Option<&[Segment]> {
+        match self {
+            Self::Segments(list) => Some(list),
+            _ => None,
+        }
+    }
     pub fn embeddings(&self) -> Option<&Embeddings> {
         match self {
             Self::Embeddings(e) => Some(e),
@@ -113,6 +141,7 @@ impl Prediction {
         match self {
             Self::Classifications(list) | Self::Tags(list) => list.len(),
             Self::Detections(list) => list.len(),
+            Self::Segments(list) => list.len(),
             Self::Embeddings(e) => e.windows.len(),
         }
     }

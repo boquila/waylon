@@ -103,7 +103,7 @@ pub(super) fn transfer(
         .collect();
     if let (Some(new), Some(prev)) = (&mut net.classifier, &source.classifier) {
         linear(new, prev, &ids)?;
-        if source.classifier_norm.is_some() {
+        if net.classifier_norm.is_some() && source.classifier_norm.is_some() {
             net.classifier_norm = source.classifier_norm;
         }
     }

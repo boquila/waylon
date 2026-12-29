@@ -10,8 +10,8 @@ use std::{
 
 /// Write a deterministic, small offline dataset of noisy test sweeps.
 ///
-/// The two classes differ in frequency, sweep direction and envelope. Tagging
-/// and detection include overlapping sweeps and background-only recordings.
+/// The two classes differ in frequency, sweep direction and envelope. Tagging,
+/// segmentation and detection include overlaps and background-only recordings.
 /// The returned manifest points to 24 training and eight validation clips.
 pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
     let config = AudioConfig {
@@ -26,6 +26,10 @@ pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
         _ => vec!["low".to_string(), "high".to_string()],
     };
     let mut rng = ChaCha8Rng::seed_from_u64(0x57594c4e);
+    let annotated = matches!(
+        task,
+        ModelTask::Tag | ModelTask::Segment | ModelTask::Detect
+    );
     write_output(out_dir.as_ref(), |dir| {
         for (split, count) in [("train", 24), ("val", 8)] {
             fs::create_dir(dir.join(split))?;
@@ -34,7 +38,7 @@ pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
                     fs::create_dir(dir.join(split).join(name))?;
                 }
             }
-            let mut annotations = if matches!(task, ModelTask::Tag | ModelTask::Detect) {
+            let mut annotations = if annotated {
                 let mut writer = csv::Writer::from_path(dir.join(format!("{split}.csv")))?;
                 if task == ModelTask::Detect {
                     writer.write_record([
@@ -45,6 +49,8 @@ pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
                         "low_freq",
                         "high_freq",
                     ])?;
+                } else if task == ModelTask::Segment {
+                    writer.write_record(["path", "label", "start_time", "end_time"])?;
                 } else {
                     writer.write_record(["path", "label"])?;
                 }
@@ -80,6 +86,8 @@ pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
                                 event.low_freq,
                                 event.high_freq,
                             ))?;
+                        } else if task == ModelTask::Segment {
+                            csv.serialize((&file, &names[id], event.start_time, event.end_time))?;
                         } else {
                             csv.write_record([&file, &names[id]])?;
                         }
@@ -90,6 +98,8 @@ pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
                 {
                     if task == ModelTask::Detect {
                         csv.write_record([file.as_str(), "", "", "", "", ""])?;
+                    } else if task == ModelTask::Segment {
+                        csv.write_record([file.as_str(), "", "", ""])?;
                     } else {
                         csv.write_record([file.as_str(), ""])?;
                     }
@@ -100,13 +110,7 @@ pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
                 writer.flush()?;
             }
         }
-        manifest::write(
-            dir,
-            task,
-            &names,
-            Some(config),
-            matches!(task, ModelTask::Tag | ModelTask::Detect),
-        )
+        manifest::write(dir, task, &names, Some(config), annotated)
     })
 }
 

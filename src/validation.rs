@@ -1,10 +1,10 @@
 //! Evaluate supervised models on complete held-out recordings.
 
 use crate::{
-    ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions,
+    ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions, WindowScores,
     dataset::{Dataset, Recording, recording_id},
     metrics::{Metrics, ValidationMetrics},
-    predictor::RecordingScores,
+    predictor::{RecordingScores, Segments},
 };
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -89,7 +89,7 @@ impl Default for ValidationOptions {
     }
 }
 
-/// Validate a classifier, tagger or detector with the model's saved frontend.
+/// Validate a supervised model with its saved frontend.
 ///
 /// Class names must match exactly, though the orders may differ. Classification
 /// ranks all model outputs. Tagging and detection evaluate only the classes
@@ -197,6 +197,36 @@ pub(crate) fn validate_by(
                     metrics.update_scores(&[id], &row)?;
                 }
             }
+            ModelTask::Segment => {
+                let mut tracks = Vec::new();
+                tracks.resize_with(group.len(), || (Segments::default(), Vec::new()));
+                let info = predictor.frame_scores(
+                    group.iter().map(|recording| (&recording.path).into()),
+                    windows,
+                    &mut |id, start_time, end_time, scores| {
+                        let (track, frames) = &mut tracks[id];
+                        let scores: Vec<_> = model_ids.iter().map(|&i| scores[i]).collect();
+                        track.push(
+                            names,
+                            options.confidence,
+                            None,
+                            start_time,
+                            end_time,
+                            &scores,
+                        );
+                        frames.push(WindowScores {
+                            start_time,
+                            end_time,
+                            scores,
+                        });
+                        Ok(())
+                    },
+                )?;
+                for ((recording, (track, frames)), info) in group.iter().zip(tracks).zip(info) {
+                    recording.validate_info(info, predictor.audio_config())?;
+                    metrics.update_segments(&recording.intervals, &track.events, &frames)?;
+                }
+            }
             ModelTask::Detect => {
                 let paths = group.iter().map(|recording| &recording.path);
                 let results = predictor.inference_batch_with_info(paths, windows)?;
@@ -237,6 +267,7 @@ mod tests {
         let record = Recording {
             path,
             labels: vec![0],
+            intervals: Vec::new(),
             events: Vec::new(),
         };
         let dataset = Dataset {
@@ -466,7 +497,12 @@ mod tests {
 
     #[test]
     fn batches_preserve_metrics_on_short_and_multi_window_recordings() -> Result<()> {
-        for task in [ModelTask::Classify, ModelTask::Tag, ModelTask::Detect] {
+        for task in [
+            ModelTask::Classify,
+            ModelTask::Tag,
+            ModelTask::Detect,
+            ModelTask::Segment,
+        ] {
             let (dir, mut data, mut model) = fixture(task)?;
             for (i, (rate, samples)) in [(8_000, 960), (16_000, 33_001), (16_000, 3200)]
                 .into_iter()
@@ -477,6 +513,7 @@ mod tests {
                 data.val.push(Recording {
                     path,
                     labels: vec![1 - i % 2],
+                    intervals: Vec::new(),
                     events: Vec::new(),
                 });
             }

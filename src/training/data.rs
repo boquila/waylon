@@ -2,7 +2,7 @@ use super::TrainOptions;
 use crate::{
     Audio, AudioSource, Frontend, ModelSpec, ModelTask, Result,
     augmentation::{AugmentConfig, blend},
-    dataset::{Event, Recording},
+    dataset::{Event, Interval, Recording},
 };
 use anyhow::{Context, ensure};
 use burn::tensor::{Device, Tensor, TensorData};
@@ -64,6 +64,13 @@ pub(super) struct Batch<T = Tensor<4>> {
     pub labels: Vec<f32>,
     pub sources: Vec<Vec<usize>>,
     pub events: Vec<Vec<Event>>,
+    pub frames: Vec<FrameLabels>,
+}
+
+/// Supervise only the portion of a window containing real source audio.
+pub(super) struct FrameLabels {
+    pub valid: [f32; 2],
+    pub intervals: Vec<Interval>,
 }
 
 impl Batch<TensorData> {
@@ -75,6 +82,7 @@ impl Batch<TensorData> {
             labels: self.labels,
             sources: self.sources,
             events: self.events,
+            frames: self.frames,
         }
     }
 }
@@ -84,6 +92,7 @@ struct Example {
     features: Vec<f32>,
     labels: Vec<f32>,
     events: Vec<Event>,
+    frames: Option<FrameLabels>,
 }
 
 /// Cache what fits. Spill a tiled recording as soon as it outgrows the
@@ -138,7 +147,7 @@ fn cache_recording(
             }
             Ok(())
         })?;
-    if spec.task == ModelTask::Detect {
+    if matches!(spec.task, ModelTask::Detect | ModelTask::Segment) {
         record.validate_info(info, cfg)?;
     }
     let storage = if let Some(file) = disk {
@@ -262,7 +271,8 @@ impl<'a> Loader<'a> {
         let size = cfg.window_samples();
         let stride = cfg.stride_samples();
         let mut space = options.cache_mb.saturating_mul(1024 * 1024) / 4;
-        let tiled = matches!(spec.task, ModelTask::Detect | ModelTask::Embeddings);
+        let localized = matches!(spec.task, ModelTask::Detect | ModelTask::Segment);
+        let tiled = localized || spec.task == ModelTask::Embeddings;
         let bag_size = options.bag_size;
         ensure!(
             bag_size > 0
@@ -274,7 +284,7 @@ impl<'a> Loader<'a> {
             "bag-size exceeds the maximum batch size for this frontend"
         );
         let frontend = Frontend::new(cfg.clone())?;
-        let probes = if spec.task == ModelTask::Detect && limit != usize::MAX {
+        let probes = if localized && limit != usize::MAX {
             detector_probe::rank(records, cfg)
         } else {
             Vec::new()
@@ -453,14 +463,46 @@ impl<'a> Loader<'a> {
                 }
             }
         }
+        let mut frames = None;
         let mut view = |mut data: Vec<f32>, rng: &mut ChaCha8Rng| -> Result<Vec<f32>> {
-            self.augment.waveform(
+            let timing = self.augment.waveform_with_timing(
                 &mut data,
                 &mut events,
                 cfg.sample_rate,
                 self.background.as_deref(),
                 rng,
             )?;
+            if self.spec.task == ModelTask::Segment {
+                let start = entry.start.expect("tiled segmentation");
+                let available =
+                    (self.storage[entry.recording].len() - start).min(cfg.window_samples());
+                let offset = (origin + start) as f32 / cfg.sample_rate as f32;
+                let duration = available as f32 / cfg.sample_rate as f32;
+                let support = Interval {
+                    class_id: 0,
+                    start_time: 0.,
+                    end_time: duration,
+                };
+                let valid = timing
+                    .apply(support)
+                    .map_or([0., 0.], |s| [s.start_time, s.end_time]);
+                let intervals = rec
+                    .intervals
+                    .iter()
+                    .filter_map(|&interval| {
+                        let start_time = (interval.start_time - offset).max(0.);
+                        let end_time = (interval.end_time - offset).min(duration);
+                        (start_time < end_time)
+                            .then_some(Interval {
+                                start_time,
+                                end_time,
+                                ..interval
+                            })
+                            .and_then(|crop| timing.apply(crop))
+                    })
+                    .collect();
+                frames = Some(FrameLabels { valid, intervals });
+            }
             if self.augment.speed > 0. {
                 // A shifted pitch may leave a detector's narrower passband.
                 events.retain_mut(|event| {
@@ -498,6 +540,7 @@ impl<'a> Loader<'a> {
             features,
             labels,
             events,
+            frames,
         })
     }
 
@@ -570,10 +613,14 @@ impl<'a> Loader<'a> {
         let mut labels = Vec::with_capacity(ids.len() * self.spec.class_names.len());
         let mut sources = Vec::new();
         let mut events = Vec::with_capacity(ids.len());
+        let mut frames = Vec::new();
         for example in rows {
             features.extend(example.features);
             labels.extend(example.labels);
             events.push(example.events);
+            if let Some(labels) = example.frames {
+                frames.push(labels);
+            }
             if !example.sources.is_empty() {
                 sources.push(example.sources);
             }
@@ -585,6 +632,7 @@ impl<'a> Loader<'a> {
             encoded: false,
             labels,
             events,
+            frames,
         })
     }
 }
@@ -623,6 +671,7 @@ mod tests {
         let rec = Recording {
             path,
             labels: vec![0],
+            intervals: Vec::new(),
             events: vec![
                 band,
                 Event {

@@ -82,6 +82,7 @@ impl Output {
                 self.metric = match task {
                     ModelTask::Classify => "top1",
                     ModelTask::Detect => "mAP50-95",
+                    ModelTask::Segment => "frame mAP",
                     ModelTask::Tag => "mAP",
                     ModelTask::Embeddings => "retrieval top1",
                 };

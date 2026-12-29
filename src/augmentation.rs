@@ -3,13 +3,35 @@
 //! Speed, gain, additive noise and translation operate on the waveform.
 //! Time/frequency masking and mixup operate on the extracted features.
 
-use crate::{ModelTask, Result, dataset::Event};
+use crate::{
+    ModelTask, Result,
+    dataset::{Event, Interval},
+};
 use anyhow::ensure;
 use rand::Rng;
 use rubato::{
     Resampler, SincFixedOut, SincInterpolationParameters, SincInterpolationType, WindowFunction,
 };
 use serde::{Deserialize, Serialize};
+
+/// Geometry of a sampled waveform transform. Playback changes precede
+/// translation. Samples lost at the first crop cannot reappear after shifting.
+#[derive(Clone, Copy)]
+pub(crate) struct Timing {
+    speed: f32,
+    shift: f32,
+    duration: f32,
+}
+
+impl Timing {
+    pub fn apply(self, mut interval: Interval) -> Option<Interval> {
+        let start = (interval.start_time / self.speed).max(0.);
+        let end = (interval.end_time / self.speed).min(self.duration);
+        interval.start_time = (start + self.shift).max(0.);
+        interval.end_time = (end + self.shift).min(self.duration);
+        (interval.start_time < interval.end_time).then_some(interval)
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -95,17 +117,37 @@ impl AugmentConfig {
         background: Option<&[f32]>,
         rng: &mut impl Rng,
     ) -> Result<()> {
+        self.waveform_with_timing(samples, events, rate, background, rng)
+            .map(drop)
+    }
+
+    pub(crate) fn waveform_with_timing(
+        &self,
+        samples: &mut [f32],
+        events: &mut Vec<Event>,
+        rate: u32,
+        background: Option<&[f32]>,
+        rng: &mut impl Rng,
+    ) -> Result<Timing> {
+        ensure!(rate > 0, "sample rate must be positive");
+        let mut timing = Timing {
+            speed: 1.,
+            shift: 0.,
+            duration: samples.len() as f32 / rate as f32,
+        };
         if samples.is_empty() {
-            return Ok(());
+            return Ok(timing);
         }
         if self.speed > 0. {
             let factor = rng.random_range(1. - self.speed..=1. + self.speed);
             change_speed(samples, events, rate, factor)?;
+            timing.speed = factor;
         }
         if self.shift > 0. {
             let max = ((samples.len() as f32 * self.shift) as i64).min(samples.len() as i64 - 1);
             let delta = rng.random_range(-max..=max);
             translate(samples, events, delta, rate);
+            timing.shift = delta as f32 / rate as f32;
         }
         if self.gain_db > 0. {
             let gain = 10f32.powf(rng.random_range(-self.gain_db..=self.gain_db) / 20.);
@@ -124,7 +166,7 @@ impl AugmentConfig {
             }
             mix_noise(samples, &noise, snr);
         }
-        Ok(())
+        Ok(timing)
     }
 
     /// Replace contiguous bands and times with the spectrogram mean.
@@ -234,6 +276,46 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
+
+    #[test]
+    fn transformed_intervals_agree_with_box_times_and_keep_cropped_audio_out() -> Result<()> {
+        let mut config = AugmentConfig::disabled();
+        config.speed = 0.3;
+        config.shift = 0.4;
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        for _ in 0..12 {
+            let event = Event {
+                class_id: 0,
+                start_time: 0.08,
+                end_time: 0.94,
+                low_freq: 130.,
+                high_freq: 800.,
+            };
+            let mut events = vec![event];
+            let mut samples = vec![0.; 8000];
+            let timing =
+                config.waveform_with_timing(&mut samples, &mut events, 8000, None, &mut rng)?;
+            assert_eq!(
+                timing.apply(event.into()),
+                events.first().copied().map(Interval::from)
+            );
+        }
+        let timing = Timing {
+            speed: 0.5,
+            shift: -0.5,
+            duration: 1.,
+        };
+        assert!(
+            timing
+                .apply(Interval {
+                    class_id: 0,
+                    start_time: 0.55,
+                    end_time: 0.7
+                })
+                .is_none()
+        );
+        Ok(())
+    }
 
     #[test]
     fn speed_is_opt_in_and_does_not_consume_a_draw_when_disabled() -> Result<()> {

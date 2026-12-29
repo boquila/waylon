@@ -26,6 +26,7 @@ impl AudioNet {
         self.encoder.ast.fold();
         self.encoder.compact.fold();
         self.encoder.mobilenet.fold();
+        self.encoder.fmn.fold();
         self.encoder.efficientnet.fold();
         self.encoder.efficientnet_v2.fold();
         self.encoder.efficientnet_dual.fold();

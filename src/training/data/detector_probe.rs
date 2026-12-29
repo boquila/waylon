@@ -17,9 +17,9 @@ impl Probe {
         let rate = f64::from(cfg.sample_rate);
         let size = cfg.window_samples();
         let stride = cfg.stride_samples();
-        let mut centers = Vec::with_capacity(record.events.len());
+        let mut centers = Vec::with_capacity(record.events.len() + record.intervals.len());
         let mut length = 0;
-        for event in &record.events {
+        for event in record.occurrences() {
             let mid = (f64::from(event.start_time) + f64::from(event.end_time)) * 0.5;
             centers.push((mid * rate) as usize);
             // The last label is a lower bound on recording length. Allow for
@@ -122,6 +122,7 @@ mod tests {
         Recording {
             path,
             labels: if starts.is_empty() { vec![] } else { vec![0] },
+            intervals: Vec::new(),
             events,
         }
     }

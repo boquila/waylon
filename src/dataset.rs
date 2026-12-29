@@ -1,7 +1,6 @@
 //! Audio datasets shared by training, validation and the offline `waylon data` commands.
 //!
-//! A recording belongs to one split. Its events use seconds and hertz in the
-//! original recording, independent of the model's sample rate or window size.
+//! Times are seconds in the original recording. Detection adds bounds in Hz.
 
 mod demo;
 mod inspect;
@@ -47,6 +46,48 @@ pub(crate) fn recording_id(path: &Path) -> Result<impl Ord + std::hash::Hash + u
     }
 }
 
+/// One time-only annotation in source seconds, including the start and excluding the end.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Interval {
+    pub class_id: usize,
+    pub start_time: f32,
+    pub end_time: f32,
+}
+
+impl Interval {
+    pub fn validate(&self) -> Result<()> {
+        check_times(self.start_time, self.end_time)
+    }
+
+    fn sort_unique(intervals: &mut Vec<Self>) {
+        intervals.sort_by(|a, b| {
+            a.start_time
+                .total_cmp(&b.start_time)
+                .then_with(|| a.end_time.total_cmp(&b.end_time))
+                .then_with(|| a.class_id.cmp(&b.class_id))
+        });
+        intervals.dedup();
+    }
+}
+
+impl From<Event> for Interval {
+    fn from(event: Event) -> Self {
+        Self {
+            class_id: event.class_id,
+            start_time: event.start_time,
+            end_time: event.end_time,
+        }
+    }
+}
+
+fn check_times(start: f32, end: f32) -> Result<()> {
+    ensure!(
+        0.0 <= start && start < end && end.is_finite(),
+        "expected finite coordinates with 0 <= start_time < end_time"
+    );
+    Ok(())
+}
+
 /// One annotated time-frequency rectangle, with zero-based class ID.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Event {
@@ -74,20 +115,16 @@ impl Event {
 }
 
 fn check_coordinates([start, end, low, high]: [f32; 4]) -> Result<()> {
+    check_times(start, end)?;
     ensure!(
-        0.0 <= start
-            && start < end
-            && end.is_finite()
-            && 0.0 <= low
-            && low < high
-            && high.is_finite(),
-        "expected finite coordinates with 0 <= start_time < end_time and 0 <= low_freq < high_freq"
+        0.0 <= low && low < high && high.is_finite(),
+        "expected finite coordinates with 0 <= low_freq < high_freq"
     );
     Ok(())
 }
 
 /// A source file and all its labels. Empty labels are valid for negative
-/// examples in tagging and detection, and for unlabeled pretraining.
+/// examples in tagging, segmentation and detection, and for unlabeled pretraining.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Recording {
     /// Canonical path. Repeated CSV rows for this file form one recording.
@@ -95,9 +132,21 @@ pub struct Recording {
     /// Sorted, distinct class IDs, including the classes of all events.
     pub labels: Vec<usize>,
     pub events: Vec<Event>,
+    /// Time-only annotations for segmentation. Different classes can overlap.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intervals: Vec<Interval>,
 }
 
 impl Recording {
+    /// Ordered occurrences for crops and label counts. The dataset has
+    /// either time-only intervals or time-frequency boxes.
+    pub(crate) fn occurrences(&self) -> impl Iterator<Item = Interval> + '_ {
+        self.intervals
+            .iter()
+            .copied()
+            .chain(self.events.iter().copied().map(Interval::from))
+    }
+
     /// Check bounds against the decoded source **before** resampling, and
     /// against the model's passband. No annotations are silently truncated.
     pub fn validate_audio(&self, audio: &Audio, config: &AudioConfig) -> Result<()> {
@@ -118,14 +167,21 @@ impl Recording {
         );
         let duration = (samples as f64 / f64::from(rate)) as f32;
         let nyquist = rate as f32 * 0.5;
+        let check_end = |end: f32| -> Result<()> {
+            ensure!(
+                end <= duration,
+                "{} has an event ending at {end} s beyond the recording duration of {duration} s",
+                self.path.display()
+            );
+            Ok(())
+        };
+        for interval in &self.intervals {
+            interval.validate()?;
+            check_end(interval.end_time)?;
+        }
         for event in &self.events {
             event.validate()?;
-            ensure!(
-                event.end_time <= duration,
-                "{} has an event ending at {} s beyond the recording duration of {duration} s",
-                self.path.display(),
-                event.end_time
-            );
+            check_end(event.end_time)?;
             ensure!(
                 event.high_freq <= nyquist,
                 "{} has an event up to {} Hz above the recording's Nyquist frequency of {nyquist} Hz",

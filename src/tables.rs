@@ -26,6 +26,7 @@ const RAVEN: [&str; 9] = [
 pub struct PredictionCsv<W: Write> {
     out: csv::Writer<W>,
     header: Option<&'static [&'static str]>,
+    include_empty: bool,
 }
 
 impl<W: Write> PredictionCsv<W> {
@@ -33,7 +34,15 @@ impl<W: Write> PredictionCsv<W> {
         Self {
             out: csv::Writer::from_writer(writer),
             header: None,
+            include_empty: false,
         }
+    }
+
+    /// Keep a path and blank fields for each recording with no predictions.
+    /// This preserves negatives in reviewed detection or segmentation data.
+    pub fn include_empty(mut self, enabled: bool) -> Self {
+        self.include_empty = enabled;
+        self
     }
 
     fn header(&mut self, columns: &'static [&'static str]) -> Result<()> {
@@ -49,6 +58,18 @@ impl<W: Write> PredictionCsv<W> {
         Ok(())
     }
 
+    fn timed<'a>(
+        &mut self,
+        path: &str,
+        rows: impl Iterator<Item = (&'a str, f32, f32, f32)>,
+    ) -> Result<()> {
+        self.header(&["path", "label", "start_time", "end_time", "confidence"])?;
+        for (label, start, end, confidence) in rows {
+            self.out.serialize((path, label, start, end, confidence))?;
+        }
+        Ok(())
+    }
+
     /// Append one recording. The first prediction sets the columns, even if empty.
     pub fn write(&mut self, source: impl AsRef<Path>, prediction: &Prediction) -> Result<()> {
         let path = source
@@ -56,18 +77,28 @@ impl<W: Write> PredictionCsv<W> {
             .to_str()
             .context("CSV source paths must be UTF-8")?;
         match prediction {
-            Prediction::Classifications(rows) | Prediction::Tags(rows) => {
-                self.header(&["path", "label", "start_time", "end_time", "confidence"])?;
-                for row in rows {
-                    self.out.serialize((
-                        path,
-                        &row.class_name,
-                        row.start_time,
-                        row.end_time,
-                        row.confidence,
-                    ))?;
-                }
-            }
+            Prediction::Classifications(rows) | Prediction::Tags(rows) => self.timed(
+                path,
+                rows.iter().map(|r| {
+                    (
+                        r.class_name.as_str(),
+                        r.start_time,
+                        r.end_time,
+                        r.confidence,
+                    )
+                }),
+            )?,
+            Prediction::Segments(rows) => self.timed(
+                path,
+                rows.iter().map(|r| {
+                    (
+                        r.class_name.as_str(),
+                        r.start_time,
+                        r.end_time,
+                        r.confidence,
+                    )
+                }),
+            )?,
             Prediction::Detections(rows) => {
                 self.header(&[
                     "path",
@@ -92,6 +123,14 @@ impl<W: Write> PredictionCsv<W> {
             }
             Prediction::Embeddings(_) => anyhow::bail!("use JSON for embeddings"),
         }
+        if self.include_empty
+            && prediction.is_empty()
+            && let Some(header) = self.header
+        {
+            self.out.write_record(
+                std::iter::once(path).chain(std::iter::repeat_n("", header.len() - 1)),
+            )?;
+        }
         Ok(())
     }
 
@@ -104,10 +143,20 @@ impl<W: Write> PredictionCsv<W> {
 }
 
 impl Prediction {
-    /// Write one CSV row per classification, tag or detection. The source path
-    /// is stored as supplied. Times are in seconds and frequencies in Hz.
+    /// Write one CSV row per prediction. The source path is stored as supplied.
+    /// Times are in seconds and detection frequencies in Hz.
     pub fn write_csv(&self, source: impl AsRef<Path>, writer: impl Write) -> Result<()> {
-        let mut table = PredictionCsv::new(writer);
+        self.write_csv_with_empty(source, writer, false)
+    }
+
+    /// Like [`Self::write_csv`], optionally keeping an empty recording as a path-only row.
+    pub fn write_csv_with_empty(
+        &self,
+        source: impl AsRef<Path>,
+        writer: impl Write,
+        include_empty: bool,
+    ) -> Result<()> {
+        let mut table = PredictionCsv::new(writer).include_empty(include_empty);
         table.write(source, self)?;
         table.finish()?;
         Ok(())

@@ -13,7 +13,7 @@ use waylon::{
     tables::{PredictionCsv, RAVEN_SUFFIX},
 };
 
-mod embeddings;
+mod windows;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, clap::ValueEnum)]
 enum Format {
@@ -57,9 +57,15 @@ pub struct PredictArgs {
     /// Keep the strongest N detections across each recording after suppression.
     #[arg(long, value_name = "N")]
     max_detections: Option<NonZeroUsize>,
-    /// Minimum confidence for multi-label tags or detections.
+    /// Minimum probability for tags, active frames or detections.
     #[arg(long, default_value_t = 0.25)]
     confidence: f32,
+    /// Export all class probabilities per window or segment frame as JSON.
+    #[arg(long, conflicts_with_all = [
+        "class", "classes", "embeddings", "patch_embeddings", "top_k", "aggregate",
+        "confidence", "iou", "max_detections", "trim_overlap", "csv", "include_empty", "plot",
+    ])]
+    scores: bool,
     /// Class-aware detection suppression threshold in time × frequency.
     #[arg(
         long,
@@ -86,6 +92,9 @@ pub struct PredictArgs {
     /// Write one new CSV for all recordings, with one row per result.
     #[arg(long, value_name = "FILE", conflicts_with_all = ["output", "format", "skip_existing", "embeddings", "patch_embeddings"])]
     csv: Option<PathBuf>,
+    /// Include recordings with no results in CSV as a path and blank fields.
+    #[arg(long, hide_short_help = true, help_heading = "Folders")]
+    include_empty: bool,
     /// Save an annotated spectrogram as SVG. For a folder, supply a directory.
     #[arg(long)]
     plot: Option<PathBuf>,
@@ -110,7 +119,13 @@ struct Job {
 }
 
 impl Job {
-    fn save_files(&self, prediction: &Prediction, info: AudioInfo, format: Format) -> Result<()> {
+    fn save_files(
+        &self,
+        prediction: &Prediction,
+        info: AudioInfo,
+        format: Format,
+        include_empty: bool,
+    ) -> Result<()> {
         if let Some(plot) = &self.plot {
             let svg = waylon::plot::plot_svg(&self.path, info, prediction)?;
             save(plot, |writer| Ok(writer.write_all(svg.as_bytes())?))?;
@@ -119,7 +134,11 @@ impl Job {
             match format {
                 Format::Json => save_json(output, &Payload(prediction))?,
                 Format::Csv => save(output, |writer| {
-                    prediction.write_csv(std::path::absolute(&self.path)?, writer)
+                    prediction.write_csv_with_empty(
+                        std::path::absolute(&self.path)?,
+                        writer,
+                        include_empty,
+                    )
                 })?,
                 Format::Raven => save(output, |writer| prediction.write_raven(writer))?,
             }
@@ -186,6 +205,10 @@ impl PredictArgs {
                 self.top_k.is_none() && !self.aggregate,
                 "use --max-detections to limit detections per recording. --top-k and --aggregate rank classes or tags"
             ),
+            ModelTask::Segment => ensure!(
+                self.top_k.is_none() && self.max_detections.is_none() && !self.aggregate,
+                "use --class and --confidence to filter time segments"
+            ),
             ModelTask::Classify | ModelTask::Tag => ensure!(
                 self.max_detections.is_none(),
                 "use --top-k to limit classes or tags. --max-detections requires a detector"
@@ -201,6 +224,23 @@ impl PredictArgs {
             )?;
         }
         let format = self.format.unwrap_or_default();
+        if self.scores {
+            ensure!(
+                matches!(
+                    task,
+                    ModelTask::Classify | ModelTask::Tag | ModelTask::Segment
+                ),
+                "--scores requires a classification, tagging or segmentation model"
+            );
+            ensure!(
+                format == Format::Json && self.plot.is_none(),
+                "--scores requires JSON output"
+            );
+        }
+        ensure!(
+            !self.include_empty || self.csv.is_some() || format == Format::Csv,
+            "--include-empty requires CSV output"
+        );
         if self.csv.is_some() || format != Format::Json {
             ensure!(task != ModelTask::Embeddings, "use JSON for embeddings");
             ensure!(
@@ -277,8 +317,19 @@ impl PredictArgs {
                 jobs.push(Job { path, output, plot });
             }
         }
+        if self.scores {
+            return windows::scores(
+                &predictor,
+                windows,
+                &jobs,
+                self.skip_errors,
+                folder,
+                self.json || self.output.is_none(),
+                self.quiet,
+            );
+        }
         if task == ModelTask::Embeddings {
-            return embeddings::run(
+            return windows::embeddings(
                 &predictor,
                 windows,
                 &jobs,
@@ -289,7 +340,7 @@ impl PredictArgs {
             );
         }
         let run = |writer: Option<&mut dyn Write>| -> Result<()> {
-            let mut table = writer.map(PredictionCsv::new);
+            let mut table = writer.map(|w| PredictionCsv::new(w).include_empty(self.include_empty));
             visit_predictions(
                 &jobs,
                 windows.batch,
@@ -305,11 +356,11 @@ impl PredictArgs {
                             .collect())
                     }
                 },
-                |job, prediction, info| {
+                |job, (prediction, info)| {
                     if let Some(table) = &mut table {
                         table.write(std::path::absolute(&job.path)?, &prediction)?;
                     }
-                    job.save_files(&prediction, info, format)?;
+                    job.save_files(&prediction, info, format, self.include_empty)?;
                     if self.json {
                         print_json(&job.path, folder, |out| {
                             if folder {
@@ -340,14 +391,14 @@ impl PredictArgs {
 fn visit_predictions<T>(
     jobs: &[Job],
     batch: usize,
-    mut predict: impl FnMut(&[Job]) -> Result<Vec<Result<(T, AudioInfo)>>>,
-    mut visit: impl FnMut(&Job, T, AudioInfo) -> Result<()>,
+    mut predict: impl FnMut(&[Job]) -> Result<Vec<Result<T>>>,
+    mut visit: impl FnMut(&Job, T) -> Result<()>,
 ) -> Result<()> {
     let mut failed = 0;
     for chunk in jobs.chunks(batch) {
         for (job, result) in chunk.iter().zip(predict(chunk)?) {
             match result {
-                Ok((prediction, info)) => visit(job, prediction, info)?,
+                Ok(prediction) => visit(job, prediction)?,
                 Err(error) => {
                     eprintln!("warning: skipping {} ({error:#})", job.path.display());
                     failed += 1;
@@ -422,6 +473,7 @@ impl Serialize for Payload<'_> {
         match self.0 {
             Prediction::Classifications(v) | Prediction::Tags(v) => v.serialize(serializer),
             Prediction::Detections(v) => v.serialize(serializer),
+            Prediction::Segments(v) => v.serialize(serializer),
             Prediction::Embeddings(e) => e.serialize(serializer),
         }
     }
@@ -467,6 +519,17 @@ fn show(path: &Path, prediction: Prediction) {
     }
     match prediction {
         Prediction::Classifications(items) | Prediction::Tags(items) => {
+            for p in items {
+                println!(
+                    "  {:8.3}–{:.3} s  {:6.2}%  {}",
+                    p.start_time,
+                    p.end_time,
+                    100. * p.confidence,
+                    p.class_name
+                );
+            }
+        }
+        Prediction::Segments(items) => {
             for p in items {
                 println!(
                     "  {:8.3}–{:.3} s  {:6.2}%  {}",

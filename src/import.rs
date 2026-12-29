@@ -64,7 +64,10 @@ pub struct ImportOptions {
 impl ModelId {
     /// Has a pinned upstream checkpoint and class table available for download.
     pub const fn has_official_weights(self) -> bool {
-        matches!(self, Self::Cnn6 | Self::MobileNetV1 | Self::AstBase)
+        matches!(
+            self,
+            Self::Cnn6 | Self::MobileNetV1 | Self::AstBase | Self::Fmn04 | Self::Fmn10
+        )
     }
 
     /// A verified download is available, directly or via a format conversion.
@@ -74,9 +77,10 @@ impl ModelId {
 
     /// Tasks available from the downloadable checkpoint, with the converter default first.
     pub const fn pretrained_tasks(self) -> &'static [ModelTask] {
-        use ModelTask::{Classify, Detect, Embeddings, Tag};
+        use ModelTask::{Classify, Detect, Embeddings, Segment, Tag};
         match self {
             Self::Cnn6 => &[Tag],
+            Self::Fmn04 | Self::Fmn10 => &[Segment, Embeddings],
             Self::MobileNetV1 | Self::AstBase => &[Tag, Classify, Embeddings],
             Self::EfficientNetB3 => &[Classify, Tag, Embeddings],
             Self::Yolo11s => &[Detect],
@@ -87,6 +91,7 @@ impl ModelId {
     fn converter(self) -> Result<&'static str> {
         Ok(match self {
             Self::Cnn6 => include_str!("../tools/cnn6/convert.py"),
+            Self::Fmn04 | Self::Fmn10 => include_str!("../tools/fmn/convert.py"),
             Self::MobileNetV1 => include_str!("../tools/mobilenet/convert.py"),
             Self::EfficientNetB0 | Self::EfficientNetB3 => {
                 include_str!("../tools/efficientnet/convert.py")
@@ -133,11 +138,14 @@ pub fn import_weights(
     let entry = dir.join("convert.py");
     fs::write(&entry, script)?;
     let mut command = python::script(options.python.as_deref(), &entry)?;
+    if matches!(architecture, ModelId::Fmn04 | ModelId::Fmn10) {
+        command.arg("--architecture").arg(architecture.as_str());
+    }
     match source {
         WeightSource::Official | WeightSource::Pretrained => {
             ensure!(
                 !matches!(source, WeightSource::Official) || architecture.has_official_weights(),
-                "--official supports ast-base, cnn6 and mobilenet-v1. Run 'waylon models --pretrained' for more downloads"
+                "no official download for {architecture}. Run 'waylon models --pretrained' for downloads"
             );
             ensure!(
                 architecture.has_pretrained_weights(),
@@ -183,6 +191,13 @@ pub fn import_weights(
         );
         match architecture {
             ModelId::Net2d | ModelId::Yolo11n | ModelId::Yolo11s => {}
+            ModelId::Fmn04 | ModelId::Fmn10 => {
+                ensure!(
+                    matches!(task, ModelTask::Segment | ModelTask::Embeddings),
+                    "frame-wise MobileNet imports support segment or embeddings"
+                );
+                command.arg("--task").arg(task.as_str());
+            }
             ModelId::Cnn6 => ensure!(
                 task == ModelTask::Tag,
                 "the CNN6 converter imports an AudioSet tagger"

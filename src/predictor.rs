@@ -20,7 +20,9 @@ use std::{
 };
 
 mod aggregate;
+mod segment;
 pub(crate) use aggregate::RecordingScores;
+pub(crate) use segment::Segments;
 
 #[cfg(feature = "training")]
 mod validation_cache;
@@ -95,7 +97,7 @@ impl Default for WindowOptions {
     }
 }
 
-/// Full probability vector for a window, in artifact class order.
+/// Full class probabilities for an analysis window or a stitched time frame.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct WindowScores {
     pub start_time: f32,
@@ -521,8 +523,12 @@ impl Predictor {
             !options.aggregate || matches!(mode, ModelTask::Classify | ModelTask::Tag),
             "aggregation requires classification or tagging scores"
         );
+        if mode == ModelTask::Segment {
+            return self.infer_segments(sources, options, read_mode);
+        }
         let info = self.visit_sources(sources, options, read_mode, |batch, tensor| {
             match mode {
+                ModelTask::Segment => unreachable!("time segments use frame scores"),
                 ModelTask::Classify | ModelTask::Tag => {
                     let scores = self.scores(tensor)?;
                     for (span, row) in batch
@@ -623,6 +629,7 @@ impl Predictor {
         max_detections: Option<usize>,
     ) -> Prediction {
         match mode {
+            ModelTask::Segment => unreachable!("time segments use frame scores"),
             ModelTask::Classify => Prediction::Classifications(recording.classes),
             ModelTask::Tag => Prediction::Tags(recording.classes),
             ModelTask::Detect => Prediction::Detections(postprocess::nms(
@@ -777,7 +784,8 @@ impl Predictor {
         Ok(rows)
     }
 
-    /// Visit each classification or tagging window in chronological order.
+    /// Visit classification windows, tagging windows or time segmentation frames
+    /// in chronological order. Overlapping segment windows split at the midpoint.
     ///
     /// The callback receives the real start and end times in seconds and a
     /// slice of all probabilities in [`Self::class_names`] order. The slice
@@ -801,32 +809,68 @@ impl Predictor {
         &self,
         sources: I,
         options: WindowOptions,
-        mut visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
+        visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
     ) -> Result<()>
     where
         I: IntoIterator,
         I::IntoIter: ExactSizeIterator,
         I::Item: Into<AudioSource<'a>>,
     {
+        self.visit_score_sources(
+            sources.into_iter().map(Into::into),
+            options,
+            ReadMode::Strict,
+            visit,
+        )
+        .map(drop)
+    }
+
+    /// Like [`Self::visit_scores_batch`], but isolate source decoding errors.
+    /// Discard rows already visited for any failed source. Model and callback
+    /// errors still stop the entire batch.
+    pub fn visit_scores_batch_results<'a, I>(
+        &self,
+        sources: I,
+        options: WindowOptions,
+        visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
+    ) -> Result<Vec<Result<AudioInfo>>>
+    where
+        I: IntoIterator,
+        I::IntoIter: ExactSizeIterator,
+        I::Item: Into<AudioSource<'a>>,
+    {
+        self.visit_score_sources(
+            sources.into_iter().map(Into::into),
+            options,
+            ReadMode::Recover,
+            visit,
+        )
+    }
+
+    fn visit_score_sources<'a, 'p>(
+        &'p self,
+        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
+        options: WindowOptions,
+        mode: ReadMode<'_, 'p>,
+        mut visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
+    ) -> Result<Vec<Result<AudioInfo>>> {
+        if self.task() == ModelTask::Segment {
+            return self.segment_scores(sources, options, mode, &mut visit);
+        }
         ensure!(
             matches!(self.task(), ModelTask::Classify | ModelTask::Tag),
             "model has no classification head"
         );
-        self.visit(
-            sources.into_iter().map(Into::into),
-            options,
-            |batch, tensor| {
-                let scores = self.scores(tensor)?;
-                for (span, row) in batch
-                    .iter()
-                    .zip(scores.chunks_exact(self.class_names().len()))
-                {
-                    visit(span.recording, span.start, span.end, row)?;
-                }
-                Ok(())
-            },
-        )
-        .map(drop)
+        self.visit_sources(sources, options, mode, |batch, tensor| {
+            let scores = self.scores(tensor)?;
+            for (span, row) in batch
+                .iter()
+                .zip(scores.chunks_exact(self.class_names().len()))
+            {
+                visit(span.recording, span.start, span.end, row)?;
+            }
+            Ok(())
+        })
     }
 
     fn scores(&self, x: Tensor<4>) -> Result<Vec<f32>> {
@@ -946,6 +990,7 @@ impl Predictor {
         Ok(stride)
     }
 
+    #[cfg(any(feature = "training", test))]
     fn visit<'a>(
         &self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,

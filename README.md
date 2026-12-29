@@ -4,7 +4,7 @@
   <img alt="Waylon" src="docs/logo.svg" width="44%">
 </picture>
 
-Audio classification, tagging, event detection and embeddings in Rust with Burn
+Audio classification, tagging, detection, segmentation and embeddings in Rust with Burn
 
 [![CI](https://github.com/boquila/waylon/actions/workflows/ci.yml/badge.svg?event=pull_request)](https://github.com/boquila/waylon/actions/workflows/ci.yml?query=event%3Apull_request)
 [![License: AGPL-3.0-only](https://img.shields.io/badge/license-AGPL--3.0--only-33da72)](LICENSE)
@@ -47,8 +47,8 @@ fn main() -> waylon::Result<()> {
 
 | Architecture | Training tasks |
 | --- | --- |
-| `tiny-cnn`, `ds-cnn`, `resnet` | Classify, tag, detect, embeddings |
-| `cnn6`, `mobilenet-v1` | Classify, tag, embeddings |
-| `ast-tiny`, `ast-base` | Classify, tag, embeddings |
-| `efficientnet-b0`, `efficientnet-b3`, `efficientnet-v2-s`, `efficientnet-dual` | Classify, tag, embeddings |
+| `tiny-cnn`, `ds-cnn`, `resnet` | Classify, tag, detect, segment, embeddings |
+| `cnn6`, `mobilenet-v1`, `fmn04`, `fmn10` | Classify, tag, segment, embeddings |
+| `ast-tiny`, `ast-base` | Classify, tag, segment, embeddings |
+| `efficientnet-b0`, `efficientnet-b3`, `efficientnet-v2-s`, `efficientnet-dual` | Classify, tag, segment, embeddings |
 | `net2d`, `yolo11n`, `yolo11s` | Detect |

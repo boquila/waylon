@@ -1,4 +1,8 @@
-use waylon::{Detection, ModelTask, Result, dataset::Event, metrics::Metrics};
+use waylon::{
+    Detection, ModelTask, Result, Segment, WindowScores,
+    dataset::{Event, Interval},
+    metrics::Metrics,
+};
 
 fn metrics(task: ModelTask, n: usize) -> Result<Metrics> {
     Metrics::new(task, (0..n).map(|id| id.to_string()).collect(), 0.5)
@@ -32,6 +36,156 @@ fn check(value: Option<f64>, expected: f64) {
         (value - expected).abs() < 1e-10,
         "got {value}, expected {expected}"
     );
+}
+
+fn interval(class_id: usize, start_time: f32, end_time: f32) -> Interval {
+    Interval {
+        class_id,
+        start_time,
+        end_time,
+    }
+}
+
+fn segment(i: Interval) -> Segment {
+    Segment {
+        class_id: i.class_id,
+        class_name: i.class_id.to_string(),
+        confidence: 0.8,
+        start_time: i.start_time,
+        end_time: i.end_time,
+    }
+}
+
+fn frame(start_time: f32, end_time: f32, scores: &[f32]) -> WindowScores {
+    WindowScores {
+        start_time,
+        end_time,
+        scores: scores.to_vec(),
+    }
+}
+
+#[test]
+fn segment_matching_can_reassign_an_earlier_match() -> Result<()> {
+    // Both predictions fit the first reference, but only the earlier
+    // prediction fits the second. A greedy assignment loses one match.
+    let truth = [interval(0, 0.62, 1.0), interval(0, 0.65, 0.84)];
+    let a = segment(interval(0, 0.55, 0.8));
+    let b = segment(interval(0, 0.81, 1.15));
+    let mut m = metrics(ModelTask::Segment, 1)?;
+    let frames = [frame(0., 1.2, &[0.8])];
+    m.update_segments(&truth, &[b, a.clone()], &frames)?;
+    m.update_segments(&truth[..1], &[], &frames)?;
+    m.update_segments(&[], &[a], &frames)?;
+    let stats = m.finish()?;
+    assert_eq!(stats.recordings, 3);
+    assert_eq!(stats.classes[0].true_positives, 2);
+    check(stats.f1, 2. / 3.);
+    check(stats.map, 2. / 3.);
+    Ok(())
+}
+
+#[test]
+fn event_collars_are_inclusive_and_offsets_use_reference_duration() -> Result<()> {
+    let truth = [
+        interval(0, 1., 1.5),
+        interval(1, 2., 5.),
+        interval(2, 5., 5.25),
+        interval(3, 7., 10.),
+    ];
+    let events = [
+        segment(interval(0, 1.2, 1.7)),
+        segment(interval(1, 1.8, 5.6)),
+        segment(interval(2, 5.2001, 5.25)),
+        segment(interval(3, 7., 10.6001)),
+    ];
+    let mut m = metrics(ModelTask::Segment, 4)?;
+    m.update_segments(&truth, &events, &[frame(0., 11., &[0.8; 4])])?;
+    let stats = m.finish()?;
+    check(stats.f1, 0.5);
+    for (class, expected) in stats.classes.iter().zip([1, 1, 0, 0]) {
+        assert_eq!(class.true_positives, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn segment_f1_counts_events_and_frame_ap_groups_ties_independently() -> Result<()> {
+    let truth = [
+        interval(0, 0.85, 1.1),
+        interval(0, 1., 1.4),
+        interval(1, 2., 3.),
+    ];
+    let predictions = [
+        segment(truth[0]),
+        segment(truth[0]),
+        segment(truth[2]),
+        segment(interval(2, 0., 1.)),
+    ];
+    let frames = [
+        frame(0., 1., &[0.8, 0.3, 0.6, 0.]),
+        frame(1., 2., &[0.2, 0.3, 0.6, 0.]),
+        frame(2., 3., &[0.8, 0.3, 0.6, 0.]),
+    ];
+    for (threshold, f1, macro_f1) in [(0.25, 4. / 7., 0.5), (0.95, 0., 0.)] {
+        let names = (0..4).map(|id| id.to_string()).collect();
+        let mut m = Metrics::new(ModelTask::Segment, names, threshold)?;
+        m.update_segments(&truth, &predictions, &frames)?;
+        let stats = m.finish_validation()?;
+        check(stats.f1, f1);
+        check(stats.macro_f1, macro_f1);
+        assert_eq!(stats.classes[0].support, 2);
+        check(stats.classes[0].ap, 7. / 12.);
+        check(stats.classes[1].ap, 1. / 3.);
+        assert!(stats.classes[2].ap.is_none() && stats.classes[3].ap.is_none());
+        check(stats.map, 11. / 24.);
+        assert_eq!(stats.fitness(), stats.map.unwrap());
+        assert!(stats.best_f1.is_none() && stats.best_confidence.is_none());
+        assert!(stats.to_string().contains("frame mAP"));
+    }
+    Ok(())
+}
+
+#[test]
+fn invalid_segments_and_frames_do_not_mutate_the_report() -> Result<()> {
+    let mut m = metrics(ModelTask::Segment, 1)?;
+    let truth = interval(0, 0., 1.);
+    let good = frame(0., 1., &[0.9]);
+    let frames = std::slice::from_ref(&good);
+    assert!(m.update_scores(&[0], &[0.9]).is_err());
+    assert!(
+        metrics(ModelTask::Tag, 1)?
+            .update_segments(&[], &[], frames)
+            .is_err()
+    );
+    assert!(m.update_segments(&[truth], &[], &[]).is_err());
+    for bad in [
+        frame(0.9, 1.1, &[0.2]),
+        frame(1., 1., &[0.2]),
+        frame(1., 2., &[]),
+        frame(1., 2., &[f32::NAN]),
+    ] {
+        assert!(
+            m.update_segments(&[truth], &[], &[good.clone(), bad])
+                .is_err()
+        );
+    }
+    for bad in [interval(1, 0., 1.), interval(0, -0.1, 1.)] {
+        assert!(m.update_segments(&[truth, bad], &[], frames).is_err());
+        assert!(
+            m.update_segments(&[truth], &[segment(bad)], frames)
+                .is_err()
+        );
+    }
+    let mut bad = segment(truth);
+    bad.confidence = f32::NAN;
+    assert!(m.update_segments(&[truth], &[bad], frames).is_err());
+    m.update_segments(&[], &[], frames)?;
+    let stats = m.finish_validation()?;
+    assert_eq!(stats.recordings, 1);
+    assert_eq!(stats.classes[0].support, 0);
+    assert!(stats.map.is_none() && stats.macro_f1.is_none());
+    assert_eq!(stats.fitness(), 0.);
+    Ok(())
 }
 
 #[test]

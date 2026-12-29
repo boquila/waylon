@@ -78,6 +78,6 @@ def ast(g, x, spec):
         "Reshape", patches, g.const(np.array([0, width, rows, columns], np.int64))
     )
     raw = None
-    if spec["task"] != "embeddings":
+    if spec["task"] in ("tag", "classify"):
         raw = linear(g, _norm(g, embedding, "classifier_norm"), "classifier")
     return spatial, embedding, raw

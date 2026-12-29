@@ -51,7 +51,8 @@ pub mod tables;
 pub mod training;
 pub mod validation;
 pub use results::{
-    Classification, Detection, Embeddings, PatchEmbeddings, Prediction, WindowEmbedding, event_iou,
+    Classification, Detection, Embeddings, PatchEmbeddings, Prediction, Segment, WindowEmbedding,
+    event_iou,
 };
 mod benchmark;
 mod postprocess;

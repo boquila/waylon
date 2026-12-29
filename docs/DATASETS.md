@@ -42,7 +42,9 @@ train/a.wav,sweep,0.14,0.31,1600,5400,site-a
 train/b.wav,,,,,,site-b
 ```
 
-Blank labels mark background. Optional `group` keeps recordings together during splits.
+Blank labels mark background. `group` keeps recordings together during splits.
+
+For `task: segment`, omit both frequency columns. DCASE TSV files with `filename, onset, offset, event_label` also work.
 
 For Raven, run `waylon predict --model best.bpk --source audio --format raven --output tables`.
 Review `Label`, then use `train: {audio: audio, raven: tables}` in `data.yaml`.

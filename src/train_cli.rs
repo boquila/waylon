@@ -178,7 +178,7 @@ struct Settings {
     /// Stop after N epochs without a better validation score (or lower loss with --no-val). Zero disables.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     patience: Option<usize>,
-    /// Confidence threshold for tags and detections.
+    /// Confidence threshold for tags, active frames and detections.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     val_confidence: Option<f32>,
     /// Overlap threshold for suppressing duplicate detections.
@@ -379,8 +379,12 @@ impl ValArgs {
             )
         };
         ensure!(
-            self.confidence.is_none() || matches!(task, ModelTask::Tag | ModelTask::Detect),
-            "--confidence requires a tagger or detector"
+            self.confidence.is_none()
+                || matches!(
+                    task,
+                    ModelTask::Tag | ModelTask::Detect | ModelTask::Segment
+                ),
+            "--confidence requires a tagger or detector, or a time segmentation model"
         );
         ensure!(
             task == ModelTask::Detect || (self.iou.is_none() && self.max_detections.is_none()),

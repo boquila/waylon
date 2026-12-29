@@ -429,6 +429,7 @@ fn generated(root: &Path, case: &Case, task: ModelTask) -> Result<PathBuf> {
             "low_freq",
             "high_freq",
         ],
+        ModelTask::Segment => vec!["path", "class_id", "start_time", "end_time"],
         ModelTask::Embeddings => vec!["path"],
         _ => vec!["path", "class_id"],
     })?;
@@ -451,6 +452,9 @@ fn generated(root: &Path, case: &Case, task: ModelTask) -> Result<PathBuf> {
                 cfg.unit_to_hz(0.25),
                 cfg.unit_to_hz(0.65),
             ))?,
+            ModelTask::Segment => {
+                csv.serialize((name, label, 0.2 * cfg.window_size, 0.6 * cfg.window_size))?
+            }
             ModelTask::Embeddings => csv.serialize((name,))?,
             _ => csv.serialize((name, label))?,
         }

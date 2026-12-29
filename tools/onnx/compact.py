@@ -21,6 +21,13 @@ def linear(g, x, path):
     return g.op("Add", g.op("MatMul", x, g.param(path + ".weight")), g.param(path + ".bias"))
 
 
+def frame_logits(g, grid):
+    """Flatten channel and pooled frequency, preserving batch and time."""
+    width = g.shape("classifier.weight")[0]
+    sequence = g.op("Reshape", grid, g.const(np.array([0, width, -1], np.int64)))
+    return linear(g, g.op("Transpose", sequence, perm=[0, 2, 1]), "classifier")
+
+
 def halve(g, x):
     return g.op("AveragePool", x, kernel_shape=[2, 2], strides=[2, 2])
 
@@ -40,15 +47,20 @@ def compact(g, x, spec, info):
             x = g.op("Relu", g.op("Add", x, y))
         pyramid.append(x)
 
-    # Reproduce AdaptiveAvgPool2d([4,1]) for odd frequency counts as well.
+    # Reproduce adaptive frequency pooling on odd grids. Segment keeps time.
+    temporal = spec["task"] == "segment"
     bands = spec["audio"]["n_bins"] // 8
     rows = []
     for i in range(4):
         start, stop = i * bands // 4, ((i + 1) * bands + 3) // 4
         args = [g.const(np.array([j], np.int64)) for j in (start, stop, 2)]
         part = g.op("Slice", x, *args)
-        rows.append(g.op("ReduceMean", part, axes=[2, 3], keepdims=1))
-    embedding = g.op("Flatten", g.op("Concat", *rows, axis=2), axis=1)
+        rows.append(g.op("ReduceMean", part, axes=[2] if temporal else [2, 3], keepdims=1))
+    pooled = g.op("Concat", *rows, axis=2)
+    if temporal:
+        embedding = g.op("Flatten", g.op("ReduceMean", pooled, axes=[3], keepdims=0), axis=1)
+        return x, embedding, frame_logits(g, pooled)
+    embedding = g.op("Flatten", pooled, axis=1)
     if spec["task"] != "detect":
         return x, embedding, None
 

@@ -1,4 +1,4 @@
-use super::{Dataset, Event, Issue, Recording};
+use super::{Dataset, Event, Interval, Issue, Recording};
 use crate::{ModelTask, Result, audio::is_audio_path, features::AudioConfig};
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -307,7 +307,14 @@ struct RawSplit {
 #[derive(Default)]
 struct RawRecording {
     labels: BTreeSet<String>,
-    events: Vec<(String, [f32; 4])>,
+    events: Vec<RawEvent>,
+}
+
+struct RawEvent {
+    label: String,
+    start_time: f32,
+    end_time: f32,
+    band: Option<[f32; 2]>,
 }
 
 #[derive(Default, Deserialize)]
@@ -315,16 +322,16 @@ struct RawRecording {
 struct Row {
     #[serde(alias = "file", alias = "filename")]
     path: PathBuf,
-    #[serde(alias = "class", alias = "class_name")]
+    #[serde(alias = "class", alias = "class_name", alias = "event_label")]
     label: Option<String>,
     labels: Option<String>,
     class_id: Option<usize>,
     confidence: Option<f32>,
     #[serde(alias = "group_id")]
     group: Option<String>,
-    #[serde(alias = "start")]
+    #[serde(alias = "start", alias = "onset")]
     start_time: Option<f32>,
-    #[serde(alias = "end")]
+    #[serde(alias = "end", alias = "offset")]
     end_time: Option<f32>,
     #[serde(alias = "low_hz")]
     low_freq: Option<f32>,
@@ -374,11 +381,15 @@ impl RawSplit {
                     task != ModelTask::Detect,
                     "detection needs a CSV or paired audio and Raven tables"
                 );
+                ensure!(
+                    task != ModelTask::Segment,
+                    "segmentation needs a CSV or TSV with event times"
+                );
                 split.directories.push(fs::canonicalize(&path)?);
                 split.directory(&path, task, None)?;
             } else if path
                 .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("csv"))
+                .is_some_and(|s| s.eq_ignore_ascii_case("csv") || s.eq_ignore_ascii_case("tsv"))
             {
                 split.csv(&path, task, names)?;
             } else if task == ModelTask::Embeddings && is_audio_path(&path) {
@@ -391,7 +402,10 @@ impl RawSplit {
                     names,
                 )?;
             } else {
-                bail!("expected a split directory or CSV at {}", path.display());
+                bail!(
+                    "expected a split directory, CSV or TSV at {}",
+                    path.display()
+                );
             }
         }
         Ok(split)
@@ -471,14 +485,24 @@ impl RawSplit {
     }
 
     fn csv(&mut self, file: &Path, task: ModelTask, names: Option<&[String]>) -> Result<()> {
+        let tsv = file
+            .extension()
+            .is_some_and(|s| s.eq_ignore_ascii_case("tsv"));
         let mut reader = csv::ReaderBuilder::new()
+            .delimiter(if tsv { b'\t' } else { b',' })
+            .flexible(task == ModelTask::Segment)
             .trim(csv::Trim::All)
             .from_path(file)
             .with_context(|| format!("cannot open split CSV {}", file.display()))?;
         let headers = reader.headers()?.clone();
         let labels = headers
             .iter()
-            .filter(|h| matches!(*h, "label" | "class" | "class_name" | "labels" | "class_id"))
+            .filter(|h| {
+                matches!(
+                    *h,
+                    "label" | "class" | "class_name" | "event_label" | "labels" | "class_id"
+                )
+            })
             .count();
         ensure!(
             labels == usize::from(task != ModelTask::Embeddings),
@@ -493,24 +517,47 @@ impl RawSplit {
                 file.display()
             );
         }
-        if task == ModelTask::Detect {
-            for (field, alias) in [
-                ("start_time", "start"),
-                ("end_time", "end"),
-                ("low_freq", "low_hz"),
-                ("high_freq", "high_hz"),
+        if matches!(task, ModelTask::Segment | ModelTask::Detect) {
+            for aliases in [
+                ["start_time", "start", "onset"],
+                ["end_time", "end", "offset"],
             ] {
                 ensure!(
-                    headers.iter().any(|h| h == field || h == alias),
-                    "missing {field} column in {}",
+                    headers.iter().any(|h| aliases.contains(&h)),
+                    "missing {} column in {}",
+                    aliases[0],
+                    file.display()
+                );
+            }
+            for (field, alias) in [("low_freq", "low_hz"), ("high_freq", "high_hz")] {
+                let present = headers.iter().any(|h| h == field || h == alias);
+                ensure!(
+                    present == (task == ModelTask::Detect),
+                    "{} {field} column in {}",
+                    if present { "unexpected" } else { "missing" },
                     file.display()
                 );
             }
         }
         for record in reader.records() {
-            let record = record.with_context(|| format!("invalid CSV {}", file.display()))?;
+            let mut record = record.with_context(|| format!("invalid CSV {}", file.display()))?;
             let line = record.position().map_or(0, |p| p.line());
             let here = || format!("{}:{line}", file.display());
+            // A negative DCASE row can contain only the filename. Never pad
+            // a partial annotation or silently discard extra columns.
+            if record.len() != headers.len() {
+                ensure!(
+                    task == ModelTask::Segment
+                        && record.len() == 1
+                        && matches!(headers.get(0), Some("filename" | "file" | "path")),
+                    "{}: expected {} columns",
+                    here(),
+                    headers.len()
+                );
+                for _ in 1..headers.len() {
+                    record.push_field("");
+                }
+            }
             let mut row: Row = record.deserialize(Some(&headers)).with_context(here)?;
             row.path = file.parent().unwrap_or(Path::new(".")).join(row.path);
             self.add(row, task, names).with_context(here)?;
@@ -519,7 +566,7 @@ impl RawSplit {
     }
 
     fn add(&mut self, row: Row, task: ModelTask, names: Option<&[String]>) -> Result<()> {
-        // A reviewed detection CSV can retain its original model confidence.
+        // A reviewed event CSV can retain its original model confidence.
         ensure!(
             row.confidence.is_none_or(|x| (0.0..=1.0).contains(&x)),
             "confidence must be in [0,1]"
@@ -559,17 +606,32 @@ impl RawSplit {
             "classification requires exactly one class per recording"
         );
         let bounds = [row.start_time, row.end_time, row.low_freq, row.high_freq];
-        let event = if task == ModelTask::Detect && !labels.is_empty() {
-            ensure!(labels.len() == 1, "use one row per detection event");
-            let [Some(start), Some(end), Some(low), Some(high)] = bounds else {
-                bail!("an event requires start_time,end_time,low_freq,high_freq");
+        let event = if matches!(task, ModelTask::Detect | ModelTask::Segment) && !labels.is_empty()
+        {
+            ensure!(labels.len() == 1, "use one row per event");
+            let [Some(start_time), Some(end_time), low, high] = bounds else {
+                bail!("an event requires start_time,end_time");
             };
-            super::check_coordinates([start, end, low, high])?;
-            Some((labels[0].clone(), [start, end, low, high]))
+            let band = if task == ModelTask::Detect {
+                let (Some(low), Some(high)) = (low, high) else {
+                    bail!("a detection requires low_freq,high_freq");
+                };
+                super::check_coordinates([start_time, end_time, low, high])?;
+                Some([low, high])
+            } else {
+                super::check_times(start_time, end_time)?;
+                None
+            };
+            Some(RawEvent {
+                label: labels[0].clone(),
+                start_time,
+                end_time,
+                band,
+            })
         } else {
             ensure!(
                 bounds.iter().all(Option::is_none),
-                "coordinates require a labeled detection event"
+                "coordinates require a labeled event"
             );
             None
         };
@@ -618,16 +680,33 @@ impl RawSplit {
                     .map(|name| id(name))
                     .collect::<Result<Vec<_>>>()?;
                 labels.sort_unstable();
-                let mut events = Vec::with_capacity(raw.events.len());
-                for (name, [start_time, end_time, low_freq, high_freq]) in raw.events {
-                    events.push(Event {
-                        class_id: id(&name)?,
-                        start_time,
-                        end_time,
-                        low_freq,
-                        high_freq,
-                    });
+                let mut events = Vec::new();
+                let mut intervals = Vec::new();
+                for RawEvent {
+                    label,
+                    start_time,
+                    end_time,
+                    band,
+                } in raw.events
+                {
+                    let class_id = id(&label)?;
+                    if let Some([low_freq, high_freq]) = band {
+                        events.push(Event {
+                            class_id,
+                            start_time,
+                            end_time,
+                            low_freq,
+                            high_freq,
+                        });
+                    } else {
+                        intervals.push(Interval {
+                            class_id,
+                            start_time,
+                            end_time,
+                        });
+                    }
                 }
+                Interval::sort_unique(&mut intervals);
                 events.sort_by(|a, b| {
                     a.start_time
                         .total_cmp(&b.start_time)
@@ -641,6 +720,7 @@ impl RawSplit {
                     path,
                     labels,
                     events,
+                    intervals,
                 })
             })
             .collect()

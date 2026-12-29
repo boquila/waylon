@@ -127,6 +127,8 @@ boundary, compare CPU and GPU predictions on the same mono samples.
   compression, PCEN state initialization and axis order in all implementations.
 - Public detections use continuous source seconds and hertz. Keep start before end and low
   frequency below high frequency. Apply class-aware suppression across overlapping windows.
+- Segments have time bounds only. Stitch frames before thresholding, join contiguous
+  activations by class and preserve real tail bounds. Validate frame mAP and event F1 separately.
 - Compact detectors emit class centers, two offsets and two log extents. Net2d uses foreground
   maxima, an onset and low-frequency corner, and positive extents. YOLO11 predicts four edge
   distributions at three scales on a high-frequency-first image. Keep these decoders distinct.
@@ -148,8 +150,8 @@ comparisons to the actual reference graph are the authority for these details.
 
 ## Augmentation and training
 
-- Speed, gain, translation and additive noise operate on mono PCM. Transform and clip event times
-  and frequencies with the audio. Masks and mixup operate on features. Mixup also transforms class targets.
+- Speed, gain, translation and additive noise operate on mono PCM. Move labels with the audio.
+  Exclude padded frames from segmentation loss. Masks and mixup operate on features.
 - Native seeded output is a Waylon contract. For cross-language parity use injected parameters
   or traces. Equal seeds alone cannot establish numerical parity.
 - Training uses the `training` feature, enabled by default. Keep inference-only builds usable.

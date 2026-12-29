@@ -15,12 +15,13 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
         ("classify", "tiny-cnn"),
         ("tag", "ds-cnn"),
         ("detect", "resnet"),
+        ("segment", "tiny-cnn"),
         ("embeddings", "tiny-cnn"),
     ] {
         let p = Project::demo(task);
         let path = p.path().join("demo/data.yaml");
         let text = fs::read_to_string(&path)?;
-        if task == "detect" || task == "tag" {
+        if matches!(task, "detect" | "tag" | "segment") {
             // Exercise the nondivisible decoder upsampling and pooling paths.
             let odd = text
                 .replace("n_bins: 32", "n_bins: 47")
@@ -82,7 +83,7 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
         }
         assert_eq!(
             errors["label"].is_number(),
-            matches!(task, "classify" | "tag")
+            matches!(task, "classify" | "tag" | "segment")
         );
         let output = p.path().join("out/audio.onnx");
         let original = fs::read(&output)?;
@@ -93,6 +94,30 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
         assert!(!fail.status.success());
         assert_eq!(original, fs::read(output)?);
         assert_eq!(fs::read_dir(p.path().join("out"))?.count(), 1);
+        if task == "segment" {
+            // Five frequency rows pool into four bands, at all four time steps.
+            let mut compact = args.to_vec();
+            compact.extend([
+                "--opset",
+                "17",
+                "--precision",
+                "fp16",
+                "--profile",
+                "compact",
+                "--dynamic-batch",
+                "--keep-intermediate",
+                "--force",
+            ]);
+            let report: serde_json::Value = serde_json::from_str(&p.run(&compact))?;
+            assert_eq!(report["outputs"], serde_json::json!(["scores"]));
+            let dir = p.path().join(report["intermediate"].as_str().unwrap());
+            let snapshot: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join("export.json"))?)?;
+            for key in ["label", "scores"] {
+                assert_eq!(snapshot["shapes"][key], serde_json::json!([4, 2]));
+                assert!(report["max_absolute_errors"][key].is_number());
+            }
+        }
         if task == "detect" {
             let result: serde_json::Value = serde_json::from_str(
                 &p.run(
@@ -223,28 +248,26 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let device = Device::flex();
     device.seed(42);
-    for id in [
-        ModelId::Cnn6,
-        ModelId::MobileNetV1,
-        ModelId::AstTiny,
-        ModelId::EfficientNetB0,
-        ModelId::EfficientNetB3,
-        ModelId::EfficientNetV2S,
-        ModelId::EfficientNetDual,
-        ModelId::Net2d,
-        ModelId::Yolo11n,
-        ModelId::Yolo11s,
+    for (id, task) in [
+        (ModelId::Cnn6, ModelTask::Tag),
+        (ModelId::MobileNetV1, ModelTask::Tag),
+        (ModelId::Fmn04, ModelTask::Segment),
+        (ModelId::Fmn10, ModelTask::Tag),
+        (ModelId::AstTiny, ModelTask::Tag),
+        (ModelId::AstTiny, ModelTask::Segment),
+        (ModelId::EfficientNetB0, ModelTask::Tag),
+        (ModelId::EfficientNetB3, ModelTask::Tag),
+        (ModelId::EfficientNetV2S, ModelTask::Tag),
+        (ModelId::EfficientNetDual, ModelTask::Tag),
+        (ModelId::Net2d, ModelTask::Detect),
+        (ModelId::Yolo11n, ModelTask::Detect),
+        (ModelId::Yolo11s, ModelTask::Detect),
     ] {
-        let task = if id.supports(ModelTask::Tag) {
-            ModelTask::Tag
-        } else {
-            ModelTask::Detect
-        };
         let mut spec = ModelSpec::new(id, task, vec!["one".into(), "two".into(), "ü".into()]);
         if matches!(id, ModelId::EfficientNetB0 | ModelId::EfficientNetB3) {
             spec.prototypes = 3;
         }
-        let base = dir.path().join(id.as_str());
+        let base = dir.path().join(format!("{id}-{task}"));
         let manifest = base.with_extension("json");
         let weights = base.with_extension("safetensors");
         let model = base.with_extension("bpk");

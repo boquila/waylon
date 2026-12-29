@@ -13,7 +13,7 @@ import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 from safetensors.numpy import load_file
 
-from compact import cnn6, compact, linear
+from compact import cnn6, compact, frame_logits, linear
 from deployment import check_values, deploy, mixed_precision, sha256, write_layout
 from detection import detections
 from efficientnet import efficientnet
@@ -85,6 +85,9 @@ def build(info):
         spatial = mobilenet(g, x)
         embedding = g.op("ReduceMean", spatial, axes=[2, 3], keepdims=0)
         raw = None
+    elif arch in ("fmn04", "fmn10"):
+        from fmn import fmn
+        spatial, embedding, raw = fmn(g, x, spec)
     elif arch == "net2d":
         spatial, embedding, raw = net2d(g, x, spec)
     elif arch in ("yolo11n", "yolo11s"):
@@ -110,6 +113,8 @@ def build(info):
         )
         onnx.save(_model(probe, info), "decoder.onnx")
     elif spec["task"] != "embeddings":
+        if spec["task"] == "segment" and raw is None:
+            raw = frame_logits(g, g.op("ReduceMean", spatial, axes=[2], keepdims=0))
         logits = raw if raw is not None else linear(g, embedding, "classifier")
         expose("label", logits)
         if spec["task"] == "classify":

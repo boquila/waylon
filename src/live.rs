@@ -152,6 +152,13 @@ impl LiveStream<'_> {
                 e.windows[0].start_time = start_time;
                 e.windows[0].end_time = end_time;
             }
+            Prediction::Segments(rows) => {
+                rows.retain_mut(|event| {
+                    event.start_time += start_time;
+                    event.end_time = (event.end_time + start_time).min(end_time);
+                    event.start_time < event.end_time
+                });
+            }
             Prediction::Detections(rows) => {
                 rows.retain_mut(|event| {
                     event.start_time += start_time;

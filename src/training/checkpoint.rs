@@ -96,6 +96,9 @@ pub(super) fn benchmark_fingerprint(dataset: &Dataset, data: &Path) -> Result<St
             .to_string_lossy()
             .replace('\\', "/");
         hash.update(serde_json::to_vec(&(name, &record.labels, &record.events))?);
+        if !record.intervals.is_empty() {
+            hash.update(serde_json::to_vec(&record.intervals)?);
+        }
         hash_recording(&mut hash, &record.path)?;
     }
     Ok(format!("{:x}", hash.finalize()))

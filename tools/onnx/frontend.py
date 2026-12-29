@@ -97,6 +97,11 @@ def frontend(g, x, spec, info):
         from frontend_floor import log_floor
         return log_floor(g, x, config, info, integers, floats)
 
+    if compression == "frame-mel":
+        # Valid pre-emphasis is applied once, before the centered STFT.
+        signal = g.op("Unsqueeze", x, integers([1]))
+        signal = g.op("Conv", signal, floats([[[-0.97, 1.0]]]))
+        x = g.op("Squeeze", signal, integers([1]))
     left, right = info["padding"]
     mode = "reflect" if config["framing"] == "reflect" else "constant"
     x = g.op("Pad", x, integers([0, left, 0, right]), mode=mode)
@@ -109,7 +114,7 @@ def frontend(g, x, spec, info):
         integers(config["n_fft"]),
         onesided=1,
     )
-    reduce = "ReduceSumSquare" if compression in ("decibels", "db-image") else "ReduceL2"
+    reduce = "ReduceSumSquare" if compression in ("decibels", "db-image", "frame-mel") else "ReduceL2"
     spectrum = g.op(reduce, stft, axes=[-1], keepdims=0)
     if denoise:
         # PCEN runs on contiguous FFT bins before resizing to the detector grid.
@@ -130,6 +135,9 @@ def frontend(g, x, spec, info):
         features = _pcen(g, bands, bins, info["pcen_coefficient"], denoise)
     elif compression == "log-offset":
         features = g.op("Log", g.op("Add", bands, floats(0.001)))
+    elif compression == "frame-mel":
+        logarithm = g.op("Log", g.op("Max", bands, floats(1e-7)))
+        features = g.op("Div", g.op("Add", logarithm, floats(4.5)), floats(5.0))
     else:
         floor, factor = (1e-10, 10.0 / np.log(10.0)) if compression == "decibels" else (1e-5, 0.1)
         logarithm = g.op("Log", g.op("Max", bands, floats(floor)))

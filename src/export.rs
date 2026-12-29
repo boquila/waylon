@@ -37,7 +37,7 @@ pub struct OnnxExportOptions {
     /// Full outputs, only the task outputs, or just pooled embeddings.
     #[arg(long, default_value = "portable")]
     pub profile: OnnxProfile,
-    /// Use FP16 for learned convolutions and matrices. Waveforms and outputs stay FP32.
+    /// Use mixed FP16 for learned convolutions and matrices. Waveforms and outputs stay FP32.
     /// Near ties can change class rankings and detection peaks.
     #[arg(long, default_value = "fp32")]
     pub precision: OnnxPrecision,
@@ -179,6 +179,12 @@ fn snapshot(
                 };
                 record(dir, &mut shapes, "scores", scores)?;
             }
+            Output::Frames(logits) => {
+                // Preserve every time step. Interval stitching spans windows
+                // and belongs to the caller of the waveform graph.
+                record(dir, &mut shapes, "label", logits.clone())?;
+                record(dir, &mut shapes, "scores", sigmoid(logits))?;
+            }
             Output::Dense(raw) => {
                 let [_, c, h, w] = raw.dims();
                 let count = if predictor.model_id() == ModelId::Net2d {
@@ -244,6 +250,7 @@ fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
         ),
         ("compact.py", include_str!("../tools/onnx/compact.py")),
         ("mobilenet.py", include_str!("../tools/onnx/mobilenet.py")),
+        ("fmn.py", include_str!("../tools/onnx/fmn.py")),
         (
             "transformer.py",
             include_str!("../tools/onnx/transformer.py"),

@@ -69,7 +69,7 @@ fn filters_use_the_same_catalog_as_the_model_loader() {
 
 #[test]
 fn download_tasks_follow_converter_defaults_and_options() {
-    use ModelTask::{Classify, Detect, Embeddings, Tag};
+    use ModelTask::{Classify, Detect, Embeddings, Segment, Tag};
 
     let downloads = models(&["--pretrained"]);
     for (model, tasks) in [
@@ -78,6 +78,8 @@ fn download_tasks_follow_converter_defaults_and_options() {
         (ModelId::AstBase, &[Tag, Classify, Embeddings]),
         (ModelId::EfficientNetB3, &[Classify, Tag, Embeddings]),
         (ModelId::Yolo11s, &[Detect]),
+        (ModelId::Fmn04, &[Segment, Embeddings]),
+        (ModelId::Fmn10, &[Segment, Embeddings]),
     ] {
         let entry = downloads
             .iter()
@@ -96,7 +98,7 @@ fn download_tasks_follow_converter_defaults_and_options() {
                 .any(|e| e["architecture"] == "efficientnet-b3")
         );
         let entries = models(&["--official", "--task", task]);
-        assert_eq!(entries.len(), 2);
+        assert_eq!(entries.len(), if task == "embeddings" { 4 } else { 2 });
         assert!(entries.iter().all(|e| e["architecture"] != "cnn6"));
     }
     let tags = models(&["--pretrained", "--task", "tag"]);
@@ -134,7 +136,7 @@ fn incompatible_weight_inputs_fail_before_conversion() {
     ];
     let output = cli(&args);
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--official supports"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no official download"));
     assert!(!dest.exists());
 
     let output = cli(&[
