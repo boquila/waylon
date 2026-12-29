@@ -2,7 +2,9 @@
 //! At most one window needs to wait for the following window's start time.
 
 use super::{Predictor, ReadMode, Span, values};
-use crate::{AudioInfo, AudioSource, Prediction, Result, Segment, WindowOptions, models::Output};
+use crate::{
+    AudioInfo, AudioSource, ModelTask, Prediction, Result, Segment, WindowOptions, models::Output,
+};
 use anyhow::ensure;
 use burn::tensor::activation::sigmoid;
 
@@ -47,19 +49,67 @@ impl Segments {
     }
 }
 
-type Visitor<'a> = dyn FnMut(usize, f32, f32, &[f32]) -> Result<()> + 'a;
+pub(crate) type ScoreVisitor<'a> = dyn FnMut(usize, f32, f32, &[f32]) -> Result<()> + 'a;
 
-struct Timeline<'a, 'b> {
+/// Common output path for the full model and a replayed frozen encoder.
+pub(super) struct ScoreStream<'a, 'b> {
+    predictor: &'a Predictor,
+    overlap: bool,
     window: f64,
     classes: usize,
-    visit: &'a mut Visitor<'b>,
+    visit: &'a mut ScoreVisitor<'b>,
     previous: Option<Span>,
     scores: Vec<f32>,
     left: f32,
 }
 
-impl Timeline<'_, '_> {
-    fn push(&mut self, span: Span, scores: &[f32], overlap: bool) -> Result<()> {
+impl<'a, 'b> ScoreStream<'a, 'b> {
+    pub(super) fn new(
+        predictor: &'a Predictor,
+        options: WindowOptions,
+        visit: &'a mut ScoreVisitor<'b>,
+    ) -> Result<Self> {
+        if predictor.task() == ModelTask::Segment {
+            ensure!(
+                options.top_k.is_none() && options.max_detections.is_none() && !options.aggregate,
+                "time segmentation uses a confidence cutoff without ranking"
+            );
+        } else {
+            ensure!(
+                matches!(predictor.task(), ModelTask::Classify | ModelTask::Tag),
+                "model has no classification head"
+            );
+        }
+        let cfg = predictor.audio_config();
+        Ok(Self {
+            predictor,
+            overlap: predictor.window_stride(options)? < cfg.window_samples(),
+            window: cfg.window_samples() as f64 / f64::from(cfg.sample_rate),
+            classes: predictor.class_names().len(),
+            visit,
+            previous: None,
+            scores: Vec::new(),
+            left: 0.,
+        })
+    }
+
+    pub(super) fn batch(&mut self, spans: &[Span], output: Output) -> Result<()> {
+        if let Output::Frames(logits) = output {
+            let [_, frames, classes] = logits.dims();
+            let scores = values(sigmoid(logits))?;
+            for (&span, row) in spans.iter().zip(scores.chunks_exact(frames * classes)) {
+                self.push(span, row)?;
+            }
+        } else {
+            let scores = self.predictor.probabilities(output)?;
+            for (span, row) in spans.iter().zip(scores.chunks_exact(self.classes)) {
+                (self.visit)(span.recording, span.start, span.end, row)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn push(&mut self, span: Span, scores: &[f32]) -> Result<()> {
         let mut left = span.start;
         if let Some(prev) = self.previous.take() {
             let right = if prev.recording == span.recording {
@@ -75,7 +125,7 @@ impl Timeline<'_, '_> {
             self.emit(prev, self.left, right, &previous)?;
             self.scores = previous;
         }
-        if overlap {
+        if self.overlap {
             self.previous = Some(span);
             self.scores.clear();
             self.scores.extend_from_slice(scores);
@@ -106,7 +156,7 @@ impl Timeline<'_, '_> {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<()> {
+    pub(super) fn finish(mut self) -> Result<()> {
         if let Some(prev) = self.previous.take() {
             let previous = std::mem::take(&mut self.scores);
             self.emit(prev, self.left, prev.end, &previous)?;
@@ -124,11 +174,8 @@ impl Predictor {
     ) -> Result<Vec<Result<(Prediction, AudioInfo)>>> {
         let mut tracks = Vec::new();
         tracks.resize_with(sources.len(), Segments::default);
-        let info = self.segment_scores(
-            sources,
-            options,
-            read_mode,
-            &mut |id, start, end, scores| {
+        let info =
+            self.visit_score_sources(sources, options, read_mode, |id, start, end, scores| {
                 tracks[id].push(
                     self.class_names(),
                     self.options.confidence,
@@ -138,8 +185,7 @@ impl Predictor {
                     scores,
                 );
                 Ok(())
-            },
-        )?;
+            })?;
         Ok(info
             .into_iter()
             .zip(tracks)
@@ -147,50 +193,29 @@ impl Predictor {
             .collect())
     }
 
-    pub(crate) fn frame_scores<'a>(
+    pub(crate) fn scores_with_info<'a>(
         &self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
-        visit: &mut Visitor<'_>,
+        visit: &mut ScoreVisitor<'_>,
     ) -> Result<Vec<AudioInfo>> {
-        self.segment_scores(sources, options, ReadMode::Strict, visit)?
+        self.visit_score_sources(sources, options, ReadMode::Strict, visit)?
             .into_iter()
             .collect()
     }
 
-    pub(super) fn segment_scores<'a, 'p>(
+    pub(super) fn visit_score_sources<'a, 'p>(
         &'p self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
         read_mode: ReadMode<'_, 'p>,
-        visit: &mut Visitor<'_>,
+        mut visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
     ) -> Result<Vec<Result<AudioInfo>>> {
-        ensure!(
-            options.top_k.is_none() && options.max_detections.is_none() && !options.aggregate,
-            "time segmentation uses a confidence cutoff without ranking"
-        );
-        let cfg = self.audio_config();
-        let overlap = self.window_stride(options)? < cfg.window_samples();
-        let mut timeline = Timeline {
-            window: cfg.window_samples() as f64 / f64::from(cfg.sample_rate),
-            classes: self.class_names().len(),
-            visit,
-            previous: None,
-            scores: Vec::new(),
-            left: 0.,
-        };
+        let mut stream = ScoreStream::new(self, options, &mut visit)?;
         let info = self.visit_sources(sources, options, read_mode, |batch, tensor| {
-            let Output::Frames(logits) = self.net.forward(tensor) else {
-                unreachable!("segment model")
-            };
-            let [_, frames, classes] = logits.dims();
-            let scores = values(sigmoid(logits))?;
-            for (&span, row) in batch.iter().zip(scores.chunks_exact(frames * classes)) {
-                timeline.push(span, row, overlap)?;
-            }
-            Ok(())
+            stream.batch(batch, self.net.forward(tensor))
         })?;
-        timeline.finish()?;
+        stream.finish()?;
         Ok(info)
     }
 }
@@ -226,6 +251,7 @@ mod tests {
             batch: 4,
             ..Default::default()
         };
+        assert!(model.predict_recording_scores(&input, options).is_err());
         let results = model.inference_batch([&input, &tail], options)?;
         for (result, clip) in results.iter().zip([&input, &tail]) {
             let events = result.segments().unwrap();

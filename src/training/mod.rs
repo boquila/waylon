@@ -241,6 +241,10 @@ impl TrainOptions {
             "max-detections must be positive"
         );
         ensure!(
+            self.max_detections.is_none() || task == ModelTask::Detect,
+            "max-detections requires a detection dataset"
+        );
+        ensure!(
             !self.trim_overlap || task == ModelTask::Detect,
             "trim-overlap requires a detection dataset"
         );

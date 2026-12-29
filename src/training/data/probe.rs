@@ -1,9 +1,10 @@
-//! Precompute exactly the part of a frozen classifier that cannot change
+//! Precompute exactly the part of a frozen encoder that cannot change
 //! between epochs. A random crop, augmentation or trainable stage disqualifies
 //! the run. The ordinary batch shuffler, optimizer and loss still apply.
 
 use super::{
-    AugmentConfig, Batch, Device, Loader, ModelTask, Result, Storage, TensorData, TrainOptions,
+    AugmentConfig, Batch, Device, FrameLabels, Loader, ModelTask, Result, Storage, TensorData,
+    TrainOptions,
 };
 use crate::{
     models::AudioNet,
@@ -16,6 +17,7 @@ use std::cmp::Reverse;
 pub(super) struct Features {
     shape: [usize; 3],
     rows: Vec<Vec<f32>>,
+    frames: Vec<FrameLabels>,
 }
 
 impl Features {
@@ -24,11 +26,19 @@ impl Features {
         let windows = ids.len() * loader.bag_size;
         let mut features = Vec::with_capacity(windows * c * h * w);
         let classes = loader.spec.class_names.len();
-        let mut labels = vec![0.; ids.len() * classes];
+        let mut labels = Vec::new();
+        let mut frames = Vec::new();
+        if self.frames.is_empty() {
+            labels.resize(ids.len() * classes, 0.);
+        }
         for (row, &id) in ids.iter().enumerate() {
             features.extend_from_slice(&self.rows[id]);
-            for &label in &loader.records[id].labels {
-                labels[row * classes + label] = 1.;
+            if self.frames.is_empty() {
+                for &label in &loader.records[id].labels {
+                    labels[row * classes + label] = 1.;
+                }
+            } else {
+                frames.push(self.frames[id].clone());
             }
         }
         Batch {
@@ -37,7 +47,7 @@ impl Features {
             labels,
             sources: Vec::new(),
             events: Vec::new(),
-            frames: Vec::new(),
+            frames,
         }
     }
 }
@@ -68,32 +78,49 @@ impl Loader<'_> {
     ) -> Result<()> {
         let limit = options.cache_mb.saturating_mul(1024 * 1024) / size_of::<f32>();
         let windows = self.len().saturating_mul(self.bag_size);
+        let temporal = self.spec.task == ModelTask::Segment;
         let covered = self
             .spec
             .audio
             .window_samples()
             .saturating_mul(self.bag_size);
         if options.train_backbone != BackboneTuning::Frozen
-            || !matches!(self.spec.task, ModelTask::Classify | ModelTask::Tag)
+            || !matches!(
+                self.spec.task,
+                ModelTask::Classify | ModelTask::Tag | ModelTask::Segment
+            )
             || self.augment != &AugmentConfig::disabled()
             || options.teacher.is_some()
             || windows.saturating_mul(self.spec.architecture.embedding_dim()) > limit
-            || self.storage.iter().any(|s| s.len() > covered)
+            || (!temporal && self.storage.iter().any(|s| s.len() > covered))
         {
             return Ok(());
         }
-        // All windows are deterministic. Replace the largest
-        // in-memory buffers first, so PCM plus cached feature bytes never
-        // exceed the larger of the initial and final cache sizes.
-        debug_assert_eq!(self.len(), self.records.len());
-        let mut order: Vec<_> = (0..self.len()).collect();
-        order.sort_by_key(|&i| {
-            Reverse(match &self.storage[i] {
-                Storage::Memory(v) => v.len(),
+        // Prefer recordings that free the most PCM per cached row. A tiled
+        // recording must stay available until its final window is encoded.
+        let mut remaining = vec![0; self.storage.len()];
+        for entry in &self.entries {
+            remaining[entry.recording] += 1;
+        }
+        let resident: Vec<_> = self
+            .storage
+            .iter()
+            .map(|storage| match storage {
+                Storage::Memory(pcm) => pcm.len(),
                 _ => 0,
             })
+            .collect();
+        let mut order: Vec<_> = (0..self.len()).collect();
+        order.sort_by_key(|&i| {
+            let recording = self.entries[i].recording;
+            Reverse(resident[recording] / remaining[recording])
         });
         let mut rows = vec![Vec::new(); self.len()];
+        let mut frames = if temporal {
+            vec![FrameLabels::default(); self.len()]
+        } else {
+            Vec::new()
+        };
         // The entire encoder is frozen. Use the same folded convolutions and
         // attention kernels as inference, keeping the checkpoint graph intact.
         let mut encoder = model.valid();
@@ -101,8 +128,8 @@ impl Loader<'_> {
         let mut shape = [0; 3];
         let mut seen = 0;
         for ids in order.chunks(options.batch_size) {
-            let input = self.prepare(ids, 0)?.into_device(device).input;
-            let output = encoder.frozen_features(input);
+            let prepared = self.prepare(ids, 0)?.into_device(device);
+            let output = encoder.frozen_features(prepared.input);
             let [_, c, h, w] = output.dims();
             let width = c * h * w;
             if seen == 0 {
@@ -111,13 +138,35 @@ impl Loader<'_> {
                 if width.saturating_mul(windows) > limit {
                     return Ok(());
                 }
+                if temporal {
+                    let mut held = resident.iter().sum::<usize>();
+                    let mut pending = remaining.clone();
+                    // A long recording may need space for its first cached
+                    // rows alongside the original PCM. Check the peak first.
+                    for &id in &order {
+                        let source = self.entries[id].recording;
+                        pending[source] -= 1;
+                        if pending[source] == 0 {
+                            held -= resident[source];
+                        }
+                        held += width;
+                        if held > limit {
+                            return Ok(());
+                        }
+                    }
+                }
                 shape = [c, h, w];
                 notify(TrainingEvent::Cache { seen, windows })?;
             }
             let batch = values(output)?;
+            for (&id, labels) in ids.iter().zip(prepared.frames) {
+                frames[id] = labels;
+            }
             for (&id, values) in ids.iter().zip(batch.chunks_exact(width * self.bag_size)) {
-                if let Storage::Memory(pcm) = &mut self.storage[id] {
-                    *pcm = Vec::new();
+                let source = self.entries[id].recording;
+                remaining[source] -= 1;
+                if remaining[source] == 0 {
+                    self.storage[source] = Storage::Source(0);
                 }
                 rows[id] = values.to_vec();
             }
@@ -125,7 +174,11 @@ impl Loader<'_> {
             notify(TrainingEvent::Cache { seen, windows })?;
         }
         self.storage = Vec::new();
-        self.cached = Some(Features { shape, rows });
+        self.cached = Some(Features {
+            shape,
+            rows,
+            frames,
+        });
         Ok(())
     }
 }

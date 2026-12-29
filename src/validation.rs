@@ -1,10 +1,11 @@
 //! Evaluate supervised models on complete held-out recordings.
 
 use crate::{
-    ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions, WindowScores,
+    AudioInfo, ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions,
+    WindowScores,
     dataset::{Dataset, Recording, recording_id},
     metrics::{Metrics, ValidationMetrics},
-    predictor::{RecordingScores, Segments},
+    predictor::{RecordingScores, ScoreVisitor, Segments},
 };
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -101,11 +102,9 @@ pub fn validate(
     options: ValidationOptions,
 ) -> Result<ValidationMetrics> {
     validate_by(predictor, dataset, options, |group, windows, visit| {
-        predictor.visit_scores_batch(group.iter().map(|r| &r.path), windows, visit)
+        predictor.scores_with_info(group.iter().map(|r| (&r.path).into()), windows, visit)
     })
 }
-
-pub(crate) type ScoreVisitor<'a> = dyn FnMut(usize, f32, f32, &[f32]) -> Result<()> + 'a;
 
 /// Keep all window aggregation, class mapping and metrics identical when a
 /// frozen training run can replay validation features instead of decoding PCM.
@@ -113,7 +112,7 @@ pub(crate) fn validate_by(
     predictor: &Predictor,
     dataset: &Dataset,
     options: ValidationOptions,
-    mut scores: impl FnMut(&[Recording], WindowOptions, &mut ScoreVisitor<'_>) -> Result<()>,
+    mut scores: impl FnMut(&[Recording], WindowOptions, &mut ScoreVisitor<'_>) -> Result<Vec<AudioInfo>>,
 ) -> Result<ValidationMetrics> {
     ensure!(options.batch > 0, "validation batch size must be positive");
     PredictOptions {
@@ -122,6 +121,10 @@ pub(crate) fn validate_by(
     }
     .validate()?;
     let task = predictor.task();
+    ensure!(
+        options.max_detections.is_none() || task == ModelTask::Detect,
+        "--max-detections requires detection output"
+    );
     ensure!(
         !options.trim_overlap || task == ModelTask::Detect,
         "--trim-overlap requires detection output"
@@ -200,28 +203,24 @@ pub(crate) fn validate_by(
             ModelTask::Segment => {
                 let mut tracks = Vec::new();
                 tracks.resize_with(group.len(), || (Segments::default(), Vec::new()));
-                let info = predictor.frame_scores(
-                    group.iter().map(|recording| (&recording.path).into()),
-                    windows,
-                    &mut |id, start_time, end_time, scores| {
-                        let (track, frames) = &mut tracks[id];
-                        let scores: Vec<_> = model_ids.iter().map(|&i| scores[i]).collect();
-                        track.push(
-                            names,
-                            options.confidence,
-                            None,
-                            start_time,
-                            end_time,
-                            &scores,
-                        );
-                        frames.push(WindowScores {
-                            start_time,
-                            end_time,
-                            scores,
-                        });
-                        Ok(())
-                    },
-                )?;
+                let info = scores(group, windows, &mut |id, start_time, end_time, scores| {
+                    let (track, frames) = &mut tracks[id];
+                    let scores: Vec<_> = model_ids.iter().map(|&i| scores[i]).collect();
+                    track.push(
+                        names,
+                        options.confidence,
+                        None,
+                        start_time,
+                        end_time,
+                        &scores,
+                    );
+                    frames.push(WindowScores {
+                        start_time,
+                        end_time,
+                        scores,
+                    });
+                    Ok(())
+                })?;
                 for ((recording, (track, frames)), info) in group.iter().zip(tracks).zip(info) {
                     recording.validate_info(info, predictor.audio_config())?;
                     metrics.update_segments(&recording.intervals, &track.events, &frames)?;

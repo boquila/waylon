@@ -435,9 +435,9 @@ impl AudioNet {
             if let Some(capture) = capture {
                 let (grid, embedding) = self.encoder.encode(input);
                 capture(grid.clone(), embedding);
-                return self.frame_logits(grid);
+                return self.frame_logits(self.frame_features(grid));
             }
-            return self.frame_logits(self.encoder.spatial(input));
+            return self.frame_logits(self.frame_features(self.encoder.spatial(input)));
         }
         if self.multihead.is_none() && capture.is_none() {
             return self.forward_embedding(self.encoder.forward(input));
@@ -462,17 +462,20 @@ impl AudioNet {
         }
     }
 
-    fn frame_logits(&self, grid: Tensor<4>) -> Output {
+    fn frame_features(&self, grid: Tensor<4>) -> Tensor<4> {
         // Keep the compact encoders' four frequency bands at every time step.
         // Other backbones project one vector per column of the feature grid.
         let [_, _, bins, frames] = grid.dims();
-        let grid = if self.encoder.compact.is_some() {
+        if self.encoder.compact.is_some() {
             burn::tensor::module::adaptive_avg_pool2d(grid, [4, frames])
         } else if bins == 1 {
             grid
         } else {
             grid.mean_dim(2)
-        };
+        }
+    }
+
+    fn frame_logits(&self, grid: Tensor<4>) -> Output {
         let x = grid.flatten::<3>(1, 2).swap_dims(1, 2);
         Output::Frames(self.classifier.as_ref().expect("frame head").forward(x))
     }
@@ -480,7 +483,9 @@ impl AudioNet {
     /// Retain the smallest frozen representation the trainable head needs.
     #[cfg(feature = "training")]
     pub(crate) fn frozen_features(&self, input: Tensor<4>) -> Tensor<4> {
-        if self.temporal || self.multihead.is_some() || self.prototypes.is_some() {
+        if self.temporal {
+            self.frame_features(self.encoder.spatial(input))
+        } else if self.multihead.is_some() || self.prototypes.is_some() {
             self.encoder.spatial(input)
         } else {
             self.encoder

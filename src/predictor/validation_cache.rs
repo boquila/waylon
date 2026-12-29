@@ -1,12 +1,12 @@
 //! Validation batches belong to a single training run. The data, frontend,
 //! encoder, validation order and batch size are fixed for the life of this cache.
 
-use super::{Predictor, Span, values};
+use super::{Predictor, Span, segment::ScoreStream, values};
 use crate::{
-    Result,
+    AudioInfo, Result,
     dataset::Dataset,
     metrics::ValidationMetrics,
-    validation::{ScoreVisitor, ValidationOptions, validate_by},
+    validation::{ValidationOptions, validate_by},
 };
 use burn::tensor::{Tensor, TensorData};
 
@@ -15,9 +15,14 @@ struct Batch {
     features: TensorData,
 }
 
+struct Group {
+    batches: Vec<Batch>,
+    info: Vec<AudioInfo>,
+}
+
 pub(crate) struct ValidationCache {
     remaining: usize,
-    groups: Vec<Vec<Batch>>,
+    groups: Vec<Group>,
 }
 
 impl ValidationCache {
@@ -40,20 +45,23 @@ impl ValidationCache {
         validate_by(predictor, dataset, options, |group, windows, visit| {
             let index = group_index;
             group_index += 1;
-            if let Some(batches) = self.groups.get(index) {
-                for batch in batches {
+            let paths = group.iter().map(|r| (&r.path).into());
+            if let Some(group) = self.groups.get(index) {
+                let mut stream = ScoreStream::new(predictor, windows, visit)?;
+                for batch in &group.batches {
                     let features = Tensor::from_data(batch.features.clone(), &predictor.device);
-                    classify(predictor, &batch.spans, features, visit)?;
+                    stream.batch(&batch.spans, predictor.net.forward_frozen(features))?;
                 }
-                return Ok(());
+                stream.finish()?;
+                return Ok(group.info.clone());
             }
-            let paths = group.iter().map(|r| &r.path);
             if self.remaining == 0 {
-                return predictor.visit_scores_batch(paths, windows, visit);
+                return predictor.scores_with_info(paths, windows, visit);
             }
+            let mut stream = ScoreStream::new(predictor, windows, visit)?;
             let mut batches = Vec::new();
             let mut fits = true;
-            predictor.visit(paths.map(Into::into), windows, |spans, input| {
+            let info = predictor.visit(paths, windows, |spans, input| {
                 let features = predictor.net.frozen_features(input);
                 let shape = features.dims();
                 let bytes = shape.iter().product::<usize>() * size_of::<f32>() + size_of_val(spans);
@@ -68,30 +76,18 @@ impl ValidationCache {
                     fits = false;
                     batches.clear();
                 }
-                classify(predictor, spans, features, visit)
+                stream.batch(spans, predictor.net.forward_frozen(features))
             })?;
+            stream.finish()?;
             if fits {
-                self.groups.push(batches);
+                self.groups.push(Group {
+                    batches,
+                    info: info.clone(),
+                });
             }
-            Ok(())
+            Ok(info)
         })
     }
-}
-
-fn classify(
-    predictor: &Predictor,
-    spans: &[Span],
-    features: Tensor<4>,
-    visit: &mut ScoreVisitor<'_>,
-) -> Result<()> {
-    let scores = predictor.probabilities(predictor.net.forward_frozen(features))?;
-    for (span, row) in spans
-        .iter()
-        .zip(scores.chunks_exact(predictor.class_names().len()))
-    {
-        visit(span.recording, span.start, span.end, row)?;
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -102,7 +98,7 @@ mod tests {
 
     #[test]
     fn replay_uses_the_current_head_and_streams_groups_outside_the_budget() -> Result<()> {
-        for task in [ModelTask::Classify, ModelTask::Tag] {
+        for task in [ModelTask::Classify, ModelTask::Tag, ModelTask::Segment] {
             let root = tempfile::tempdir()?;
             let dir = root.path().join("audio");
             dataset::demo(&dir, task)?;
@@ -126,11 +122,17 @@ mod tests {
             };
             // First group has four windows, two in its first recording. The
             // budget fits only this group and one more window.
-            let row = spec.architecture.embedding_dim() * size_of::<f32>() + size_of::<Span>();
+            let steps = if task == ModelTask::Segment {
+                spec.audio.frames() / 8
+            } else {
+                1
+            };
+            let row =
+                spec.architecture.embedding_dim() * steps * size_of::<f32>() + size_of::<Span>();
             let mut cache = ValidationCache::new(5 * row).unwrap();
             let result = cache.evaluate(&predictor, &dataset, options)?;
             assert_eq!(cache.groups.len(), 1);
-            assert_eq!(cache.groups[0].len(), 2);
+            assert_eq!(cache.groups[0].batches.len(), 2);
             assert_eq!(
                 serde_json::to_value(result)?,
                 serde_json::to_value(validation::validate(&predictor, &dataset, options)?)?

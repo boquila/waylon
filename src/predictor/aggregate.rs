@@ -11,6 +11,10 @@ impl Predictor {
         source: impl Into<AudioSource<'a>>,
         options: WindowOptions,
     ) -> Result<Vec<f32>> {
+        ensure!(
+            matches!(self.task(), ModelTask::Classify | ModelTask::Tag),
+            "recording scores require a classifier or tagger"
+        );
         let mut recording = RecordingScores::default();
         self.visit_scores(source, options, |start, end, row| {
             recording.add(self.task(), start, end, row, None);
@@ -56,7 +60,7 @@ impl RecordingScores {
                     *peak = peak.max(score(i));
                 }
             }
-            _ => unreachable!("only classifiers and taggers produce scores"),
+            _ => unreachable!("only classification and tagging support aggregation"),
         }
     }
 

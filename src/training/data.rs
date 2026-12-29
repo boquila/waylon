@@ -68,6 +68,7 @@ pub(super) struct Batch<T = Tensor<4>> {
 }
 
 /// Supervise only the portion of a window containing real source audio.
+#[derive(Clone, Default)]
 pub(super) struct FrameLabels {
     pub valid: [f32; 2],
     pub intervals: Vec<Interval>,

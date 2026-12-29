@@ -22,7 +22,7 @@ use std::{
 mod aggregate;
 mod segment;
 pub(crate) use aggregate::RecordingScores;
-pub(crate) use segment::Segments;
+pub(crate) use segment::{ScoreVisitor, Segments};
 
 #[cfg(feature = "training")]
 mod validation_cache;
@@ -845,32 +845,6 @@ impl Predictor {
             ReadMode::Recover,
             visit,
         )
-    }
-
-    fn visit_score_sources<'a, 'p>(
-        &'p self,
-        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
-        options: WindowOptions,
-        mode: ReadMode<'_, 'p>,
-        mut visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
-    ) -> Result<Vec<Result<AudioInfo>>> {
-        if self.task() == ModelTask::Segment {
-            return self.segment_scores(sources, options, mode, &mut visit);
-        }
-        ensure!(
-            matches!(self.task(), ModelTask::Classify | ModelTask::Tag),
-            "model has no classification head"
-        );
-        self.visit_sources(sources, options, mode, |batch, tensor| {
-            let scores = self.scores(tensor)?;
-            for (span, row) in batch
-                .iter()
-                .zip(scores.chunks_exact(self.class_names().len()))
-            {
-                visit(span.recording, span.start, span.end, row)?;
-            }
-            Ok(())
-        })
     }
 
     fn scores(&self, x: Tensor<4>) -> Result<Vec<f32>> {
