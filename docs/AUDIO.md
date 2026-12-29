@@ -45,6 +45,47 @@ Resampling uses a band-limited FFT filter and compensates for its delay. The
 output length rounds up to the nearest sample. Resampling a 48 kHz recording
 to 16 kHz removes frequencies above 8 kHz. Upsampling cannot recover them.
 
+## Process a long recording
+
+Pass a path directly to `Model::inference` to process audio in windows.
+The decoder reads successive packets and carries the resampling filter
+state across packet boundaries. The frontend receives the same samples
+as decoding and resampling the complete file. Only the final window can
+contain right padding, and its end time stays within the source duration.
+The returned predictions still take space proportional to their number.
+For long classification or tagging jobs, `Predictor::visit_scores` sends
+each score vector to a callback.
+
+Use `AudioSource::visit_windows` when you need the PCM or spectrogram of
+each window. The callback borrows the samples for one call. Returning an
+error stops decoding.
+
+```rust,no_run
+use waylon::{AudioConfig, AudioSource, Frontend};
+
+fn main() -> waylon::Result<()> {
+    let c = AudioConfig::default();
+    let frontend = Frontend::new(c.clone())?;
+    let info = AudioSource::from("long.wav").visit_windows(
+        c.sample_rate, c.window_samples(), c.stride_samples(), |w| {
+            let features = frontend.extract(w.samples)?;
+            println!("{:.3}–{:.3} s, {} values", w.start_time, w.end_time, features.len());
+            Ok(())
+        },
+    )?;
+    println!("{:.3} seconds at {} Hz", info.duration(), info.source_rate);
+    Ok(())
+}
+```
+
+`AudioSource::inspect()` validates a full recording and reports its actual
+sample count. `visit_samples(rate, callback)` yields consecutive blocks of
+mono PCM without overlap or window padding. Both return `AudioInfo`, including
+input and output rates and sample counts. File paths and owned `Vec<u8>`
+inputs need no copy of the encoded file. On native targets, large borrowed
+byte slices use a scoped reader thread to feed the decoder one block at a
+time. Smaller slices up to 1 MiB and borrowed bytes on WebAssembly are copied.
+
 ## Choose a window and frequency range
 
 | Dataset `audio` field | Default | Effect |

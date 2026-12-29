@@ -9,7 +9,7 @@ pub use burn::tensor::Device;
 mod catalog;
 pub use catalog::{ModelId, ModelTask};
 pub mod audio;
-pub use audio::{Audio, AudioSource};
+pub use audio::{Audio, AudioInfo, AudioSource, StreamWindow};
 pub mod features;
 pub mod models;
 pub use features::{AudioConfig, Frontend};

@@ -80,6 +80,15 @@ struct Settings {
     /// Temperature of the self-supervised contrastive objective.
     #[arg(long)]
     temperature: Option<f32>,
+    /// Distill class scores or embedding similarities from this frozen Burnpack.
+    #[arg(long)]
+    teacher: Option<PathBuf>,
+    /// Fraction of loss assigned to the teacher, default 0.5.
+    #[arg(long, requires = "teacher")]
+    teacher_weight: Option<f32>,
+    /// Teacher softening temperature for classification and tagging, default 2.
+    #[arg(long, requires = "teacher")]
+    teacher_temperature: Option<f32>,
     /// Disable random waveform and spectrogram changes.
     #[arg(long,conflicts_with_all=["augment","background"])]
     no_augment: bool,
@@ -116,6 +125,7 @@ impl TrainArgs {
         let mut request = if let Some(path) = self.resume {
             let mut request = TrainingRequest::resume(path);
             request.resume_epochs = self.epochs;
+            request.options.pretrain = pretrain;
             request
         } else {
             let s = self.settings;
@@ -139,6 +149,7 @@ impl TrainArgs {
                 pretrain,
                 augment,
                 background: s.background,
+                teacher: s.teacher,
                 cosine: s.cosine,
                 prototypes: s.prototypes,
                 validation_enabled: !s.no_val,
@@ -157,6 +168,8 @@ impl TrainArgs {
                 weight_decay,
                 train_backbone,
                 temperature,
+                teacher_weight,
+                teacher_temperature,
                 patience,
                 val_confidence,
                 val_iou
@@ -169,13 +182,19 @@ impl TrainArgs {
             }
             if let Some(batch) = s.batch {
                 options.batch_size = if batch == -1 {
+                    let dataset = waylon::dataset::Dataset::load(&data)?;
+                    let embeddings = pretrain || dataset.task == waylon::ModelTask::Embeddings;
                     let (id, config) = match &initialization {
-                        TrainingInitialization::Scratch(id) => (
-                            *id,
-                            waylon::dataset::Dataset::load(&data)?
-                                .audio
-                                .unwrap_or_else(|| id.audio_config()),
-                        ),
+                        TrainingInitialization::Scratch(id) => {
+                            let audio = match (dataset.audio, &options.teacher) {
+                                (Some(cfg), _) => cfg,
+                                (None, Some(teacher)) => {
+                                    waylon::ModelSpec::from_burnpack(teacher)?.audio
+                                }
+                                (None, None) => id.audio_config(),
+                            };
+                            (*id, audio)
+                        }
                         TrainingInitialization::Pretrained(path) => {
                             let spec = waylon::ModelSpec::from_burnpack(path)?;
                             (spec.architecture, spec.audio)
@@ -189,8 +208,10 @@ impl TrainArgs {
                         | ModelId::EfficientNetB3 => 128_000,
                         _ => 256_000,
                     };
-                    let batch = (budget / (config.n_bins * config.frames()))
-                        .clamp(if pretrain { 2 } else { 1 }, 32);
+                    let batch = (budget
+                        / (config.n_bins * config.frames())
+                        / if embeddings { 2 } else { 1 })
+                    .clamp(if embeddings { 2 } else { 1 }, 32);
                     eprintln!("Estimated batch {batch} from model input size");
                     batch
                 } else {
@@ -224,20 +245,32 @@ pub struct ValArgs {
     checkpoint: Option<PathBuf>,
     #[arg(long, value_enum, default_value = "cpu")]
     device: DeviceSelection,
-    #[arg(long, default_value_t = 8)]
-    batch: usize,
+    /// Defaults to the checkpoint setting or 8 for an inference artifact.
+    #[arg(long)]
+    batch: Option<usize>,
     #[arg(long, value_enum, default_value = "val")]
     split: Split,
-    #[arg(long, default_value_t = 0.25)]
-    confidence: f32,
-    #[arg(long, default_value_t = 0.45)]
-    iou: f32,
+    /// Defaults to the checkpoint setting or 0.25 for an inference artifact.
+    #[arg(long)]
+    confidence: Option<f32>,
+    /// Defaults to the checkpoint setting or 0.45 for an inference artifact.
+    #[arg(long)]
+    iou: Option<f32>,
     #[arg(long)]
     json: bool,
 }
 
 impl ValArgs {
     pub fn run(self) -> Result<()> {
+        let defaults = self
+            .checkpoint
+            .as_ref()
+            .map(runtime::checkpoint_validation_options)
+            .transpose()?
+            .unwrap_or(ValidationOptions {
+                batch: 8,
+                ..Default::default()
+            });
         let source = if let Some(path) = self.checkpoint {
             ValidationSource::Checkpoint(path)
         } else {
@@ -250,9 +283,9 @@ impl ValArgs {
             source,
             self.device.resolve()?,
             ValidationOptions {
-                confidence: self.confidence,
-                iou: self.iou,
-                batch: self.batch,
+                confidence: self.confidence.unwrap_or(defaults.confidence),
+                iou: self.iou.unwrap_or(defaults.iou),
+                batch: self.batch.unwrap_or(defaults.batch),
                 split: self.split,
             },
         )?;

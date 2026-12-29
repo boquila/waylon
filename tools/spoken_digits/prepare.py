@@ -1,3 +1,7 @@
+# /// script
+# requires-python = ">=3.10"
+# dependencies = []
+# ///
 """Prepare a speaker-disjoint Waylon classifier from Free Spoken Digit Dataset v1.0.10."""
 
 import argparse

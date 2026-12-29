@@ -18,7 +18,7 @@ pub struct PredictArgs {
     /// Self-contained inference artifact.
     #[arg(long)]
     model: PathBuf,
-    /// Recording or folder of recordings.
+    /// Recording or folder of recordings. Subdirectories are included.
     #[arg(long)]
     source: PathBuf,
     #[arg(long, value_enum, default_value = "cpu")]
@@ -70,10 +70,18 @@ impl PredictArgs {
         let folder = self.source.is_dir();
         let paths = if folder {
             let mut paths = Vec::new();
-            for entry in fs::read_dir(&self.source)? {
-                let path = entry?.path();
-                if path.is_file() && is_audio_path(&path) {
-                    paths.push(path);
+            let mut pending = vec![self.source.clone()];
+            while let Some(dir) = pending.pop() {
+                for entry in
+                    fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
+                {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    if kind.is_dir() {
+                        pending.push(entry.path());
+                    } else if kind.is_file() && is_audio_path(entry.path()) {
+                        paths.push(entry.path());
+                    }
                 }
             }
             ensure!(
@@ -87,7 +95,7 @@ impl PredictArgs {
             }
             paths
         } else {
-            vec![self.source]
+            vec![self.source.clone()]
         };
         for path in paths {
             let prediction = predictor
@@ -96,7 +104,7 @@ impl PredictArgs {
             if self.json || self.output.is_some() {
                 if let Some(output) = &self.output {
                     let output = if folder {
-                        let mut name = path.file_name().unwrap().to_os_string();
+                        let mut name = path.strip_prefix(&self.source)?.as_os_str().to_os_string();
                         name.push(".json");
                         output.join(name)
                     } else {

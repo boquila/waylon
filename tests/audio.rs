@@ -122,6 +122,94 @@ fn resampling_compensates_delay_and_flushes_the_last_block() -> Result<()> {
 }
 
 #[test]
+fn streamed_windows_match_whole_recordings_and_preserve_original_times() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("input.wav");
+    for (input, output, length, size, stride) in [
+        (16_000, 16_000, 1, 128, 1),
+        (16_000, 16_000, 5120, 1024, 512),
+        (16_000, 16_000, 5121, 1024, 512),
+        (16_000, 32_000, 2304, 512, 512),
+        (48_000, 16_000, 3071, 1024, 1),
+        (44_100, 32_000, 23_114, 2048, 63),
+        (500_000, 256_000, 30_005, 1000, 707),
+    ] {
+        let samples = (0..length)
+            .map(|i| (i * 193 % 503) as f32 / 256.0 - 1.0)
+            .collect();
+        let audio = Audio::new(samples, input)?;
+        audio.write_wav(&path)?;
+        let encoded = std::fs::read(&path)?;
+        let expected = audio.resample(output)?;
+        let original = AudioSource::from(&path).inspect()?;
+        assert_eq!(original.source_rate, input);
+        assert_eq!(original.source_samples, length);
+        assert_eq!(original.duration(), audio.duration());
+        for source in [
+            AudioSource::from(&path),
+            AudioSource::from(&encoded),
+            AudioSource::from(encoded.clone()),
+            AudioSource::from(&audio),
+        ] {
+            let mut eager = expected.windows(size, stride)?;
+            let info = source.visit_windows(output, size, stride, |w| {
+                let reference = eager.next().expect("unexpected extra window");
+                assert_eq!(w.start_sample, reference.start_sample);
+                assert_eq!(w.valid_samples, reference.valid_samples);
+                assert_eq!(w.samples, reference.samples.as_ref());
+                assert_eq!(w.source_rate, input);
+                assert_eq!(w.start_time, w.start_sample as f32 / output as f32);
+                let end = (w.start_sample + w.valid_samples) as f32 / output as f32;
+                assert_eq!(w.end_time, end.min(audio.duration() as f32));
+                Ok(())
+            })?;
+            assert_eq!(eager.len(), 0);
+            assert_eq!(info.source_samples, length);
+            assert_eq!(info.sample_rate, output);
+            assert_eq!(info.samples, expected.samples.len());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn long_borrowed_recordings_stream_blocks_and_stop_on_visitor_errors() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("large.wav");
+    let audio = Audio::new(pulses(275_791), 44_100)?;
+    audio.write_wav(&path)?;
+    let mut bytes = std::fs::read(&path)?;
+    assert!(bytes.len() > 1024 * 1024);
+    let mut samples = Vec::new();
+    let mut blocks = 0;
+    let info = AudioSource::from(&bytes).visit_samples(16_000, |chunk| {
+        assert!(!chunk.is_empty());
+        samples.extend_from_slice(chunk);
+        blocks += 1;
+        Ok(())
+    })?;
+    assert!(blocks > 1);
+    assert_eq!(samples, audio.resample(16_000)?.samples);
+    assert_eq!(info.samples, samples.len());
+
+    // A bad frame in a later packet is discovered only when it is reached.
+    // An early visitor error must take precedence and release the reader.
+    bytes
+        .last_chunk_mut::<4>()
+        .unwrap()
+        .copy_from_slice(&f32::NAN.to_le_bytes());
+    let mut calls = 0;
+    let result = AudioSource::from(&bytes).visit_windows(16_000, 2048, 1024, |_| {
+        calls += 1;
+        anyhow::bail!("stop after one window")
+    });
+    assert_eq!(calls, 1);
+    assert_eq!(result.unwrap_err().to_string(), "stop after one window");
+    assert!(AudioSource::from(bytes).inspect().is_err());
+    Ok(())
+}
+
+#[test]
 fn downsampling_rejects_above_nyquist_tones() -> Result<()> {
     fn rms(hz: f32) -> Result<f32> {
         let samples = (0..12_000)

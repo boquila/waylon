@@ -94,6 +94,16 @@ def convert(graph, labels):
     )
     if not np.isclose(array(smooth.input[1]).item(), 0.048765622):
         raise ValueError("unsupported PCEN smoothing coefficient")
+    # Check the two divisors in the log-domain PCEN calculation before
+    # replacing that subgraph with the native streaming recurrence.
+    divisors = []
+    for node in graph.node:
+        if node.op_type == "Resize":
+            break
+        if node.op_type == "Div":
+            divisors.append(array(node.input[1]).item())
+    if len(divisors) != 2 or not np.allclose(divisors, [1e-6, 2.0], atol=0):
+        raise ValueError("unsupported PCEN epsilon or bias")
     resizes = [n for n in graph.node if n.op_type == "Resize"]
     sizes = [(1, 128, 500), (256, 32, 126), (64, 64, 252), (32, 128, 504)]
     for node, size in zip(resizes, sizes, strict=True):

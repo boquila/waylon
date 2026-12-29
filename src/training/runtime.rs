@@ -60,10 +60,43 @@ fn new_run_path(parent: &Path, name: &str, dry_run: bool) -> Result<PathBuf> {
     unreachable!()
 }
 
+fn check_background(options: &TrainOptions, dataset: &Dataset) -> Result<()> {
+    if let Some(path) = &options.background {
+        ensure!(path.is_file(), "background must be an audio file");
+        ensure!(
+            !dataset
+                .val
+                .iter()
+                .chain(&dataset.test)
+                .any(|rec| &rec.path == path),
+            "background recording belongs to the validation or test split"
+        );
+    }
+    Ok(())
+}
+
 fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Run> {
     ensure!(request.data.is_none(), "resume uses the saved data path");
     let (mut state, mut model, optimizer) = checkpoint::load(path, device, true)?;
+    ensure!(
+        !request.options.pretrain || state.spec.task == ModelTask::Embeddings,
+        "pretrain --resume requires an embedding checkpoint"
+    );
     let dataset = Dataset::load(&state.data)?;
+    check_background(&state.options, &dataset)?;
+    for (name, file, expected) in [
+        ("teacher", &state.options.teacher, &state.teacher_sha256),
+        (
+            "background recording",
+            &state.options.background,
+            &state.background_sha256,
+        ),
+    ] {
+        ensure!(
+            file.as_deref().map(checkpoint::digest).transpose()? == *expected,
+            "the {name} has changed since this checkpoint"
+        );
+    }
     ensure!(
         checkpoint::fingerprint(&dataset)? == state.dataset_fingerprint,
         "training dataset changed since this checkpoint"
@@ -119,6 +152,13 @@ fn initialize(request: &TrainingRequest, device: &Device) -> Result<Run> {
     if let Some(bg) = &mut options.background {
         *bg = fs::canonicalize(&*bg).context("locating noise recording")?;
     }
+    check_background(&options, &dataset)?;
+    let teacher = if let Some(path) = &mut options.teacher {
+        *path = fs::canonicalize(&*path).context("locating teacher Burnpack")?;
+        Some(ModelSpec::from_burnpack(path)?)
+    } else {
+        None
+    };
     let task = if options.pretrain {
         ModelTask::Embeddings
     } else {
@@ -150,6 +190,8 @@ fn initialize(request: &TrainingRequest, device: &Device) -> Result<Run> {
             let mut spec = ModelSpec::new(*id, task, names);
             if let Some(cfg) = &dataset.audio {
                 spec.audio = cfg.clone();
+            } else if let Some(teacher) = &teacher {
+                spec.audio = teacher.audio.clone();
             }
             (spec, None)
         }
@@ -172,6 +214,9 @@ fn initialize(request: &TrainingRequest, device: &Device) -> Result<Run> {
     if let Some(n) = options.prototypes {
         spec.prototypes = n;
     }
+    if let Some(teacher) = &teacher {
+        super::distill::validate(teacher, &spec, options.teacher_temperature)?;
+    }
     device.seed(options.seed);
     let mut model = spec.init(device)?;
     transfer::seed_classifier(&mut model, &spec, options.seed);
@@ -184,6 +229,16 @@ fn initialize(request: &TrainingRequest, device: &Device) -> Result<Run> {
         spec,
         data,
         dataset_fingerprint: checkpoint::fingerprint(&dataset)?,
+        teacher_sha256: options
+            .teacher
+            .as_deref()
+            .map(checkpoint::digest)
+            .transpose()?,
+        background_sha256: options
+            .background
+            .as_deref()
+            .map(checkpoint::digest)
+            .transpose()?,
         options,
         history: vec![],
         best_epoch: 0,
@@ -218,6 +273,13 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
         root,
     } = initialize(&request, &ad)?;
     let options = &state.options;
+    let teacher = options
+        .teacher
+        .as_deref()
+        .map(|path| {
+            super::distill::Teacher::load(path, &state.spec, &device, options.teacher_temperature)
+        })
+        .transpose()?;
     let loader = Loader::new(&dataset.train, &state.spec, options)?;
     let task = state.spec.task;
     eprintln!(
@@ -231,8 +293,14 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
     if !request.dry_run {
         report::begin(&root, &state)?;
         if state.best_epoch > 0 && !root.join("checkpoints/best").exists() {
+            if state.best_epoch != state.history.len() {
+                eprintln!(
+                    "Previous best checkpoint missing. Using the restored epoch as the new baseline."
+                );
+                state.best_epoch = state.history.len();
+            }
             checkpoint::save(&root.join("checkpoints/best"), &state, &model, &optimizer)?;
-            if options.export_artifacts {
+            if options.export_artifacts && !root.join("exports/best.bpk").exists() {
                 fs::create_dir_all(root.join("exports"))?;
                 artifact::save(
                     &model.inference_snapshot(),
@@ -257,7 +325,7 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
             let mut accum = GradientsAccumulator::<AudioNet>::new();
             for chunk in group.chunks(options.batch_size) {
                 let batch = loader.batch(chunk, epoch, &ad)?;
-                let loss = loss::loss(&model, batch, &state.spec, options.temperature)?;
+                let loss = loss::loss(&model, batch, &state.spec, options, teacher.as_ref())?;
                 let value = loss.clone().into_scalar::<f64>();
                 ensure!(
                     value.is_finite(),
@@ -379,11 +447,23 @@ pub enum ValidationSource {
     Model { model: PathBuf, data: PathBuf },
 }
 
+/// Read the held-out evaluation settings used when this checkpoint was saved.
+pub fn checkpoint_validation_options(path: impl AsRef<Path>) -> Result<ValidationOptions> {
+    let options = checkpoint::read_options(path.as_ref())?;
+    Ok(ValidationOptions {
+        batch: options.batch_size,
+        confidence: options.val_confidence,
+        iou: options.val_iou,
+        split: Split::Val,
+    })
+}
+
 pub fn validate(checkpoint: PathBuf) -> Result<ValidationSummary> {
+    let options = checkpoint_validation_options(&checkpoint)?;
     validate_with_options(
         ValidationSource::Checkpoint(checkpoint),
         Device::flex(),
-        ValidationOptions::default(),
+        options,
     )
 }
 

@@ -1,7 +1,7 @@
 //! Evaluate supervised models on complete held-out recordings.
 
 use crate::{
-    Audio, ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions,
+    ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions,
     dataset::{Dataset, Recording},
     metrics::{Metrics, ValidationMetrics},
 };
@@ -138,8 +138,6 @@ pub fn validate(
         predictor
     };
     for recording in recordings {
-        let audio = Audio::from_file(&recording.path)?;
-        recording.validate_audio(&audio, predictor.audio_config())?;
         match task {
             ModelTask::Classify => {
                 let [label] = recording.labels.as_slice() else {
@@ -148,12 +146,12 @@ pub fn validate(
                 let id = *model_ids
                     .get(*label)
                     .context("unknown classification label")?;
-                let scores = mean_scores(predictor, &audio, windows)?;
+                let scores = mean_scores(predictor, &recording.path, windows)?;
                 metrics.update_scores(&[id], &scores)?;
             }
             ModelTask::Tag => {
                 let mut maxima = vec![0.0_f32; model_ids.len()];
-                predictor.visit_scores(&audio, windows, |_, _, scores| {
+                predictor.visit_scores(&recording.path, windows, |_, _, scores| {
                     for (maximum, &id) in maxima.iter_mut().zip(&model_ids) {
                         *maximum = maximum.max(scores[id]);
                     }
@@ -162,9 +160,9 @@ pub fn validate(
                 metrics.update_scores(&recording.labels, &maxima)?;
             }
             ModelTask::Detect => {
-                let Prediction::Detections(mut predictions) =
-                    predictor.inference_with(&audio, windows)?
-                else {
+                let (prediction, info) = predictor.inference_with_info(&recording.path, windows)?;
+                recording.validate_info(info, predictor.audio_config())?;
+                let Prediction::Detections(mut predictions) = prediction else {
                     bail!("detector returned an unexpected prediction type");
                 };
                 predictions.retain_mut(|p| {
@@ -205,10 +203,14 @@ fn model_class_ids(model: &[String], dataset: &[String]) -> Result<Vec<usize>> {
         .collect()
 }
 
-fn mean_scores(predictor: &Predictor, audio: &Audio, options: WindowOptions) -> Result<Vec<f32>> {
+fn mean_scores(
+    predictor: &Predictor,
+    path: &std::path::Path,
+    options: WindowOptions,
+) -> Result<Vec<f32>> {
     let mut weighted = vec![0.0_f64; predictor.class_names().len()];
     let mut total = 0.0;
-    predictor.visit_scores(audio, options, |start, end, scores| {
+    predictor.visit_scores(path, options, |start, end, scores| {
         // A padded final window contributes only its real duration.
         let weight = f64::from(end) - f64::from(start);
         total += weight;
@@ -224,7 +226,7 @@ fn mean_scores(predictor: &Predictor, audio: &Audio, options: WindowOptions) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{AudioConfig, Device, ModelId, ModelSpec, dataset::Event};
+    use crate::{Audio, AudioConfig, Device, ModelId, ModelSpec, dataset::Event};
     use burn::{module::Param, tensor::Tensor};
     use tempfile::{TempDir, tempdir};
 
@@ -372,7 +374,7 @@ mod tests {
                 Ok(())
             })
             .unwrap_err();
-        assert_eq!(error.to_string(), "stop");
+        assert_eq!(error.root_cause().to_string(), "stop");
         assert_eq!(visited, 2);
         Ok(())
     }

@@ -60,12 +60,17 @@ pub struct StreamWindow<'a> {
 impl<'a> StreamWindow<'a> {
     fn new(samples: &'a [f32], start: usize, valid: usize, info: AudioInfo) -> Self {
         let rate = info.sample_rate as f32;
+        let end = (start + valid) as f32 / rate;
         Self {
             samples,
             start_sample: start,
             valid_samples: valid,
             start_time: start as f32 / rate,
-            end_time: ((start + valid) as f32 / rate).min(info.duration() as f32),
+            end_time: if start + valid == info.samples {
+                end.min(info.duration() as f32)
+            } else {
+                end
+            },
             source_rate: info.source_rate,
         }
     }
@@ -130,7 +135,9 @@ impl AudioSource<'_> {
         let info = self.stream(Some(sample_rate), |block, info| {
             buffer.try_reserve(block.len())?;
             buffer.extend_from_slice(block);
-            while buffer.len() - offset >= window_samples {
+            // Keep one sample of lookahead to distinguish the final window
+            // when the resampler rounds up to an exact window boundary.
+            while buffer.len() - offset > window_samples {
                 let samples = &buffer[offset..offset + window_samples];
                 visit(StreamWindow::new(samples, start, window_samples, info))?;
                 start += stride_samples;
@@ -144,12 +151,10 @@ impl AudioSource<'_> {
             Ok(())
         })?;
         let valid = buffer.len() - offset;
-        // A complete last window already covered its overlapping suffix.
-        if start == 0 || valid > window_samples - stride_samples {
-            buffer.try_reserve_exact(window_samples - valid)?;
-            buffer.resize(offset + window_samples, 0.0);
-            visit(StreamWindow::new(&buffer[offset..], start, valid, info))?;
-        }
+        // The lookahead guarantees at least one new sample in this window.
+        buffer.try_reserve_exact(window_samples - valid)?;
+        buffer.resize(offset + window_samples, 0.0);
+        visit(StreamWindow::new(&buffer[offset..], start, valid, info))?;
         Ok(info)
     }
 

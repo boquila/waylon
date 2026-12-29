@@ -8,32 +8,45 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-enum Names {
-    List(Vec<String>),
-    Map(BTreeMap<usize, String>),
-}
-
-impl Names {
-    fn ordered(self) -> Result<Vec<String>> {
-        let names = match self {
-            Self::List(names) => names,
-            Self::Map(map) => {
+// Keep YAML's own duplicate-key checks before converting map IDs to integers.
+// Deserializing straight into a BTreeMap silently overwrites duplicate IDs.
+fn parse_names(value: serde_yaml::Value) -> Result<Vec<String>> {
+    use serde_yaml::Value;
+    let values = match value {
+        Value::Sequence(values) => values,
+        Value::Mapping(map) => {
+            let mut ordered = BTreeMap::new();
+            for (key, name) in map {
+                let id = key
+                    .as_u64()
+                    .or_else(|| key.as_str()?.parse().ok())
+                    .context("class IDs must be nonnegative integers")?;
                 ensure!(
-                    map.keys().copied().eq(0..map.len()),
-                    "names must use contiguous class IDs starting at zero"
+                    ordered.insert(id, name).is_none(),
+                    "duplicate class ID {id}"
                 );
-                map.into_values().collect()
             }
-        };
-        let mut seen = BTreeSet::new();
-        for name in &names {
-            validate_name(name)?;
-            ensure!(seen.insert(name), "duplicate class name {name:?}");
+            ensure!(
+                ordered.keys().copied().eq(0..ordered.len() as u64),
+                "names must use contiguous class IDs starting at zero"
+            );
+            ordered.into_values().collect()
         }
-        Ok(names)
+        _ => bail!("names must be a list of classes or a map from class ID to name"),
+    };
+    let mut names = Vec::with_capacity(values.len());
+    let mut seen = BTreeSet::new();
+    for value in values {
+        let name = match value {
+            Value::String(name) => name,
+            Value::Number(number) if number.is_u64() => number.to_string(),
+            _ => bail!("class names must be strings or nonnegative integers"),
+        };
+        validate_name(&name)?;
+        ensure!(seen.insert(name.clone()), "duplicate class name {name:?}");
+        names.push(name);
     }
+    Ok(names)
 }
 
 fn validate_name(name: &str) -> Result<()> {
@@ -64,7 +77,7 @@ struct Manifest {
     #[serde(skip_serializing_if = "Option::is_none")]
     test: Option<Sources>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    names: Option<Names>,
+    names: Option<serde_yaml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
     nc: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -99,7 +112,9 @@ pub(super) fn write(
         train: source("train").context("missing output training split")?,
         val: source("val"),
         test: source("test"),
-        names: (!names.is_empty()).then(|| Names::List(names.to_vec())),
+        names: (!names.is_empty())
+            .then(|| serde_yaml::to_value(names))
+            .transpose()?,
         nc: None,
         audio,
     };
@@ -196,7 +211,7 @@ pub(super) fn load(path: &Path) -> Result<Index> {
     if let Some(audio) = &manifest.audio {
         audio.validate()?;
     }
-    let names = manifest.names.map(Names::ordered).transpose()?;
+    let names = manifest.names.map(parse_names).transpose()?;
     let read_split = |sources| RawSplit::read(&root, sources, task, names.as_deref());
     let mut train = read_split(manifest.train).context("invalid train split")?;
     ensure!(
@@ -355,7 +370,9 @@ impl RawSplit {
                         continue;
                     }
                     validate_name(&name)?;
-                    self.classes.insert(name.clone());
+                    // Register a label only when add() sees audio. Otherwise
+                    // a run directory created beside class folders changes
+                    // the label table and invalidates the saved checkpoint.
                     self.directory(&path, task, Some(&name))?;
                 } else {
                     self.directory(&path, task, class)?;

@@ -1,18 +1,17 @@
 use crate::{
-    Audio, AudioConfig, AudioSource, Classification, Detection, Device, Embeddings, Frontend,
-    ModelId, ModelSpec, ModelTask, PatchEmbeddings, Prediction, Result, WindowEmbedding, artifact,
-    audio::Window,
+    Audio, AudioConfig, AudioInfo, AudioSource, Classification, Detection, Device, Embeddings,
+    Frontend, ModelId, ModelSpec, ModelTask, PatchEmbeddings, Prediction, Result, WindowEmbedding,
+    artifact,
     models::{AudioNet, Output},
     postprocess,
 };
-use anyhow::{Context, ensure};
+use anyhow::ensure;
 use burn::tensor::{
     Tensor, TensorData,
     activation::{sigmoid, softmax},
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    borrow::Cow,
     ops::Deref,
     path::{Path, PathBuf},
 };
@@ -210,6 +209,15 @@ impl Predictor {
         source: impl Into<AudioSource<'a>>,
         options: WindowOptions,
     ) -> Result<Prediction> {
+        Ok(self.inference_with_info(source, options)?.0)
+    }
+
+    /// Predict while retaining the source sample counts from the same decode.
+    pub fn inference_with_info<'a>(
+        &self,
+        source: impl Into<AudioSource<'a>>,
+        options: WindowOptions,
+    ) -> Result<(Prediction, AudioInfo)> {
         let mut classes = Vec::new();
         let mut events = Vec::new();
         let mut embeddings = Vec::new();
@@ -218,7 +226,7 @@ impl Predictor {
         } else {
             self.task()
         };
-        self.visit(source.into(), options, |batch, tensor| {
+        let info = self.visit(source.into(), options, |batch, tensor| {
             match mode {
                 ModelTask::Classify | ModelTask::Tag => {
                     let tagging = mode == ModelTask::Tag;
@@ -270,32 +278,15 @@ impl Predictor {
                     }
                 }
                 ModelTask::Embeddings => {
-                    let spatial = self.net.encoder.spatial(tensor);
-                    let [_, c, h, w] = spatial.dims();
-                    let patches = options
-                        .patch_embeddings
-                        .then(|| values(spatial.clone()))
-                        .transpose()?;
-                    let features = self.net.encoder.pool(spatial);
-                    let dim = features.dims()[1];
-                    let data = values(features)?;
-                    for (i, (span, row)) in batch.iter().zip(data.chunks_exact(dim)).enumerate() {
-                        let patch_embeddings = patches.as_ref().map(|all| PatchEmbeddings {
-                            shape: [c, h, w],
-                            values: all[i * c * h * w..(i + 1) * c * h * w].to_vec(),
-                        });
-                        embeddings.push(WindowEmbedding {
-                            start_time: span.start,
-                            end_time: span.end,
-                            embedding: row.to_vec(),
-                            patch_embeddings,
-                        });
-                    }
+                    self.embedding_batch(batch, tensor, options.patch_embeddings, |window| {
+                        embeddings.push(window);
+                        Ok(())
+                    })?;
                 }
             }
             Ok(())
         })?;
-        Ok(match mode {
+        let prediction = match mode {
             ModelTask::Classify => Prediction::Classifications(classes),
             ModelTask::Tag => Prediction::Tags(classes),
             ModelTask::Detect => Prediction::Detections(postprocess::nms(
@@ -318,6 +309,49 @@ impl Predictor {
                     windows: embeddings,
                 })
             }
+        };
+        Ok((prediction, info))
+    }
+
+    fn embedding_batch(
+        &self,
+        batch: &[Span],
+        tensor: Tensor<4>,
+        patches: bool,
+        mut visit: impl FnMut(WindowEmbedding) -> Result<()>,
+    ) -> Result<()> {
+        let spatial = self.net.encoder.spatial(tensor);
+        let [_, c, h, w] = spatial.dims();
+        let patches = patches.then(|| values(spatial.clone())).transpose()?;
+        let features = self.net.encoder.pool(spatial);
+        let dim = features.dims()[1];
+        let data = values(features)?;
+        for (i, (span, row)) in batch.iter().zip(data.chunks_exact(dim)).enumerate() {
+            let patch_embeddings = patches.as_ref().map(|all| PatchEmbeddings {
+                shape: [c, h, w],
+                values: all[i * c * h * w..(i + 1) * c * h * w].to_vec(),
+            });
+            visit(WindowEmbedding {
+                start_time: span.start,
+                end_time: span.end,
+                embedding: row.to_vec(),
+                patch_embeddings,
+            })?;
+        }
+        Ok(())
+    }
+
+    /// Visit each pooled embedding, optionally with its spatial feature map.
+    /// Memory usage stays bounded by the batch size when the callback consumes
+    /// each result immediately. Any model can supply embeddings.
+    pub fn visit_embeddings<'a>(
+        &self,
+        source: impl Into<AudioSource<'a>>,
+        options: WindowOptions,
+        mut visit: impl FnMut(WindowEmbedding) -> Result<()>,
+    ) -> Result<AudioInfo> {
+        self.visit(source.into(), options, |batch, tensor| {
+            self.embedding_batch(batch, tensor, options.patch_embeddings, &mut visit)
         })
     }
 
@@ -365,6 +399,7 @@ impl Predictor {
             }
             Ok(())
         })
+        .map(drop)
     }
 
     fn scores(&self, x: Tensor<4>) -> Result<Vec<f32>> {
@@ -435,55 +470,47 @@ impl Predictor {
         source: AudioSource<'_>,
         options: WindowOptions,
         mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
-    ) -> Result<()> {
+    ) -> Result<AudioInfo> {
         ensure!(
             options.batch > 0 && options.top_k != Some(0),
             "batch size and top-k must be positive"
         );
         let cfg = self.audio_config();
-        let audio = source.decode()?;
-        let duration = audio.duration() as f32;
-        let nyquist = audio.sample_rate as f32 / 2.;
-        let audio = if audio.sample_rate == cfg.sample_rate {
-            audio
-        } else {
-            Cow::Owned(audio.resample(cfg.sample_rate)?)
-        };
-        let rate = cfg.sample_rate as f32;
         let stride = options
             .stride
             .map(|s| (f64::from(s) * f64::from(cfg.sample_rate)).round() as usize)
             .unwrap_or_else(|| cfg.stride_samples());
-        let mut windows = audio.windows(cfg.window_samples(), stride)?;
         let [f, t] = self.input_size();
-        while windows.len() != 0 {
-            let count = windows.len().min(options.batch);
-            let mut features = Vec::new();
-            features.try_reserve_exact(
-                count
-                    .checked_mul(f * t)
-                    .context("feature batch is too large")?,
-            )?;
-            let mut spans = Vec::with_capacity(count);
-            for Window {
-                start_sample,
-                valid_samples,
-                samples,
-            } in windows.by_ref().take(count)
-            {
-                features.extend(self.frontend.extract(&samples)?);
-                let start = start_sample as f32 / rate;
-                let end = (((start_sample + valid_samples) as f32) / rate).min(duration);
-                spans.push(Span {
-                    start,
-                    end,
-                    nyquist,
-                });
+        let mut spans = Vec::new();
+        let mut features = Vec::new();
+        let mut flush = |spans: &mut Vec<Span>, features: &mut Vec<f32>| -> Result<()> {
+            let count = spans.len();
+            if count != 0 {
+                let x = Tensor::from_data(
+                    TensorData::new(std::mem::take(features), [count, 1, f, t]),
+                    &self.device,
+                );
+                action(spans, x)?;
+                spans.clear();
             }
-            let x = Tensor::from_data(TensorData::new(features, [count, 1, f, t]), &self.device);
-            action(&spans, x)?;
-        }
-        Ok(())
+            Ok(())
+        };
+        let info =
+            source.visit_windows(cfg.sample_rate, cfg.window_samples(), stride, |window| {
+                features.try_reserve(f * t)?;
+                features.extend(self.frontend.extract(window.samples)?);
+                spans.push(Span {
+                    start: window.start_time,
+                    end: window.end_time,
+                    nyquist: window.source_rate as f32 * 0.5,
+                });
+                if spans.len() == options.batch {
+                    flush(&mut spans, &mut features)?;
+                }
+                Ok(())
+            })?;
+        flush(&mut spans, &mut features)?;
+        Ok(info)
     }
 }
 

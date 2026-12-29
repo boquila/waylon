@@ -1,5 +1,6 @@
 //! Decode one packet at a time. Never assume a container's duration is exact.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::borrow::Cow;
 use std::fs::File;
 use std::io::{Cursor, ErrorKind};
@@ -143,7 +144,7 @@ mod borrowed {
     impl Read for Reader {
         fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
             let start = self.position.min(self.length as u64) as usize;
-            let size = out.len().min(self.length - start);
+            let size = out.len().min(self.length - start).min(32 * 1024);
             if size == 0 {
                 return Ok(0);
             }

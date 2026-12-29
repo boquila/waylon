@@ -2,7 +2,7 @@ use std::{fs, path::Path, process::Command};
 
 use tempfile::tempdir;
 use waylon::{
-    Audio, ModelTask, Result,
+    Audio, AudioConfig, AudioSource, ModelTask, Result,
     dataset::{Dataset, SplitOptions, convert, demo, inspect, split},
 };
 
@@ -32,6 +32,25 @@ fn nested_class_folders_and_explicit_ids() -> Result<()> {
     assert_eq!(dataset.class_names, ["long sweeps", "clicks"]);
     assert_eq!(dataset.val[0].labels, [0]);
     assert_eq!(dataset.audio.unwrap().n_bins, 32);
+    Ok(())
+}
+
+#[test]
+fn training_outputs_beside_class_folders_do_not_change_inferred_labels() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("click/001.wav"))?;
+    wav(&root.join("sweep/session/002.wav"))?;
+    let before = Dataset::load(root)?;
+    assert_eq!(before.class_names, ["click", "sweep"]);
+
+    fs::create_dir_all(root.join("runs/train/checkpoints/last"))?;
+    fs::write(
+        root.join("runs/train/checkpoints/last/model.bpk"),
+        b"weights",
+    )?;
+    fs::create_dir(root.join("empty"))?;
+    assert_eq!(Dataset::load(root)?, before);
     Ok(())
 }
 
@@ -150,6 +169,7 @@ fn invalid_annotations_have_actionable_context() -> Result<()> {
     }
     for yaml in [
         "names: {1: pulse}",
+        "names: {0: other, 0: pulse}",
         "names: [pulse, pulse]",
         "names: [pulse]\nnc: 2",
         "names: [other]",
@@ -161,6 +181,30 @@ fn invalid_annotations_have_actionable_context() -> Result<()> {
         fs::write(root.join("rows.csv"), "path,label\na.wav,pulse\n")?;
         assert!(Dataset::load(root).is_err(), "accepted {yaml}");
     }
+    Ok(())
+}
+
+#[test]
+fn streaming_validation_uses_original_duration_and_nyquist() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let wav = root.join("source.wav");
+    Audio::new(vec![0.0; 8001], 8000)?.write_wav(&wav)?;
+    fs::write(root.join("data.yaml"), "task: detect\ntrain: train.csv\n")?;
+    fs::write(
+        root.join("train.csv"),
+        "path,label,start,end,low_hz,high_hz\nsource.wav,pulse,0,1.000125,0,4000\n",
+    )?;
+    let mut record = Dataset::load(root)?.train.remove(0);
+    let config = AudioConfig::default();
+    let info = AudioSource::from(&wav).visit_samples(config.sample_rate, |_| Ok(()))?;
+    record.validate_info(info, &config)?;
+    record.events[0].high_freq = 4001.0;
+    assert!(record.validate_info(info, &config).is_err());
+    record.events[0].high_freq = 4000.0;
+    record.events[0].end_time = 1.00013;
+    let info = AudioSource::from(&wav).visit_samples(11025, |_| Ok(()))?;
+    assert!(record.validate_info(info, &config).is_err());
     Ok(())
 }
 
@@ -432,6 +476,36 @@ fn split_keeps_groups_intact_and_reuses_all_annotations() -> Result<()> {
     for name in ["train", "val", "test"] {
         let csv = fs::read_to_string(tags.join(format!("{name}.csv")))?;
         assert!(csv.lines().skip(1).all(|row| row.contains(",s")));
+    }
+    Ok(())
+}
+
+#[test]
+fn split_releases_redundant_groups_after_ensuring_training_coverage() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().join("source");
+    for file in ["0.wav", "1.wav", "2.wav"] {
+        wav(&root.join(file))?;
+    }
+    fs::write(root.join("data.yaml"), "task: tag\ntrain: all.csv\n")?;
+    fs::write(
+        root.join("all.csv"),
+        "path,labels,group\n0.wav,a|b,session1\n1.wav,a|c,session2\n2.wav,b|d,session3\n",
+    )?;
+    for seed in 0..6 {
+        let out = tmp.path().join(format!("splits-{seed}"));
+        let options = SplitOptions {
+            val: 0.33,
+            seed,
+            ..Default::default()
+        };
+        split(&root, &out, options)?;
+        let data = Dataset::load(out)?;
+        assert_eq!(data.train.len(), 2);
+        assert_eq!(data.val.len(), 1);
+        assert_eq!(data.val[0].labels, [0, 1]);
+        assert_eq!(data.train[0].labels, [0, 2]);
+        assert_eq!(data.train[1].labels, [1, 3]);
     }
     Ok(())
 }

@@ -5,6 +5,7 @@
 
 mod checkpoint;
 mod data;
+pub mod distill;
 mod evaluate;
 mod loss;
 mod report;
@@ -56,6 +57,12 @@ pub struct TrainOptions {
     pub background: Option<PathBuf>,
     pub pretrain: bool,
     pub temperature: f32,
+    /// Optional frozen model providing a second objective.
+    pub teacher: Option<PathBuf>,
+    /// Fraction of the objective assigned to the teacher.
+    pub teacher_weight: f32,
+    /// Softening temperature for classification or tagging distillation.
+    pub teacher_temperature: f32,
     pub validation_enabled: bool,
     pub val_confidence: f32,
     pub val_iou: f32,
@@ -82,6 +89,9 @@ impl Default for TrainOptions {
             background: None,
             pretrain: false,
             temperature: 0.2,
+            teacher: None,
+            teacher_weight: 0.5,
+            teacher_temperature: 2.,
             validation_enabled: true,
             val_confidence: 0.25,
             val_iou: 0.45,
@@ -125,6 +135,14 @@ impl TrainOptions {
         ensure!(
             task != ModelTask::Embeddings || self.train_backbone != BackboneTuning::Frozen,
             "contrastive learning requires a trainable backbone"
+        );
+        ensure!(
+            self.teacher_weight > 0. && self.teacher_weight < 1.,
+            "teacher weight must be strictly between zero and one"
+        );
+        ensure!(
+            self.teacher_temperature > 0. && self.teacher_temperature.is_finite(),
+            "teacher temperature must be finite and positive"
         );
         self.augment.validate(task)?;
         ensure!(

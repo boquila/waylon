@@ -1,6 +1,6 @@
 use super::TrainOptions;
 use crate::{
-    Audio, AudioConfig, Frontend, ModelSpec, ModelTask, Result,
+    Audio, AudioSource, Frontend, ModelSpec, ModelTask, Result,
     augmentation::{AugmentConfig, blend},
     dataset::{Event, Recording},
 };
@@ -17,7 +17,7 @@ use tempfile::{NamedTempFile, TempPath};
 enum Storage {
     Memory(Vec<f32>),
     Disk(TempPath),
-    Source,
+    Source(usize),
 }
 
 struct Index {
@@ -50,32 +50,92 @@ struct Example {
     events: Vec<Event>,
 }
 
-fn read_recording(
+/// Cache what fits. Spill a tiled recording as soon as it outgrows the
+/// remaining budget and one input window. A weakly labeled recording needs
+/// just one random crop per epoch and can stay in its original compressed file.
+fn cache_recording(
     record: &Recording,
-    config: &AudioConfig,
-    check_events: bool,
-) -> Result<Vec<f32>> {
-    let audio = Audio::from_file(&record.path)?;
-    if check_events {
-        record.validate_audio(&audio, config)?;
-    }
-    Ok(if audio.sample_rate == config.sample_rate {
-        audio.samples
+    spec: &ModelSpec,
+    space: usize,
+    tiled: bool,
+) -> Result<(Storage, usize)> {
+    let cfg = &spec.audio;
+    let limit = if tiled {
+        space.max(cfg.window_samples())
     } else {
-        audio.resample(config.sample_rate)?.samples
-    })
+        space
+    };
+    let mut buffer = Vec::new();
+    let mut count = 0usize;
+    let mut disk: Option<BufWriter<NamedTempFile>> = None;
+    let info =
+        AudioSource::from(record.path.as_path()).visit_samples(cfg.sample_rate, |block| {
+            count = count
+                .checked_add(block.len())
+                .context("audio is too long")?;
+            if count <= limit {
+                buffer.try_reserve(block.len())?;
+                buffer.extend_from_slice(block);
+            } else if tiled {
+                if disk.is_none() {
+                    let mut file = BufWriter::new(NamedTempFile::new()?);
+                    write_samples(&mut file, &buffer)?;
+                    buffer = Vec::new();
+                    disk = Some(file);
+                }
+                if let Some(writer) = &mut disk {
+                    write_samples(writer, block)?;
+                }
+            }
+            Ok(())
+        })?;
+    if spec.task == ModelTask::Detect {
+        record.validate_info(info, cfg)?;
+    }
+    let storage = if let Some(file) = disk {
+        Storage::Disk(
+            file.into_inner()
+                .map_err(|e| e.into_error())?
+                .into_temp_path(),
+        )
+    } else if count <= space {
+        Storage::Memory(buffer)
+    } else {
+        Storage::Source(count)
+    };
+    Ok((storage, count))
 }
 
-fn spool(samples: &[f32]) -> Result<TempPath> {
-    let mut file = NamedTempFile::new()?;
-    {
-        let mut writer = BufWriter::new(&mut file);
-        for x in samples {
-            writer.write_all(&x.to_le_bytes())?;
-        }
-        writer.flush()?;
+fn write_samples(writer: &mut BufWriter<NamedTempFile>, samples: &[f32]) -> Result<()> {
+    for sample in samples {
+        writer.write_all(&sample.to_le_bytes())?;
     }
-    Ok(file.into_temp_path())
+    Ok(())
+}
+
+fn stream_crop(
+    record: &Recording,
+    rate: u32,
+    len: usize,
+    start: usize,
+    size: usize,
+) -> Result<Vec<f32>> {
+    let mut crop = Vec::with_capacity(size);
+    let mut position = 0usize;
+    let info = AudioSource::from(record.path.as_path()).visit_samples(rate, |block| {
+        let first = start.saturating_sub(position).min(block.len());
+        let count = (block.len() - first).min(size - crop.len());
+        crop.extend_from_slice(&block[first..first + count]);
+        position += block.len();
+        Ok(())
+    })?;
+    ensure!(
+        info.samples == len,
+        "recording length changed during training at {}",
+        record.path.display()
+    );
+    crop.resize(size, 0.);
+    Ok(crop)
 }
 
 fn crop(samples: &[f32], start: usize, size: usize) -> Vec<f32> {
@@ -120,17 +180,12 @@ impl<'a> Loader<'a> {
         let tiled = matches!(spec.task, ModelTask::Detect | ModelTask::Embeddings);
         let frontend = Frontend::new(cfg.clone())?;
         for (i, rec) in records.iter().enumerate() {
-            if !tiled && space == 0 {
-                storage.push(Storage::Source);
-                entries.push(Index {
-                    recording: i,
-                    start: None,
-                });
-                continue;
+            let (cached, length) = cache_recording(rec, spec, space, tiled)?;
+            if matches!(cached, Storage::Memory(_)) {
+                space -= length;
             }
-            let samples = read_recording(rec, cfg, spec.task == ModelTask::Detect)?;
             let windows = if tiled {
-                1 + samples.len().saturating_sub(size).div_ceil(stride)
+                1 + length.saturating_sub(size).div_ceil(stride)
             } else {
                 1
             };
@@ -141,14 +196,7 @@ impl<'a> Loader<'a> {
                     start: tiled.then_some(k * stride),
                 });
             }
-            storage.push(if samples.len() <= space {
-                space -= samples.len();
-                Storage::Memory(samples)
-            } else if windows > 1 {
-                Storage::Disk(spool(&samples).context("caching a long training recording")?)
-            } else {
-                Storage::Source
-            });
+            storage.push(cached);
         }
         ensure!(!entries.is_empty(), "no training examples");
         if spec.task == ModelTask::Embeddings {
@@ -196,19 +244,14 @@ impl<'a> Loader<'a> {
         let rec = &self.records[entry.recording];
         let cfg = &self.spec.audio;
         let size = cfg.window_samples();
-        let mut extract = |samples: &[f32]| {
-            let start = entry
+        let mut start = |length: usize| {
+            entry
                 .start
-                .unwrap_or_else(|| rng.random_range(0..=samples.len().saturating_sub(size)));
-            crop(samples, start, size)
+                .unwrap_or_else(|| rng.random_range(0..=length.saturating_sub(size)))
         };
         let samples = match &self.storage[entry.recording] {
-            Storage::Memory(samples) => extract(samples),
-            Storage::Source => extract(&read_recording(
-                rec,
-                cfg,
-                self.spec.task == ModelTask::Detect,
-            )?),
+            Storage::Memory(samples) => crop(samples, start(samples.len()), size),
+            Storage::Source(len) => stream_crop(rec, cfg.sample_rate, *len, start(*len), size)?,
             Storage::Disk(path) => read_crop(path, entry.start.unwrap(), size)?,
         };
         let mut labels = vec![0.; self.spec.class_names.len()];

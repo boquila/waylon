@@ -146,6 +146,7 @@ fn partition(
     let mut assignment = vec![0; n];
     let mut sizes = [0usize; 3];
     let mut counts = vec![[0usize; 3]; classes + 1];
+    let mut reserved = Vec::new();
     let mut remaining = Vec::new();
     for unit in units {
         if sizes[0] == 0
@@ -158,7 +159,24 @@ fn partition(
             for (&id, &amount) in &unit.labels {
                 counts[id][0] += amount;
             }
+            reserved.push(unit);
         } else {
+            remaining.push(unit);
+        }
+    }
+    // Later groups can make an earlier reservation redundant. For example,
+    // reserving AB, AC and BD still leaves AB eligible for validation.
+    for unit in reserved {
+        let redundant = sizes[0] > unit.records.len()
+            && unit
+                .labels
+                .iter()
+                .all(|(&id, &amount)| id == classes || counts[id][0] > amount);
+        if redundant {
+            sizes[0] -= unit.records.len();
+            for (&id, &amount) in &unit.labels {
+                counts[id][0] -= amount;
+            }
             remaining.push(unit);
         }
     }

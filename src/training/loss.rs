@@ -1,4 +1,4 @@
-use super::data::Batch;
+use super::{TrainOptions, data::Batch, distill::Teacher};
 use crate::{
     ModelSpec, ModelTask, Result,
     dataset::Event,
@@ -14,9 +14,20 @@ pub(super) fn loss(
     net: &AudioNet,
     batch: Batch,
     spec: &ModelSpec,
-    temperature: f32,
+    options: &TrainOptions,
+    teacher: Option<&Teacher>,
 ) -> Result<Tensor<1>> {
-    match net.forward(batch.input) {
+    let teacher_input = teacher.map(|_| batch.input.clone());
+    let output = net.forward(batch.input);
+    let additional = if let (Some(teacher), Some(input)) = (teacher, teacher_input) {
+        let (Output::Logits(v) | Output::Embeddings(v)) = &output else {
+            anyhow::bail!("distillation does not support detection");
+        };
+        Some(teacher.loss(input, v.clone())?)
+    } else {
+        None
+    };
+    let objective = match output {
         Output::Logits(logits) => {
             let target = Tensor::from_data(
                 TensorData::new(batch.labels, logits.dims()),
@@ -36,8 +47,14 @@ pub(super) fn loss(
             onset(raw, &batch.events, spec)
         }
         Output::Dense(raw) => dense(raw, &batch.events, spec),
-        Output::Embeddings(embedding) => contrastive(net.project(embedding)?, temperature),
-    }
+        Output::Embeddings(embedding) => contrastive(net.project(embedding)?, options.temperature),
+    }?;
+    Ok(if let Some(kd) = additional {
+        let weight = options.teacher_weight;
+        objective * (1. - weight) + kd * weight
+    } else {
+        objective
+    })
 }
 
 /// BCE with logits, stable at both extremes and valid for soft mixup labels.

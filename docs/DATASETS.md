@@ -69,7 +69,9 @@ or `train` subfolder is treated as a collection of class folders for training.
   `train: [session-a.csv, session-b.csv]`.
 - The order of `names` defines class IDs. An integer map such as
   `names: {0: click, 1: sweep}` also works. Keys must start at zero and be
-  contiguous. If you include `nc`, it must match the class count.
+  contiguous and unique. Integer names such as `names: [0, 1]` become text
+  labels. Quote names with leading zeros to preserve their spelling.
+  If you include `nc`, it must match the class count.
   Without `names`, Waylon sorts class names found in the training split.
   Validation and test labels must belong to this class table.
 - Leave out `audio` to use the model's settings. Within an `audio` block,

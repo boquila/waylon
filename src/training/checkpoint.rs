@@ -30,6 +30,10 @@ pub(super) struct State {
     pub spec: ModelSpec,
     pub data: PathBuf,
     pub dataset_fingerprint: String,
+    #[serde(default)]
+    pub teacher_sha256: Option<String>,
+    #[serde(default)]
+    pub background_sha256: Option<String>,
     pub options: TrainOptions,
     pub history: Vec<Epoch>,
     pub best_epoch: usize,
@@ -44,18 +48,22 @@ struct Manifest {
 }
 
 pub(super) fn fingerprint(dataset: &Dataset) -> Result<String> {
-    // Includes ordered annotations, audio config, split, source path and size.
+    // Same-size edits to audio are common. Include the encoded content along
+    // with ordered annotations, splits and frontend settings.
     let mut hash = Sha256::new();
     hash.update(serde_json::to_vec(dataset)?);
     for (_, records) in dataset.splits() {
         for record in records {
-            hash.update(fs::metadata(&record.path)?.len().to_le_bytes());
+            let mut file = fs::File::open(&record.path)
+                .with_context(|| format!("opening {}", record.path.display()))?;
+            hash.update(file.metadata()?.len().to_le_bytes());
+            io::copy(&mut file, &mut hash)?;
         }
     }
     Ok(format!("{:x}", hash.finalize()))
 }
 
-fn digest(path: &Path) -> Result<String> {
+pub(super) fn digest(path: &Path) -> Result<String> {
     let mut hash = Sha256::new();
     io::copy(
         &mut fs::File::open(path).with_context(|| format!("opening {}", path.display()))?,
@@ -104,10 +112,28 @@ pub(super) fn save(
     let had_previous = root.exists();
     if had_previous {
         ensure!(
-            root.join("manifest.json").is_file(),
+            fs::symlink_metadata(root)?.is_dir(),
             "{} is not a checkpoint directory",
             root.display()
         );
+        let previous: Manifest = serde_json::from_slice(&fs::read(root.join("manifest.json"))?)
+            .context("reading previous checkpoint manifest")?;
+        ensure!(
+            previous.version == VERSION,
+            "unrecognized previous checkpoint version"
+        );
+        for item in fs::read_dir(root)? {
+            let item = item?;
+            ensure!(
+                item.file_type()?.is_file()
+                    && matches!(
+                        item.file_name().to_str(),
+                        Some(MODEL | OPTIMIZER | "manifest.json")
+                    ),
+                "refusing to replace unrecognized checkpoint content {}",
+                item.path().display()
+            );
+        }
         fs::rename(root, &backup).context("moving the previous checkpoint aside")?;
     }
     if let Err(e) = fs::rename(stage.path(), root) {
@@ -122,11 +148,7 @@ pub(super) fn save(
     Ok(())
 }
 
-pub(super) fn load(
-    path: &Path,
-    device: &Device,
-    restore_optimizer: bool,
-) -> Result<(State, AudioNet, Option<ModuleOptimizer>)> {
+fn read_manifest(path: &Path) -> Result<Manifest> {
     let file = path.join("manifest.json");
     let manifest: Manifest = serde_json::from_slice(&fs::read(&file).with_context(|| {
         format!(
@@ -138,6 +160,19 @@ pub(super) fn load(
         manifest.version == VERSION,
         "unsupported training checkpoint version"
     );
+    Ok(manifest)
+}
+
+pub(super) fn read_options(path: &Path) -> Result<TrainOptions> {
+    Ok(read_manifest(path)?.state.options)
+}
+
+pub(super) fn load(
+    path: &Path,
+    device: &Device,
+    restore_optimizer: bool,
+) -> Result<(State, AudioNet, Option<ModuleOptimizer>)> {
+    let manifest = read_manifest(path)?;
     let state = manifest.state;
     state.options.validate(state.spec.task)?;
     ensure!(
