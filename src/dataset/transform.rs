@@ -13,6 +13,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod crops;
+
 /// Options for [`convert_with_options`]. By default tags span whole recordings.
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -176,6 +178,13 @@ pub fn convert_with_options(
         if to == ModelTask::Classify {
             report.output_labels += count;
             report.skipped_backgrounds += split.iter().filter(|r| r.labels.is_empty()).count();
+            if dry_run {
+                for record in split {
+                    crops::extract(record, dataset.audio.as_ref(), padding, None, |_, _, _| {
+                        Ok(())
+                    })?;
+                }
+            }
         } else if to == ModelTask::Tag {
             report.output_labels += split.iter().map(|r| r.labels.len()).sum::<usize>();
         }
@@ -493,27 +502,16 @@ pub(super) fn write_mapped(
                     },
                 )?;
             } else if let Clips::Events(padding) = clips {
-                if record.labels.is_empty() {
-                    continue;
-                }
-                let audio = Audio::from_file(&record.path)?;
-                record.check_bounds(
-                    audio.samples.len(),
-                    audio.sample_rate,
+                crops::extract(
+                    record,
                     dataset.audio.as_ref(),
+                    padding,
+                    Some((stage, &id)),
+                    |file, class_id, samples| {
+                        csv.write_record([file, group, &dataset.class_names[class_id]])?;
+                        source(file, Some(samples))
+                    },
                 )?;
-                let rate = audio.sample_rate as f32;
-                let n = audio.samples.len();
-                for (j, event) in record.occurrences().enumerate() {
-                    let start = (((event.start_time - padding) * rate).floor() as usize).min(n - 1);
-                    let end =
-                        (((event.end_time + padding) * rate).ceil() as usize).clamp(start + 1, n);
-                    let file = format!("{id}-{j:05}.wav");
-                    Audio::new(audio.samples[start..end].to_vec(), audio.sample_rate)?
-                        .write_wav(stage.join(&file))?;
-                    csv.write_record([file.as_str(), group, &dataset.class_names[event.class_id]])?;
-                    source(&file, Some([start, end]))?;
-                }
             } else {
                 let file = if let Some(write) = &mut write_audio {
                     write(record, stage, &id)?
