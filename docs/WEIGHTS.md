@@ -38,23 +38,20 @@ waylon pack-weights --architecture efficientnet-dual --state dual.safetensors
 waylon train --model efficientnet-dual.bpk --data sounds --learning-rate 0.0001 --epochs 10
 ```
 
-## MobileNet V1 · 0.975 s at 16 kHz
+## AudioSet tags
+
+Choose [AST Base](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593) (BSD-3-Clause), [YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) or [PANNs CNN6 by Kong et al.](https://doi.org/10.5281/zenodo.3987831) (CC BY 4.0).
 
 ```console
+uv run tools/ast/convert.py --official
+waylon pack-weights --architecture ast-base --state ast-base.safetensors
+
 uv run tools/mobilenet/convert.py --official
 waylon pack-weights --architecture mobilenet-v1 --state mobilenet-v1.safetensors
-```
 
-[YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) provides 521 AudioSet tags.
-
-## CNN6 · 10 s at 32 kHz
-
-```console
 uv run tools/cnn6/convert.py --official
 waylon pack-weights --architecture cnn6 --state cnn6.safetensors
 ```
-
-`--official` downloads [PANNs weights by Kong et al.](https://doi.org/10.5281/zenodo.3987831) (CC BY 4.0) and AudioSet labels.
 
 ## Net2d · 0.5 s at 256 kHz
 

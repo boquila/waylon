@@ -11,8 +11,18 @@ use anyhow::{Context, ensure};
 use burn_pack::{Bytes, Reader};
 use burn_store::{ApplyResult, BurnpackStore, ModuleSnapshot, SafetensorsStore};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 const FORMAT: &str = "waylon-v1";
+
+pub(crate) fn digest(path: &Path) -> Result<String> {
+    let mut hash = Sha256::new();
+    std::io::copy(
+        &mut fs::File::open(path).with_context(|| format!("opening {}", path.display()))?,
+        &mut hash,
+    )?;
+    Ok(format!("{:x}", hash.finalize()))
+}
 
 /// Everything needed to turn a waveform into a prediction, except the weights.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -31,6 +41,8 @@ impl ModelId {
     /// Architecture defaults for training and packing a checkpoint.
     pub fn audio_config(self) -> AudioConfig {
         match self {
+            Self::AstTiny => AudioConfig::ast_tiny(),
+            Self::AstBase => AudioConfig::ast(),
             Self::Cnn6 => AudioConfig::cnn6(),
             Self::MobileNetV1 => AudioConfig::mobilenet_v1(),
             Self::Net2d => AudioConfig::net2d(),
@@ -43,6 +55,12 @@ impl ModelId {
 
     pub fn from_burnpack(path: impl AsRef<Path>) -> Result<Self> {
         Ok(ModelSpec::from_burnpack(path)?.architecture)
+    }
+
+    /// Default input grid as `[frequency bins, time frames]`.
+    pub fn default_input_size(self) -> [usize; 2] {
+        let audio = self.audio_config();
+        [audio.n_bins, audio.frames()]
     }
 }
 
@@ -227,6 +245,8 @@ pub struct PackedWeights {
     pub architecture: ModelId,
     pub task: ModelTask,
     pub tensors: usize,
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 pub fn pack_weights(model_id: ModelId, input: impl AsRef<Path>) -> Result<PackedWeights> {
@@ -272,6 +292,8 @@ pub fn pack_weights_to(
     let output = output.as_ref().to_owned();
     save(&net, &spec, &output, false)?;
     Ok(PackedWeights {
+        bytes: fs::metadata(&output)?.len(),
+        sha256: digest(&output)?,
         output,
         architecture: model_id,
         task: spec.task,

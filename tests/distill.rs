@@ -27,7 +27,7 @@ fn cli_trains_from_a_burnpack_alone_and_preserves_the_teacher() -> Result<()> {
     let source = dir.path().join("teacher.bpk");
     let spec = teacher(&source, ModelTask::Classify)?;
     let before = fs::read(&source)?;
-    let invoke = || {
+    let invoke = |extra: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_waylon"))
             .current_dir(dir.path())
             .env("RAYON_NUM_THREADS", "2")
@@ -44,9 +44,10 @@ fn cli_trains_from_a_burnpack_alone_and_preserves_the_teacher() -> Result<()> {
                 "--batch",
                 "2",
             ])
+            .args(extra)
             .output()
     };
-    let output = invoke()?;
+    let output = invoke(&[])?;
     assert!(
         output.status.success(),
         "{}",
@@ -63,7 +64,13 @@ fn cli_trains_from_a_burnpack_alone_and_preserves_the_teacher() -> Result<()> {
     let audio = Audio::new(vec![0.; 5120], 16_000)?;
     let row = &student.predict_scores(&audio, WindowOptions::default())?[0];
     assert!((row.scores.iter().sum::<f32>() - 1.).abs() < 1e-5);
-    assert!(!invoke()?.status.success());
+    assert!(!invoke(&[])?.status.success());
+    assert!(invoke(&["--output", "repeat.bpk"])?.status.success());
+    let repeat = Model::new(dir.path().join("repeat.bpk"))?;
+    assert_eq!(
+        &repeat.predict_scores(&audio, WindowOptions::default())?[0],
+        row
+    );
     assert_eq!(fs::read(source)?, before);
     Ok(())
 }

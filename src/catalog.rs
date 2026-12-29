@@ -45,6 +45,10 @@ pub enum ModelId {
     #[serde(rename = "resnet")]
     #[value(name = "resnet")]
     ResNet,
+    /// Audio Spectrogram Transformer with three attention heads per block.
+    AstTiny,
+    /// Audio Spectrogram Transformer with twelve attention heads per block.
+    AstBase,
     /// Four 5×5 convolution blocks, temporal max + mean and a dense embedding.
     Cnn6,
     /// Depthwise MobileNet V1 audio encoder with global average pooling.
@@ -77,6 +81,8 @@ impl ModelId {
             Self::TinyCnn => "tiny-cnn",
             Self::DsCnn => "ds-cnn",
             Self::ResNet => "resnet",
+            Self::AstTiny => "ast-tiny",
+            Self::AstBase => "ast-base",
             Self::Cnn6 => "cnn6",
             Self::MobileNetV1 => "mobilenet-v1",
             Self::Net2d => "net2d",

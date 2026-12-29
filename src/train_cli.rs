@@ -6,7 +6,7 @@ use waylon::{
     ModelId, Result,
     augmentation::AugmentConfig,
     training::{
-        BackboneTuning, TrainOptions, TrainingInitialization, TrainingRequest,
+        BackboneTuning, RuntimeOverrides, TrainOptions, TrainingInitialization, TrainingRequest,
         runtime::{self, ValidationSource},
     },
     validation::{Split, ValidationOptions},
@@ -44,6 +44,8 @@ pub struct TrainArgs {
     name: String,
     #[command(flatten)]
     settings: Settings,
+    #[command(flatten)]
+    runtime: RuntimeOverrides,
 }
 
 #[derive(Debug, Args)]
@@ -55,15 +57,6 @@ struct Settings {
     /// Number of microbatches per optimizer update.
     #[arg(long)]
     accumulation: Option<usize>,
-    /// Number of CPU preprocessing threads.
-    #[arg(long)]
-    workers: Option<usize>,
-    /// CPU batches to prepare ahead of training. Use 0 to disable (default 2).
-    #[arg(long)]
-    prefetch: Option<usize>,
-    /// Maximum mono PCM cache in MiB. Long overflow recordings use temporary storage.
-    #[arg(long)]
-    cache_mb: Option<usize>,
     #[arg(long)]
     seed: Option<u64>,
     /// Starting AdamW rate, default 0.001.
@@ -121,15 +114,6 @@ struct Settings {
     /// Maximum detections kept per validation recording after suppression.
     #[arg(long)]
     max_detections: Option<usize>,
-    /// Skip validation and select by training loss.
-    #[arg(long)]
-    no_val: bool,
-    /// Keep training checkpoints without deployment artifacts.
-    #[arg(long)]
-    no_export: bool,
-    /// Save a resumable checkpoint every N epochs, plus improvements and final.
-    #[arg(long)]
-    save_period: Option<usize>,
 }
 
 impl TrainArgs {
@@ -137,6 +121,7 @@ impl TrainArgs {
         let mut request = if let Some(path) = self.resume {
             let mut request = TrainingRequest::resume(path);
             request.resume_epochs = self.epochs;
+            request.resume_overrides = self.runtime;
             request.options.pretrain = pretrain;
             request
         } else {
@@ -167,10 +152,9 @@ impl TrainArgs {
                 cosine: s.cosine,
                 prototypes: s.prototypes,
                 max_detections: s.max_detections,
-                validation_enabled: !s.no_val,
-                export_artifacts: !s.no_export,
                 ..Default::default()
             };
+            self.runtime.apply(&mut options);
             if options.self_distill_after.is_some() {
                 options.learning_rate = 6.41e-4;
                 options.weight_decay = 0.;
@@ -180,9 +164,6 @@ impl TrainArgs {
             }
             assign!(
                 accumulation,
-                workers,
-                prefetch,
-                cache_mb,
                 seed,
                 learning_rate,
                 weight_decay,
@@ -194,9 +175,6 @@ impl TrainArgs {
                 val_confidence,
                 val_iou
             );
-            if let Some(period) = s.save_period {
-                options.checkpoint_interval = period;
-            }
             if let Some(epochs) = self.epochs {
                 options.epochs = epochs;
             }

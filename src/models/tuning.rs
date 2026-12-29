@@ -11,6 +11,7 @@ impl ModelId {
     /// includes any final projection and pooling. Task heads always train.
     pub fn backbone_stages(self) -> usize {
         match self {
+            Self::AstTiny | Self::AstBase => super::ast::DEPTH,
             Self::TinyCnn | Self::DsCnn | Self::ResNet => 3,
             Self::Cnn6 => cnn6::BLOCKS.len(),
             Self::MobileNetV1 => mobilenet::STAGES.len(),
@@ -35,7 +36,9 @@ impl Encoder {
         }
         // Freeze the prefix only. Unfreezing the tail would enable intentionally
         // fixed parameters such as MobileNet's batch normalization scale.
-        if let Some(model) = &mut self.compact {
+        if let Some(model) = &mut self.ast {
+            model.freeze_first(count);
+        } else if let Some(model) = &mut self.compact {
             model.freeze_first(count);
         } else if let Some(model) = &mut self.cnn6 {
             model.freeze_first(count);
@@ -105,7 +108,7 @@ mod tests {
             (ModelId::EfficientNetDual, 15),
             (ModelId::Net2d, 0), // Only the three downsampling layers contain BN.
         ] {
-            let mut encoder = Encoder::new(id, 64, 2, &ad);
+            let mut encoder = Encoder::new(id, [64, 96], 2, &ad);
             assert!(encoder.freeze_before_last(id, 0).is_err());
             assert!(
                 encoder

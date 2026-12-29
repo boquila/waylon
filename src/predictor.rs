@@ -431,10 +431,9 @@ impl Predictor {
         patches: bool,
         mut visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
     ) -> Result<()> {
-        let spatial = self.net.encoder.spatial(tensor);
+        let (spatial, features) = self.net.encoder.encode(tensor);
         let [_, c, h, w] = spatial.dims();
-        let patches = patches.then(|| values(spatial.clone())).transpose()?;
-        let features = self.net.encoder.pool(spatial);
+        let patches = patches.then(|| values(spatial)).transpose()?;
         let dim = features.dims()[1];
         let data = values(features)?;
         for (i, (span, row)) in batch.iter().zip(data.chunks_exact(dim)).enumerate() {

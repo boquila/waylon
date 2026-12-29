@@ -107,6 +107,7 @@ run the checks below.
 
 ```console
 cargo test --locked --release --lib models::efficientnet -- --include-ignored --test-threads 1
+cargo test --locked --release --lib models::ast -- --include-ignored --test-threads 1
 cargo test --locked --release --test mobile -- --include-ignored --test-threads 1
 cargo test --locked --release --test workflows two_phase -- --ignored --test-threads 1
 cargo test --locked --release --test onnx -- --ignored --test-threads 1

@@ -90,6 +90,9 @@ def frontend(g, x, spec, info):
 
     if compression == "dual-power":
         return _dual_power(g, x, config, info, integers, floats)
+    if compression == "kaldi":
+        from frontend_ast import ast_fbank
+        return ast_fbank(g, x, config, info, integers, floats)
 
     left, right = info["padding"]
     mode = "reflect" if config["framing"] == "reflect" else "constant"

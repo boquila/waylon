@@ -54,7 +54,7 @@ def verify(args, path):
         raise ValueError("use an efficientnet-dual artifact")
     samples = fixture(path, 3, rate=48_000)
     outputs = reference(args.reference, samples)
-    check_predictions(args, path, 3, spec, *outputs, grid_tol=8e-4, tol=4e-4)
+    check_predictions(args, path, 3, spec, *outputs, grid_tol=3e-4, tol=1.5e-4)
 
 
 if __name__ == "__main__":

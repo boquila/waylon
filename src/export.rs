@@ -26,16 +26,32 @@ use crate::{ModelId, ModelTask, Predictor, Result, models::Output, predictor::va
 
 mod detection;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, clap::Args)]
 pub struct OnnxExportOptions {
     /// Batch dimension used for verification and for static exports.
+    #[arg(long, default_value_t = 1)]
     pub batch: usize,
     /// Preserve a symbolic batch dimension. Window duration stays fixed.
+    #[arg(long)]
     pub dynamic_batch: bool,
+    /// ONNX operator set version (17–19).
+    #[arg(long, default_value_t = 17, value_parser = clap::value_parser!(u32).range(17..=19))]
+    pub opset: u32,
+    /// Apply portable ONNX Runtime graph optimizations before verification.
+    #[arg(long)]
+    pub simplify: bool,
+    /// Rebuild the graph and require identical serialized bytes.
+    #[arg(long)]
+    pub reproducible: bool,
+    /// Preserve the tensor snapshot, scripts and reference outputs for inspection.
+    #[arg(long)]
+    pub keep_intermediate: bool,
     /// Existing interpreter with numpy, onnx, onnxruntime and safetensors.
     /// When absent, try WAYLON_PYTHON, then uv with inline dependencies.
+    #[arg(long)]
     pub python: Option<PathBuf>,
     /// Replace the target only after all numerical checks pass.
+    #[arg(long)]
     pub force: bool,
 }
 
@@ -44,6 +60,10 @@ impl Default for OnnxExportOptions {
         Self {
             batch: 1,
             dynamic_batch: false,
+            opset: 17,
+            simplify: false,
+            reproducible: false,
+            keep_intermediate: false,
             python: None,
             force: false,
         }
@@ -58,6 +78,11 @@ pub struct OnnxExport {
     pub output: PathBuf,
     pub batch: usize,
     pub dynamic_batch: bool,
+    pub opset: u32,
+    pub bytes: u64,
+    pub sha256: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub intermediate: Option<PathBuf>,
     pub max_absolute_errors: BTreeMap<String, f32>,
 }
 
@@ -120,9 +145,9 @@ fn snapshot(
     let mut detector = None;
     record(dir, &mut shapes, "spectrogram", x.clone())?;
     let net = &predictor.net;
-    let spatial = net.encoder.spatial(x.clone());
-    record(dir, &mut shapes, "spatial_embedding", spatial.clone())?;
-    record(dir, &mut shapes, "embedding", net.encoder.pool(spatial))?;
+    let (spatial, embedding) = net.encoder.encode(x.clone());
+    record(dir, &mut shapes, "spatial_embedding", spatial)?;
+    record(dir, &mut shapes, "embedding", embedding)?;
     if predictor.task() != ModelTask::Embeddings {
         match net.forward(x) {
             Output::Logits(logits) => {
@@ -167,6 +192,7 @@ fn snapshot(
     ))?;
     let metadata = serde_json::json!({
         "version":env!("CARGO_PKG_VERSION"), "model":predictor.spec(), "batch":batch,
+        "opset":options.opset, "simplify":options.simplify, "reproducible":options.reproducible,
         "dynamic_batch":options.dynamic_batch, "frames":frames, "samples":samples,
         "window":predictor.frontend.window(), "filterbank":predictor.frontend.filterbank(),
         "secondary_band":predictor.frontend.secondary_band(),
@@ -181,11 +207,19 @@ fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
         ("convert.py", include_str!("../tools/onnx/convert.py")),
         ("frontend.py", include_str!("../tools/onnx/frontend.py")),
         (
+            "frontend_ast.py",
+            include_str!("../tools/onnx/frontend_ast.py"),
+        ),
+        (
             "frontend_v2.py",
             include_str!("../tools/onnx/frontend_v2.py"),
         ),
         ("compact.py", include_str!("../tools/onnx/compact.py")),
         ("mobilenet.py", include_str!("../tools/onnx/mobilenet.py")),
+        (
+            "transformer.py",
+            include_str!("../tools/onnx/transformer.py"),
+        ),
         (
             "efficientnet_dual.py",
             include_str!("../tools/onnx/efficientnet_dual.py"),
@@ -245,6 +279,10 @@ pub fn export_onnx(
     let output = output.as_ref();
     ensure!(options.batch > 0, "batch must be positive");
     ensure!(
+        (17..=19).contains(&options.opset),
+        "opset must be between 17 and 19"
+    );
+    ensure!(
         output
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("onnx")),
@@ -255,15 +293,25 @@ pub fn export_onnx(
         "{} already exists. Use --force to replace it",
         output.display()
     );
+    if output.try_exists()? {
+        ensure!(
+            fs::canonicalize(model.as_ref())? != fs::canonicalize(output)?,
+            "output would replace the input model"
+        );
+    }
     let predictor = Predictor::new(model.as_ref())?;
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let staging = tempfile::Builder::new()
+    let mut staging = tempfile::Builder::new()
         .prefix(".waylon-export-")
         .tempdir_in(parent)?;
+    if options.keep_intermediate {
+        staging.disable_cleanup(true);
+        eprintln!("Keeping intermediate files in {}", staging.path().display());
+    }
     let dir = staging.path();
     let detector = snapshot(dir, &predictor, &options)?;
     drop(predictor);
@@ -272,9 +320,9 @@ pub fn export_onnx(
     if let Some(detector) = detector {
         detector.verify(dir, &options, &mut errors)?;
     }
-    let mut graph = tempfile::NamedTempFile::new_in(parent)?;
-    std::io::copy(&mut File::open(dir.join("model.onnx"))?, &mut graph)?;
-    graph.flush()?;
+    let graph = tempfile::TempPath::try_from_path(dir.join("model.onnx"))?;
+    let bytes = fs::metadata(&graph)?.len();
+    let sha256 = crate::artifact::digest(&graph)?;
     if options.force {
         graph.persist(output)?;
     } else {
@@ -284,6 +332,10 @@ pub fn export_onnx(
         output: output.to_path_buf(),
         batch: options.batch,
         dynamic_batch: options.dynamic_batch,
+        opset: options.opset,
+        bytes,
+        sha256,
+        intermediate: options.keep_intermediate.then(|| dir.to_owned()),
         max_absolute_errors: errors,
     })
 }

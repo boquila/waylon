@@ -55,10 +55,31 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
         ])
     };
     run("train", "1");
-    p.run(&["train", "--resume", CHECKPOINT, "--epochs", "2"]);
+    p.run(&[
+        "train",
+        "--resume",
+        CHECKPOINT,
+        "--epochs",
+        "2",
+        "--workers",
+        "1",
+        "--prefetch",
+        "1",
+        "--cache-mb",
+        "0",
+        "--save-period",
+        "3",
+    ]);
     run("reference", "2");
 
     let results = fs::read_to_string(p.path().join("runs/train/results.csv"))?;
+    let args: serde_yaml::Value =
+        serde_yaml::from_slice(&fs::read(p.path().join("runs/train/args.yaml"))?)?;
+    let settings = &args["training"];
+    assert_eq!(settings["workers"].as_u64(), Some(1));
+    assert_eq!(settings["prefetch"].as_u64(), Some(1));
+    assert_eq!(settings["cache_mb"].as_u64(), Some(0));
+    assert_eq!(settings["checkpoint_interval"].as_u64(), Some(3));
     assert_eq!(results.lines().count(), 3);
     assert!(results.lines().last().unwrap().starts_with("2,4,"));
     assert_eq!(
@@ -438,6 +459,64 @@ fn independent_tags_and_checkpoint_operating_point() -> Result<()> {
             "--dry-run",
         ],
         "validation or test",
+    );
+    Ok(())
+}
+
+#[test]
+fn resuming_without_validation_starts_a_loss_baseline() -> Result<()> {
+    let p = Project::demo("classify");
+    p.run(&[
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        DATA,
+        "--epochs",
+        "1",
+    ]);
+    let previous = fs::read(p.path().join(MODEL))?;
+    let validation = fs::read(p.path().join("runs/train/validation.jsonl"))?;
+    reject(
+        &p,
+        &[
+            "train",
+            "--resume",
+            CHECKPOINT,
+            "--epochs",
+            "2",
+            "--save-period",
+            "0",
+        ],
+        "save period",
+    );
+    p.run(&[
+        "train",
+        "--resume",
+        CHECKPOINT,
+        "--epochs",
+        "2",
+        "--no-val",
+        "--no-export",
+    ]);
+    assert_eq!(fs::read(p.path().join(MODEL))?, previous);
+    assert_eq!(
+        fs::read(p.path().join("runs/train/validation.jsonl"))?,
+        validation
+    );
+    let report = fs::read_to_string(p.path().join("runs/train/results.csv"))?;
+    let last = report
+        .lines()
+        .last()
+        .unwrap()
+        .split(',')
+        .collect::<Vec<_>>();
+    assert_eq!(last[0], "2");
+    assert_eq!(last[3].parse::<f64>()?, -last[4].parse::<f64>()?);
+    let best = "runs/train/checkpoints/best";
+    assert_eq!(
+        json(p.run(&["val", "--checkpoint", CHECKPOINT, "--json"])),
+        json(p.run(&["val", "--checkpoint", best, "--json"]))
     );
     Ok(())
 }

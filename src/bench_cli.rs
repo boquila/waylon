@@ -65,6 +65,9 @@ pub struct BenchArgs {
     /// CPU data loading workers for training (default 4).
     #[arg(long)]
     workers: Option<usize>,
+    /// CPU batches to prepare ahead of training. Use 0 to disable (default 2).
+    #[arg(long)]
+    prefetch: Option<usize>,
     /// Untimed prediction batches (default 3) or training epochs (default 2).
     #[arg(long)]
     warmup: Option<usize>,
@@ -83,7 +86,7 @@ pub struct BenchArgs {
         value_name = "FILE",
         conflicts_with_all = [
             "mode", "model", "architecture", "suite", "device", "batch",
-            "data", "task", "steps", "workers", "warmup", "runs"
+            "data", "task", "steps", "workers", "prefetch", "warmup", "runs"
         ]
     )]
     compare: Option<PathBuf>,
@@ -108,6 +111,9 @@ struct Case {
     generated_task: Option<ModelTask>,
     steps: usize,
     workers: usize,
+    // Older reports always ran synchronously.
+    #[serde(default)]
+    prefetch: usize,
 }
 
 impl Case {
@@ -185,7 +191,8 @@ impl BenchArgs {
                     || self.data.is_some()
                     || self.task.is_some()
                     || self.steps.is_some()
-                    || self.workers.is_some()),
+                    || self.workers.is_some()
+                    || self.prefetch.is_some()),
             "use 'waylon bench train' for training options"
         );
         let mut models = Vec::new();
@@ -246,6 +253,7 @@ impl BenchArgs {
                     generated_task: (training && self.data.is_none()).then_some(task),
                     steps: self.steps.unwrap_or(16),
                     workers: self.workers.unwrap_or(4),
+                    prefetch: self.prefetch.unwrap_or(if training { 2 } else { 0 }),
                 });
             }
         }
@@ -395,6 +403,7 @@ fn train(case: &Case) -> Result<Measurement> {
     request.options.batch_size = case.batch;
     request.options.epochs = case.warmup + case.runs;
     request.options.workers = case.workers;
+    request.options.prefetch = case.prefetch;
     request.options.validation_enabled = false;
     let stats = benchmark_training(request, case.device.resolve()?, case.steps)?;
     ensure!(

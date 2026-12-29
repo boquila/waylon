@@ -1,6 +1,7 @@
 //! Burn graphs operating on tensors in [batch, 1, frequency, time] order.
 //! All trainable outputs are raw logits. Decoding lives outside the graph.
 
+pub mod ast;
 pub mod cnn6;
 mod compact;
 pub mod efficientnet;
@@ -15,7 +16,7 @@ use crate::{ModelId, ModelTask, Result};
 use anyhow::ensure;
 use burn::{
     module::Module,
-    nn::{Linear, LinearConfig},
+    nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig},
     tensor::{Device, Tensor, activation::relu},
 };
 use cnn6::Cnn6;
@@ -34,6 +35,8 @@ impl ModelId {
     pub fn embedding_dim(self) -> usize {
         match self {
             Self::Cnn6 => 512,
+            Self::AstTiny => ast::Variant::Tiny.channels(),
+            Self::AstBase => ast::Variant::Base.channels(),
             Self::MobileNetV1 => mobilenet::CHANNELS,
             Self::Net2d => 32,
             Self::EfficientNetB0 => Variant::B0.channels(),
@@ -79,6 +82,19 @@ impl ModelId {
     }
 
     pub(crate) fn check_shape(self, bins: usize, frames: usize) -> Result<()> {
+        if matches!(self, Self::AstTiny | Self::AstBase) {
+            ensure!(
+                bins >= ast::PATCH && frames >= ast::PATCH,
+                "{self} requires at least one 16 × 16 patch"
+            );
+            let patches = ast::patch_count(bins).saturating_mul(ast::patch_count(frames));
+            // Unfused attention allocates a square map per head and window.
+            ensure!(
+                patches <= 4096,
+                "{self} grid exceeds 4096 patches. Shorten the analysis window"
+            );
+            return Ok(());
+        }
         if self == Self::EfficientNetDual {
             ensure!(
                 [bins, frames] == [192, 511],
@@ -113,6 +129,7 @@ impl ModelId {
 // several model values on the stack, including in unoptimized CLI builds.
 #[derive(Module, Debug)]
 pub struct Encoder {
+    ast: Option<Box<ast::Ast>>,
     compact: Option<Box<Compact>>,
     cnn6: Option<Box<Cnn6>>,
     mobilenet: Option<Box<mobilenet::MobileNetV1>>,
@@ -123,8 +140,9 @@ pub struct Encoder {
 }
 
 impl Encoder {
-    fn new(id: ModelId, bins: usize, classes: usize, device: &Device) -> Self {
+    fn new(id: ModelId, [bins, frames]: [usize; 2], classes: usize, device: &Device) -> Self {
         let mut encoder = Self {
+            ast: None,
             compact: None,
             cnn6: None,
             mobilenet: None,
@@ -134,6 +152,14 @@ impl Encoder {
             net2d: None,
         };
         match id {
+            ModelId::AstTiny | ModelId::AstBase => {
+                let variant = if id == ModelId::AstTiny {
+                    ast::Variant::Tiny
+                } else {
+                    ast::Variant::Base
+                };
+                encoder.ast = Some(Box::new(ast::Ast::new(variant, bins, frames, device)));
+            }
             ModelId::EfficientNetDual => {
                 encoder.efficientnet_dual =
                     Some(Box::new(efficientnet_dual::EfficientNetDual::new(device)))
@@ -158,6 +184,9 @@ impl Encoder {
     }
 
     pub fn spatial(&self, x: Tensor<4>) -> Tensor<4> {
+        if let Some(model) = &self.ast {
+            return model.encode(x).0;
+        }
         if let Some(model) = &self.efficientnet_dual {
             return model.forward(x);
         }
@@ -182,7 +211,18 @@ impl Encoder {
             .forward(x)
     }
 
-    pub fn pool(&self, spatial: Tensor<4>) -> Tensor<2> {
+    /// Return the patch grid and pooled embedding in one forward pass.
+    /// Transformers pool the special tokens separately from patch tokens.
+    pub fn encode(&self, x: Tensor<4>) -> (Tensor<4>, Tensor<2>) {
+        if let Some(model) = &self.ast {
+            return model.encode(x);
+        }
+        let spatial = self.spatial(x);
+        let embedding = self.pool(spatial.clone());
+        (spatial, embedding)
+    }
+
+    fn pool(&self, spatial: Tensor<4>) -> Tensor<2> {
         if let Some(model) = &self.efficientnet_dual {
             return model.pool(spatial);
         }
@@ -199,7 +239,7 @@ impl Encoder {
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<2> {
-        self.pool(self.spatial(x))
+        self.encode(x).1
     }
 }
 
@@ -217,6 +257,7 @@ pub struct AudioNet {
     #[cfg(feature = "training")]
     pub(crate) auxiliary: Option<crate::training::pretraining::AuxiliaryHeads>,
     pub encoder: Encoder,
+    pub(crate) classifier_norm: Option<LayerNorm>,
     pub(crate) classifier: Option<Linear>,
     pub(crate) prototypes: Option<PrototypeHead>,
     pub(crate) multihead: Option<MultiHead>,
@@ -268,7 +309,14 @@ impl AudioNet {
         Ok(Self {
             #[cfg(feature = "training")]
             auxiliary: None,
-            encoder: Encoder::new(id, input[0], classes, device),
+            encoder: Encoder::new(id, input, classes, device),
+            classifier_norm: (labels && matches!(id, ModelId::AstTiny | ModelId::AstBase)).then(
+                || {
+                    LayerNormConfig::new(dim)
+                        .with_epsilon(ast::LAYER_NORM_EPS)
+                        .init(device)
+                },
+            ),
             multihead: (labels && id == ModelId::EfficientNetV2S)
                 .then(|| MultiHead::new(classes, device)),
             classifier: (labels && prototypes == 0 && id != ModelId::EfficientNetV2S)
@@ -297,15 +345,16 @@ impl AudioNet {
                 .pyramid(input);
             return Output::Dense(head.forward(pyramid));
         }
-        let spatial = self.encoder.spatial(input);
         if let Some(head) = &self.prototypes {
-            return Output::Logits(head.forward(spatial));
+            return Output::Logits(head.forward(self.encoder.spatial(input)));
         }
+        let (spatial, mut embedding) = self.encoder.encode(input);
         if let Some(head) = &self.multihead {
-            let embedding = self.encoder.pool(spatial.clone());
             return Output::Logits(head.forward(spatial, embedding));
         }
-        let embedding = self.encoder.pool(spatial);
+        if let Some(norm) = &self.classifier_norm {
+            embedding = norm.forward(embedding);
+        }
         match &self.classifier {
             Some(head) => Output::Logits(head.forward(embedding)),
             None => Output::Embeddings(embedding),

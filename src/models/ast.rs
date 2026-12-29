@@ -1,0 +1,270 @@
+//! [Audio Spectrogram Transformer](https://arxiv.org/abs/2104.01778).
+//!
+//! The [original model](https://github.com/YuanGongND/ast/blob/master/src/models/ast_models.py)
+//! uses overlapping patches and two learned tokens. The [AudioSet checkpoint](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593/blob/main/config.json)
+//! sets every LayerNorm epsilon to 1e-12 and uses no dropout.
+//! Return the [HF pooler output](https://github.com/huggingface/transformers/blob/main/src/transformers/models/audio_spectrogram_transformer/modeling_audio_spectrogram_transformer.py)
+//! before the classifier's separate normalization.
+
+use burn::{
+    module::{Module, Param},
+    nn::{
+        Initializer, LayerNorm, LayerNormConfig, Linear,
+        conv::{Conv2d, Conv2dConfig},
+    },
+    tensor::{Device, Tensor, activation::gelu, module::attention},
+};
+
+/// Square patch size in spectrogram bins and frames.
+pub const PATCH: usize = 16;
+/// Step between adjacent patches along both axes.
+pub const STRIDE: usize = 10;
+/// Number of transformer blocks in both variants.
+pub const DEPTH: usize = 12;
+/// Layer normalization epsilon used by the converted checkpoint.
+pub const LAYER_NORM_EPS: f64 = 1e-12;
+const HEAD_DIM: usize = 64;
+const INIT: Initializer = Initializer::Normal {
+    mean: 0.,
+    std: 0.02,
+};
+
+/// Number of complete patches along one spectrogram axis.
+pub const fn patch_count(size: usize) -> usize {
+    if size < PATCH {
+        0
+    } else {
+        (size - PATCH) / STRIDE + 1
+    }
+}
+
+/// [DeiT](https://github.com/facebookresearch/deit/blob/main/models.py) widths with 64 channels per attention head.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Variant {
+    Tiny,
+    Base,
+}
+
+impl Variant {
+    /// Width of each token and the pooled embedding.
+    pub const fn channels(self) -> usize {
+        match self {
+            Self::Tiny => 192,
+            Self::Base => 768,
+        }
+    }
+}
+
+fn norm(width: usize, device: &Device) -> LayerNorm {
+    LayerNormConfig::new(width)
+        .with_epsilon(LAYER_NORM_EPS)
+        .init(device)
+}
+
+#[derive(Module, Debug)]
+struct Block {
+    norm1: LayerNorm,
+    qkv: Linear,
+    projection: Linear,
+    norm2: LayerNorm,
+    fc1: Linear,
+    fc2: Linear,
+}
+
+impl Block {
+    fn new(width: usize, device: &Device) -> Self {
+        let linear = |input, output| Linear {
+            weight: INIT.init([input, output], device),
+            bias: Some(Initializer::Zeros.init([output], device)),
+        };
+        Self {
+            norm1: norm(width, device),
+            qkv: linear(width, 3 * width),
+            projection: linear(width, width),
+            norm2: norm(width, device),
+            fc1: linear(width, 4 * width),
+            fc2: linear(4 * width, width),
+        }
+    }
+
+    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+        let [batch, tokens, width] = x.dims();
+        let qkv = self.qkv.forward(self.norm1.forward(x.clone()));
+        let heads = |i| {
+            qkv.clone()
+                .slice_dim(2, i * width..(i + 1) * width)
+                .reshape([batch, tokens, width / HEAD_DIM, HEAD_DIM])
+                .swap_dims(1, 2)
+        };
+        // Native scaled dot-product attention avoids a full token-by-token
+        // score tensor on backends with a fused kernel.
+        let context = attention(
+            heads(0),
+            heads(1),
+            heads(2),
+            None,
+            None,
+            None,
+            Default::default(),
+        )
+        .swap_dims(1, 2)
+        .reshape([batch, tokens, width]);
+        let x = x + self.projection.forward(context);
+        let hidden = gelu(self.fc1.forward(self.norm2.forward(x.clone())));
+        x + self.fc2.forward(hidden)
+    }
+}
+
+/// Transformer over unpadded frequency-major spectrogram patches.
+#[derive(Module, Debug)]
+pub struct Ast {
+    patch: Conv2d,
+    cls_token: Param<Tensor<3>>,
+    distillation_token: Param<Tensor<3>>,
+    position_embeddings: Param<Tensor<3>>,
+    blocks: Vec<Block>,
+    norm: LayerNorm,
+}
+
+impl Ast {
+    /// Create an encoder for a fixed spectrogram grid. The 128 × 1024 preset
+    /// gives 12 × 101 patches plus the class and distillation tokens.
+    pub fn new(variant: Variant, bins: usize, frames: usize, device: &Device) -> Self {
+        assert!(
+            bins >= PATCH && frames >= PATCH,
+            "AST needs at least one patch"
+        );
+        let tokens = 2 + patch_count(bins) * patch_count(frames);
+        let width = variant.channels();
+        let mut patch = Conv2dConfig::new([1, width], [PATCH; 2])
+            .with_stride([STRIDE; 2])
+            .with_initializer(INIT)
+            .init(device);
+        patch.bias = Some(Initializer::Zeros.init([width], device));
+        Self {
+            patch,
+            cls_token: INIT.init([1, 1, width], device),
+            distillation_token: INIT.init([1, 1, width], device),
+            position_embeddings: INIT.init([1, tokens, width], device),
+            blocks: (0..DEPTH).map(|_| Block::new(width, device)).collect(),
+            norm: norm(width, device),
+        }
+    }
+
+    #[cfg(feature = "training")]
+    pub(super) fn freeze_first(&mut self, count: usize) {
+        super::tuning::freeze(&mut self.patch);
+        super::tuning::freeze(&mut self.cls_token);
+        super::tuning::freeze(&mut self.distillation_token);
+        super::tuning::freeze(&mut self.position_embeddings);
+        super::tuning::freeze_first(&mut self.blocks, count);
+    }
+
+    /// Map `[batch, 1, frequency, time]` to normalized spatial tokens and the
+    /// mean of the two special tokens, with shapes `[B, C, F, T]` and `[B, C]`.
+    pub fn encode(&self, x: Tensor<4>) -> (Tensor<4>, Tensor<2>) {
+        let grid = self.patch.forward(x);
+        let [batch, width, rows, columns] = grid.dims();
+        let size = [batch, 1, width];
+        let mut tokens = Tensor::cat(
+            vec![
+                self.cls_token.val().expand(size),
+                self.distillation_token.val().expand(size),
+                grid.flatten(2, 3).transpose(),
+            ],
+            1,
+        ) + self.position_embeddings.val();
+        for block in &self.blocks {
+            tokens = block.forward(tokens);
+        }
+        let tokens = self.norm.forward(tokens);
+        let pooled = tokens.clone().slice_dim(1, 0..2).mean_dim(1).squeeze_dim(1);
+        let spatial = tokens
+            .slice_dim(1, 2..)
+            .transpose()
+            .reshape([batch, width, rows, columns]);
+        (spatial, pooled)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use burn::tensor::Distribution;
+
+    #[test]
+    fn two_special_tokens_precede_frequency_major_patches() {
+        let device = Device::flex();
+        let mut model = Ast::new(Variant::Tiny, 26, 36, &device);
+        // Isolate token layout and pooling from attention.
+        model.blocks.clear();
+        let input = Tensor::random([2, 1, 26, 36], Distribution::Default, &device);
+        let (grid, pooled) = model.encode(input.clone());
+        assert_eq!(grid.dims(), [2, 192, 2, 3]);
+        assert_eq!(pooled.dims(), [2, 192]);
+        let normalize = |token, index| {
+            let position = model
+                .position_embeddings
+                .val()
+                .slice_dim(1, index..index + 1);
+            model.norm.forward(token + position).squeeze_dim::<2>(1)
+        };
+        let cls = normalize(model.cls_token.val(), 0);
+        let dist = normalize(model.distillation_token.val(), 1);
+        assert!(
+            (pooled - (cls + dist) * 0.5)
+                .abs()
+                .max()
+                .into_scalar::<f32>()
+                < 1e-5
+        );
+
+        // Row 1, column 0 follows both special tokens and all three patches of row 0.
+        let at_patch = |x: Tensor<4>| x.slice_dim(2, 1..2).slice_dim(3, 0..1).reshape([2, 1, 192]);
+        let expected = normalize(at_patch(model.patch.forward(input)), 5);
+        let actual = at_patch(grid).squeeze_dim::<2>(1);
+        assert!((actual - expected).abs().max().into_scalar::<f32>() < 1e-5);
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn pooled_gradients_reach_patches_tokens_and_both_ends_of_the_stack() {
+        use burn::optim::GradientsParams;
+
+        fn check<const D: usize>(grads: &GradientsParams, param: &Param<Tensor<D>>) {
+            let grad = grads.get::<D>(param.id).unwrap();
+            let magnitude = grad.abs().sum().into_scalar::<f32>();
+            assert!(magnitude.is_finite() && magnitude > 0.);
+        }
+
+        let device = Device::flex().autodiff();
+        let mut model = Ast::new(Variant::Tiny, 16, 26, &device);
+        let input = Tensor::random([2, 1, 16, 26], Distribution::Default, &device);
+        let (_, pooled) = model.encode(input);
+        let loss = pooled.slice_dim(1, 0..4).square().mean();
+        let grads = GradientsParams::from_grads(loss.backward(), &model);
+        check(&grads, &model.patch.weight);
+        check(&grads, &model.cls_token);
+        check(&grads, &model.distillation_token);
+        check(&grads, &model.position_embeddings);
+        check(&grads, &model.blocks[0].qkv.weight);
+        check(&grads, &model.blocks[DEPTH - 1].qkv.weight);
+        model.freeze_first(DEPTH - 1);
+        assert!(!model.patch.weight.val().is_require_grad());
+        assert!(!model.position_embeddings.val().is_require_grad());
+        assert!(!model.blocks[DEPTH - 2].qkv.weight.val().is_require_grad());
+        assert!(model.blocks[DEPTH - 1].qkv.weight.val().is_require_grad());
+    }
+
+    #[test]
+    #[ignore = "runs the full 1214-token base encoder"]
+    fn full_base_spectrogram() {
+        let device = Device::flex();
+        let model = Ast::new(Variant::Base, 128, 1024, &device);
+        assert_eq!(model.position_embeddings.dims(), [1, 1214, 768]);
+        let (grid, pooled) = model.encode(Tensor::zeros([1, 1, 128, 1024], &device));
+        assert_eq!(grid.dims(), [1, 768, 12, 101]);
+        assert_eq!(pooled.dims(), [1, 768]);
+        assert!(pooled.abs().max().into_scalar::<f32>().is_finite());
+    }
+}

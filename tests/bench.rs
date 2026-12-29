@@ -143,6 +143,8 @@ fn training_runs_real_updates_and_compares_training_data_only() -> Result<()> {
         "1",
         "--workers",
         "1",
+        "--prefetch",
+        "3",
         "--warmup",
         "1",
         "--runs",
@@ -154,6 +156,7 @@ fn training_runs_real_updates_and_compares_training_data_only() -> Result<()> {
     ]);
     let base = report(&p, "train.json");
     let row = &base["rows"][0];
+    assert_eq!(row["case"]["prefetch"], 3);
     let timing = &row["measurement"]["train"];
     assert_eq!(timing["windows_per_epoch"], 4);
     assert_eq!(timing["optimizer_steps_per_epoch"], 1);

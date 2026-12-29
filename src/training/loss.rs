@@ -29,8 +29,7 @@ pub(super) fn loss(
     // Attention heads each need their own supervision. Fuse the logits once
     // for the teacher and deployment, while keeping each branch in the graph.
     let (output, branches) = if let Some(head) = &net.multihead {
-        let spatial = net.encoder.spatial(batch.input);
-        let embedding = net.encoder.pool(spatial.clone());
+        let (spatial, embedding) = net.encoder.encode(batch.input);
         let parts = head.branches(spatial, embedding);
         let logits = crate::models::efficientnet_v2::MultiHead::combine(parts.clone());
         (Output::Logits(logits), Some(parts))

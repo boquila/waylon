@@ -113,11 +113,17 @@ class Lite:
             raise ValueError(f"missing TFLite convolution {c.name}")
         op = self.op(index, Op.DEPTHWISE_CONV_2D if c.depthwise else Op.CONV_2D)
         options = tf.DepthwiseConv2DOptions() if c.depthwise else tf.Conv2DOptions()
-        options.Init(op.BuiltinOptions().Bytes, op.BuiltinOptions().Pos)
+        attributes = op.BuiltinOptions()
+        if attributes is None:
+            raise ValueError(f"missing convolution attributes for {c.name}")
+        options.Init(attributes.Bytes, attributes.Pos)
         valid = c.path in ("pool_mix", "top") or (c.depthwise and c.stride == 2)
         if (
-            f"/{c.name}/" not in self.graph.Tensors(op.Outputs(0)).Name().decode()
+            f"/{c.name}/".encode()
+            not in (self.graph.Tensors(op.Outputs(0)).Name() or b"")
             or (options.StrideH(), options.StrideW()) != (c.stride, c.stride)
+            or (options.DilationHFactor(), options.DilationWFactor()) != (1, 1)
+            or (c.depthwise and options.DepthMultiplier() != 1)
             or options.Padding() != (tf.Padding.VALID if valid else tf.Padding.SAME)
             or options.FusedActivationFunction() != int(c.path in ("stem", "top"))
         ):
@@ -142,9 +148,8 @@ class Lite:
 
     def head(self):
         op = self.op(375, Op.FULLY_CONNECTED)
-        if next(self.kernels, None) is not None or op.Outputs(0) != self.graph.Outputs(
-            0
-        ):
+        output = self.graph.Outputs(0)
+        if next(self.kernels, None) is not None or op.Outputs(0) != output:
             raise ValueError("unexpected TFLite head")
-        classes = self.graph.Tensors(op.Outputs(0)).Shape(1)
+        classes = self.graph.Tensors(output).Shape(1)
         return self.read(op, 1, classes, 1024).T, self.read(op, 2, classes)

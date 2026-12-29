@@ -99,14 +99,7 @@ fn hash_recording(hash: &mut Sha256, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn digest(path: &Path) -> Result<String> {
-    let mut hash = Sha256::new();
-    io::copy(
-        &mut fs::File::open(path).with_context(|| format!("opening {}", path.display()))?,
-        &mut hash,
-    )?;
-    Ok(format!("{:x}", hash.finalize()))
-}
+pub(super) use crate::artifact::digest;
 
 pub(super) fn optimizer(options: &TrainOptions) -> ModuleOptimizer {
     AdamWConfig::new()

@@ -103,6 +103,9 @@ pub(super) fn transfer(
         .collect();
     if let (Some(new), Some(prev)) = (&mut net.classifier, &source.classifier) {
         linear(new, prev, &ids)?;
+        if source.classifier_norm.is_some() {
+            net.classifier_norm = source.classifier_norm;
+        }
     }
     if let (Some(new), Some(prev)) = (&mut net.multihead, &source.multihead) {
         new.transfer_from(prev, &ids)?;

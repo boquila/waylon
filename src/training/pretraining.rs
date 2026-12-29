@@ -57,8 +57,7 @@ impl AuxiliaryHeads {
             .prototypes
             .as_ref()
             .context("missing prototype classifier")?;
-        let spatial = net.encoder.spatial(batch.input);
-        let pooled = net.encoder.pool(spatial.clone());
+        let (spatial, pooled) = net.encoder.encode(batch.input);
         self.head_loss(head, spatial, pooled, batch.labels, &batch.sources, warmup)
     }
 

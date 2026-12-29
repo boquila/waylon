@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Result;
 
+mod ast;
 mod denoise;
 mod dual;
 mod v2;
@@ -55,6 +56,8 @@ pub enum Compression {
     Log,
     /// Natural log of magnitude plus 0.001, with a periodic Hann window.
     LogOffset,
+    /// Kaldi log-mel filterbanks with per-frame pre-emphasis and AST normalization.
+    Kaldi,
     /// Two squared mel projections of the real FFT, compressed by the encoder.
     DualPower,
     /// Power in dB relative to 1, with a floor at -100 dB.
@@ -208,6 +211,7 @@ impl AudioConfig {
         match self.compression {
             Compression::PcenDenoise => self.stft_frames() / 2,
             Compression::DbImage => v2::frames(self),
+            Compression::Kaldi => ast::frames(self),
             _ => self.stft_frames(),
         }
     }
@@ -295,6 +299,9 @@ impl AudioConfig {
 
     /// Validate dimensions and frequency limits before building a transform.
     pub fn validate(&self) -> Result<()> {
+        if self.compression == Compression::Kaldi {
+            ast::validate(self)?;
+        }
         if self.compression == Compression::DualPower {
             dual::validate(self)?;
         }
@@ -389,6 +396,8 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
     };
     let edges: Vec<_> = if config.compression == Compression::DualPower {
         dual::edges(config)
+    } else if config.compression == Compression::Kaldi {
+        ast::edges(config)
     } else {
         (0..rows + 2)
             .map(|i| {
@@ -404,7 +413,10 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
     let frequencies: Vec<_> = (0..=config.n_fft / 2)
         .map(|i| {
             let hz = f64::from(config.sample_rate) * i as f64 / config.n_fft as f64;
-            if config.compression == Compression::DualPower {
+            if matches!(
+                config.compression,
+                Compression::DualPower | Compression::Kaldi
+            ) {
                 f64::from(dual::mel(hz as f32))
             } else if config.scale == FrequencyScale::Mel {
                 config.scale.scale(hz)
@@ -444,10 +456,11 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
         Framing::Same | Framing::Valid => 0,
         Framing::Reflect => (config.n_fft - active) / 2,
     };
-    // Scaled-log and PCEN use a symmetric Hann with unit sum. The remaining
-    // transforms follow the periodic, unnormalized STFT convention.
+    // Scaled-log and PCEN use a symmetric Hann with unit sum. Kaldi keeps
+    // its original amplitude. Other transforms use a periodic Hann.
     let (period, scale) = match config.compression {
         Compression::Log | Compression::Pcen => (active - 1, 2.0 / (active - 1) as f64),
+        Compression::Kaldi => (active - 1, 1.0),
         _ => (active, 1.0),
     };
     for (i, dst) in window[offset..offset + active].iter_mut().enumerate() {
@@ -455,6 +468,9 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
         // Match the single-precision window in the reference transform.
         if config.compression == Compression::DualPower {
             *dst = dual::hann(i, period);
+        } else if config.compression == Compression::Kaldi {
+            let phase = (std::f64::consts::TAU / period as f64) as f32 * i as f32;
+            *dst = 0.5 * (1.0 - phase.cos());
         } else if config.compression == Compression::PcenDenoise {
             let phase = std::f32::consts::TAU * i as f32 / period as f32;
             *dst = 0.5 * (1.0 - phase.cos());
@@ -587,13 +603,20 @@ impl Frontend {
         for t in 0..frames {
             let start = t * config.hop_length;
             let block = &padded[start..start + config.n_fft];
-            for ((x, &sample), &weight) in input.iter_mut().zip(block).zip(&self.primary.window) {
-                *x = sample * weight;
+            if config.compression == Compression::Kaldi {
+                ast::frame(block, &self.primary.window, &mut input);
+            } else {
+                for ((x, &sample), &weight) in input.iter_mut().zip(block).zip(&self.primary.window)
+                {
+                    *x = sample * weight;
+                }
             }
             fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch)?;
             for (dst, bin) in energy.iter_mut().zip(&spectrum) {
                 *dst = match config.compression {
-                    Compression::Decibels | Compression::DbImage => bin.norm_sqr(),
+                    Compression::Decibels | Compression::DbImage | Compression::Kaldi => {
+                        bin.norm_sqr()
+                    }
                     _ => bin.norm_sqr().sqrt(),
                 };
             }
@@ -642,6 +665,9 @@ impl Frontend {
             }
             Compression::DbImage => {
                 result = v2::process(config, result);
+            }
+            Compression::Kaldi => {
+                result = ast::process(config, result);
             }
         }
         ensure!(

@@ -4,6 +4,7 @@
 # ///
 """Translate a local Waylon tensor snapshot into a verified, standalone audio graph."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -21,13 +22,17 @@ from net2d import net2d
 
 
 class Graph:
-    def __init__(self, parameters):
+    def __init__(self, parameters, opset=17):
+        self.opset = opset
         self.nodes = []
         self.initializers = []
         self.params = parameters
         self.used = set()
 
     def op(self, kind, *inputs, outputs=1, **attrs):
+        # Starting at opset 18 all reductions take axes as an input tensor.
+        if self.opset >= 18 and kind.startswith("Reduce") and "axes" in attrs:
+            inputs = (*inputs, self.const(np.asarray(attrs.pop("axes"), np.int64)))
         names = [f"v{len(self.nodes)}_{i}" for i in range(outputs)]
         self.nodes.append(helper.make_node(kind, inputs, names, **attrs))
         return names if outputs > 1 else names[0]
@@ -50,7 +55,7 @@ class Graph:
 def _model(graph, info):
     return helper.make_model(
         graph, producer_name="waylon", producer_version=info["version"],
-        opset_imports=[helper.make_opsetid("", 17)], ir_version=9,
+        opset_imports=[helper.make_opsetid("", info.get("opset", 17))], ir_version=9,
     )
 
 
@@ -59,7 +64,7 @@ def build(info):
     dims = info["shapes"]
     batch = "batch" if info["dynamic_batch"] else info["batch"]
     waveform = helper.make_tensor_value_info("waveform", TensorProto.FLOAT, [batch, info["samples"]])
-    g = Graph(load_file("weights.safetensors"))
+    g = Graph(load_file("weights.safetensors"), info.get("opset", 17))
     x = frontend(g, "waveform", spec, info)
     arch = spec["architecture"]
     if arch == "efficientnet-v2-s":
@@ -70,6 +75,9 @@ def build(info):
         spatial, embedding, raw = efficientnet_dual(g, x, spec)
     elif arch.startswith("efficientnet-"):
         spatial, embedding, raw = efficientnet(g, x, spec)
+    elif arch in ("ast-tiny", "ast-base"):
+        from transformer import ast
+        spatial, embedding, raw = ast(g, x, spec)
     elif arch == "cnn6":
         spatial, embedding, raw = cnn6(g, x)
     elif arch == "mobilenet-v1":
@@ -116,6 +124,31 @@ def build(info):
     helper.set_model_props(model, {"waylon.spec": json.dumps(spec, ensure_ascii=False)})
     onnx.checker.check_model(model, full_check=True)
     onnx.save(model, "model.onnx")
+
+
+def export(info):
+    build(info)
+    if info.get("simplify"):
+        # Basic optimizations preserve standard operators. Avoid provider-
+        # specific fusions so a CPU export remains usable on other backends.
+        options = ort.SessionOptions()
+        options.intra_op_num_threads = 2
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        options.optimized_model_filepath = "portable.onnx"
+        ort.InferenceSession("model.onnx", options, providers=["CPUExecutionProvider"])
+        model = onnx.load("portable.onnx")
+        if any(node.domain not in ("", "ai.onnx") for node in model.graph.node):
+            raise ValueError("optimization introduced a provider-specific operator")
+        onnx.checker.check_model(model, full_check=True)
+        Path("portable.onnx").replace("model.onnx")
+
+
+def digest():
+    hasher = hashlib.sha256()
+    with open("model.onnx", "rb") as graph:
+        for block in iter(lambda: graph.read(1024 * 1024), b""):
+            hasher.update(block)
+    return hasher.digest()
 
 
 def _peak_fixture(info):
@@ -203,13 +236,24 @@ def verify(info):
         _stage_detections("probe", info, fixture, observed)
     if info["dynamic_batch"]:
         test = np.repeat(x[:1], 2 if len(x) == 1 else 1, axis=0)
-        again = session.run(["embedding"], {"waveform": test})[0]
-        if len(again) != len(test):
-            raise ValueError("dynamic batch test failed")
+        again = session.run(None, {"waveform": test})
+        for output, actual, previous in zip(session.get_outputs(), again, outputs, strict=True):
+            if actual.shape != (len(test), *previous.shape[1:]) or not np.isfinite(actual).all():
+                raise ValueError(f"dynamic batch test failed for {output.name}")
+            # Decoded coordinates are matched independently above. Peak order
+            # can change for exact ties when an execution kernel changes.
+            if output.name in ("spectrogram", "embedding", "spatial_embedding", "dense", "label", "scores"):
+                expected = np.repeat(previous[:1], len(test), axis=0)
+                np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=1e-3, err_msg=output.name)
     Path("errors.json").write_text(json.dumps(errors), encoding="utf-8")
 
 
 if __name__ == "__main__":
     settings = json.loads(Path("export.json").read_text(encoding="utf-8"))
-    build(settings)
+    export(settings)
+    if settings.get("reproducible"):
+        expected = digest()
+        export(settings)
+        if expected != digest():
+            raise ValueError("repeated export did not produce identical graph bytes")
     verify(settings)

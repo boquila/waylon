@@ -9,6 +9,7 @@ normalization into its convolution kernels. See https://zenodo.org/records/15050
 """
 
 import json
+import struct
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -74,6 +75,8 @@ class Keras:
             if isinstance(item, h5py.Dataset):
                 self.params[name] = item
 
+        if not isinstance(model.get("model_weights", getlink=True), h5py.HardLink):
+            raise TypeError("expected inline model_weights")
         model["model_weights"].visititems(visit)
         if "model_config" in model.attrs:
             layers = json.loads(model.attrs["model_config"])["config"]["layers"]
@@ -91,6 +94,14 @@ class Keras:
                     and layer["config"]["epsilon"] != 0.001
                 ):
                     raise ValueError("expected batch normalization epsilon 0.001")
+            for c in convolutions():
+                layer = config[c.name]
+                if (
+                    layer["strides"] != [c.stride, c.stride]
+                    or layer["use_bias"] != c.bias
+                    or layer["dilation_rate"] != [1, 1]
+                ):
+                    raise ValueError(f"unsupported convolution {c.name}")
 
     def get(self, layer, field, *shape):
         key = f"{layer}/{layer}/{field}:0"
@@ -189,5 +200,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, IndexError, TypeError) as err:
+    except (OSError, ValueError, KeyError, IndexError, TypeError, struct.error) as err:
         raise SystemExit(f"Dual-band conversion failed. {err}") from err

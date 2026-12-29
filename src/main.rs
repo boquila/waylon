@@ -76,18 +76,11 @@ enum Command {
         model: PathBuf,
         #[arg(long, default_value="onnx", value_parser=["onnx"])]
         format: String,
-        /// Defaults to the model path with an .onnx extension.
+        /// Defaults to the model path with an .onnx extension. A missing suffix is added.
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Use an existing Python environment instead of uv.
-        #[arg(long)]
-        python: Option<PathBuf>,
-        #[arg(long, default_value_t = 1)]
-        batch: usize,
-        #[arg(long)]
-        dynamic_batch: bool,
-        #[arg(long)]
-        force: bool,
+        #[command(flatten)]
+        options: waylon::OnnxExportOptions,
         #[arg(long)]
         json: bool,
     },
@@ -111,6 +104,9 @@ enum Command {
         /// Defaults to <architecture>.bpk. Never replaces existing weights.
         #[arg(long)]
         output: Option<PathBuf>,
+        /// Print the artifact path, size and digest as JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// Read the model's task, frontend and class table without running inference.
     Info {
@@ -143,23 +139,14 @@ fn run(cmd: Command) -> Result<()> {
             model,
             format: _,
             output,
-            python,
-            batch,
-            dynamic_batch,
-            force,
+            options,
             json,
         } => {
-            let output = output.unwrap_or_else(|| model.with_extension("onnx"));
-            let report = waylon::export_onnx(
-                &model,
-                output,
-                waylon::OnnxExportOptions {
-                    python,
-                    batch,
-                    dynamic_batch,
-                    force,
-                },
-            )?;
+            let mut output = output.unwrap_or_else(|| model.with_extension("onnx"));
+            if output.extension().is_none() {
+                output.set_extension("onnx");
+            }
+            let report = waylon::export_onnx(&model, output, options)?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -186,16 +173,23 @@ fn run(cmd: Command) -> Result<()> {
             state,
             metadata,
             output,
+            json,
         } => {
             let metadata = metadata.unwrap_or_else(|| state.with_extension("json"));
             let output = output.unwrap_or_else(|| architecture.artifact_filename().into());
             let result = waylon::pack_weights_to(architecture, state, metadata, output)?;
-            println!(
-                "Packed {} {} tensors into {}",
-                result.tensors,
-                architecture,
-                result.output.display()
-            );
+            if json {
+                println!("{}", serde_json::to_string_pretty(&result)?);
+            } else {
+                println!(
+                    "Packed {} {} tensors into {} ({} bytes, SHA-256 {})",
+                    result.tensors,
+                    architecture,
+                    result.output.display(),
+                    result.bytes,
+                    result.sha256,
+                );
+            }
         }
         Command::Info { model, json } => {
             let spec = ModelSpec::from_burnpack(&model)?;

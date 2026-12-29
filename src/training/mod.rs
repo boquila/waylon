@@ -222,6 +222,41 @@ impl TrainOptions {
     }
 }
 
+/// Loader and output settings that may change without resetting the optimizer.
+/// Unspecified values keep the run's saved configuration.
+#[derive(Clone, Copy, Debug, Default, clap::Args)]
+pub struct RuntimeOverrides {
+    /// Number of CPU preprocessing threads.
+    #[arg(long)]
+    pub workers: Option<usize>,
+    /// CPU batches to prepare ahead of training. Use 0 to disable (default 2).
+    #[arg(long)]
+    pub prefetch: Option<usize>,
+    /// Maximum mono PCM cache in MiB. Long overflow recordings use temporary storage.
+    #[arg(long)]
+    pub cache_mb: Option<usize>,
+    /// Skip validation and select by training loss.
+    #[arg(long)]
+    pub no_val: bool,
+    /// Keep training checkpoints without deployment artifacts.
+    #[arg(long)]
+    pub no_export: bool,
+    /// Save a resumable checkpoint every N epochs, plus improvements and final.
+    #[arg(long)]
+    pub save_period: Option<usize>,
+}
+
+impl RuntimeOverrides {
+    pub fn apply(self, options: &mut TrainOptions) {
+        options.workers = self.workers.unwrap_or(options.workers);
+        options.prefetch = self.prefetch.unwrap_or(options.prefetch);
+        options.cache_mb = self.cache_mb.unwrap_or(options.cache_mb);
+        options.validation_enabled &= !self.no_val;
+        options.export_artifacts &= !self.no_export;
+        options.checkpoint_interval = self.save_period.unwrap_or(options.checkpoint_interval);
+    }
+}
+
 /// A scratch run, warm start, or resume. New runs get their own directory.
 #[derive(Clone, Debug)]
 pub struct TrainingRequest {
@@ -233,6 +268,8 @@ pub struct TrainingRequest {
     pub dry_run: bool,
     /// Optional total epoch count to extend a resumed run.
     pub resume_epochs: Option<usize>,
+    /// Runtime adjustments applied to the saved settings on resume.
+    pub resume_overrides: RuntimeOverrides,
 }
 
 impl TrainingRequest {
@@ -245,6 +282,7 @@ impl TrainingRequest {
             name: "train".into(),
             dry_run: false,
             resume_epochs: None,
+            resume_overrides: RuntimeOverrides::default(),
         }
     }
 
@@ -257,6 +295,7 @@ impl TrainingRequest {
             name: "train".into(),
             dry_run: false,
             resume_epochs: None,
+            resume_overrides: RuntimeOverrides::default(),
         }
     }
 }

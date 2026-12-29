@@ -53,10 +53,24 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
             "--json",
         ];
         let mut command = args.to_vec();
+        let opset = match task {
+            "classify" => "17",
+            "embeddings" => "18",
+            _ => "19",
+        };
+        command.extend(["--opset", opset]);
+        if task == "tag" {
+            command.push("--simplify");
+        }
+        if task == "classify" {
+            command.push("--reproducible");
+        }
         if task != "classify" {
             command.push("--dynamic-batch");
         }
         let result: serde_json::Value = serde_json::from_str(&p.run(&command))?;
+        assert_eq!(result["opset"], opset.parse::<u32>()?);
+        assert_eq!(result["sha256"].as_str().unwrap().len(), 64);
         let errors = &result["max_absolute_errors"];
         assert!(errors["embedding"].is_number() && errors["spectrogram"].is_number());
         assert_eq!(errors["dense"].is_number(), task == "detect");
@@ -73,11 +87,35 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
         let output = p.path().join("out/audio.onnx");
         let original = fs::read(&output)?;
         assert!(!original.is_empty());
+        assert_eq!(result["bytes"], original.len());
         assert!(!p.invoke(&args).status.success());
         let fail = p.invoke(&[&args[..], &["--force", "--python", "./missing-python"]].concat());
         assert!(!fail.status.success());
         assert_eq!(original, fs::read(output)?);
         assert_eq!(fs::read_dir(p.path().join("out"))?.count(), 1);
+        if task == "classify" {
+            let result: serde_json::Value = serde_json::from_str(&p.run(&[
+                "export",
+                "--model",
+                "runs/train/exports/last.bpk",
+                "--keep-intermediate",
+                "--batch",
+                "2",
+                "--output",
+                "out/repeated",
+                "--json",
+            ]))?;
+            assert_eq!(fs::read(p.path().join("out/repeated.onnx"))?, original);
+            let dir = p.path().join(result["intermediate"].as_str().unwrap());
+            for name in [
+                "weights.safetensors",
+                "export.json",
+                "waveform.f32",
+                "errors.json",
+            ] {
+                assert!(dir.join(name).is_file());
+            }
+        }
     }
     Ok(())
 }
@@ -91,6 +129,7 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
     for id in [
         ModelId::Cnn6,
         ModelId::MobileNetV1,
+        ModelId::AstTiny,
         ModelId::EfficientNetB0,
         ModelId::EfficientNetB3,
         ModelId::EfficientNetV2S,
@@ -122,6 +161,11 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
             output,
             OnnxExportOptions {
                 dynamic_batch: true,
+                opset: if matches!(id, ModelId::AstTiny | ModelId::EfficientNetDual) {
+                    19
+                } else {
+                    17
+                },
                 ..Default::default()
             },
         )?;

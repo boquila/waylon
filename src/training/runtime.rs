@@ -1,7 +1,8 @@
 //! High-level train, resume, validation and checkpoint export entry points.
 
 pub use super::{
-    BackboneTuning, TrainOptions, TrainingInitialization, TrainingRequest, ValidationSummary,
+    BackboneTuning, RuntimeOverrides, TrainOptions, TrainingInitialization, TrainingRequest,
+    ValidationSummary,
 };
 use super::{
     checkpoint::{self, Epoch, State},
@@ -110,6 +111,12 @@ fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Ru
         "training dataset changed since this checkpoint"
     );
     let last_epoch = state.history.len();
+    if state.options.validation_enabled && request.resume_overrides.no_val {
+        // The previous AP or accuracy cannot be compared to negative loss.
+        // The first completed epoch establishes a new selection baseline.
+        state.best_epoch = 0;
+    }
+    request.resume_overrides.apply(&mut state.options);
     if let Some(total) = request.resume_epochs {
         ensure!(
             !state.options.cosine || total == state.options.epochs,
@@ -117,6 +124,7 @@ fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Ru
         );
         state.options.epochs = total;
     }
+    state.options.validate(state.spec.task)?;
     ensure!(
         state.options.epochs > last_epoch,
         "already completed {last_epoch} epochs. Supply a larger --epochs total to extend a constant-rate run"
