@@ -347,12 +347,14 @@ impl TrainArgs {
             } else {
                 let init = if let Some(id) = self.architecture {
                     TrainingInitialization::Scratch(id)
+                } else if let Some(id) = self.pretrained {
+                    ensure!(
+                        id.has_pretrained_weights(),
+                        "no download for {id}. Run 'waylon models --pretrained' for downloads"
+                    );
+                    TrainingInitialization::Preset(id)
                 } else {
-                    let weights = crate::Weights {
-                        model: self.model,
-                        pretrained: self.pretrained,
-                    };
-                    TrainingInitialization::Pretrained(weights.resolve(!self.quiet && !self.json)?)
+                    TrainingInitialization::Pretrained(self.model.context("missing --model")?)
                 };
                 TrainingRequest::new(init, self.data.context("missing --data")?)
             };

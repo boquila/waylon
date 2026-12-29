@@ -41,17 +41,18 @@ pub(super) fn begin(
         architecture: Option<ModelId>,
         #[serde(skip_serializing_if = "Option::is_none")]
         model: Option<&'a Path>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        pretrained: Option<ModelId>,
         data: &'a Path,
         #[serde(serialize_with = "serde_yaml::with::singleton_map_recursive::serialize")]
         training: &'a super::TrainOptions,
         spec: &'a ModelSpec,
     }
     let config = Settings {
-        architecture: state
-            .pretrained
-            .is_none()
+        architecture: (state.pretrained.is_none() && state.preset.is_none())
             .then_some(state.spec.architecture),
         model: state.pretrained.as_deref(),
+        pretrained: state.preset,
         data: &state.data,
         training: &state.options,
         spec: &state.spec,

@@ -258,6 +258,7 @@ fn initialize(
         );
     }
     let mut pretrained = None;
+    let mut preset = None;
     let (mut spec, source) = match &request.initialization {
         TrainingInitialization::Scratch(id) => {
             ensure!(
@@ -278,14 +279,19 @@ fn initialize(
             (spec, None)
         }
         TrainingInitialization::Pretrained(_) | TrainingInitialization::Preset(_) => {
-            if matches!(request.initialization, TrainingInitialization::Preset(_)) {
+            if let TrainingInitialization::Preset(id) = request.initialization {
+                preset = Some(id);
                 notify(TrainingEvent::Notice {
                     message: "Loading pretrained weights (downloaded on first use)…",
                 })?;
             }
             let path = request.initialization.pretrained_path()?;
             let (old, net) = artifact::load(&path, device)?;
-            pretrained = Some(fs::canonicalize(path)?);
+            if let Some(id) = preset {
+                ensure!(old.architecture == id, "cached weights do not match {id}");
+            } else {
+                pretrained = Some(fs::canonicalize(path)?);
+            }
             if dataset.audio.as_ref().is_some_and(|cfg| cfg != &old.audio) {
                 notify(TrainingEvent::Notice {
                     message: "Using the pretrained model's audio configuration in place of the dataset settings.",
@@ -338,6 +344,7 @@ fn initialize(
     let state = State {
         source_classes: dataset.train.len(),
         pretrained,
+        preset,
         spec,
         dataset_fingerprint: if probe {
             String::new()

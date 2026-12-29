@@ -555,8 +555,8 @@ fn last_and_best_have_independent_payloads() -> Result<()> {
 }
 
 #[test]
-fn config_defers_pretrained_download_until_the_dataset_is_ready() -> Result<()> {
-    let dir = tempfile::tempdir()?;
+fn pretrained_download_waits_for_local_inputs() -> Result<()> {
+    let dir = Project::demo("tag");
     let config = dir.path().join("model.yaml");
     fs::write(&config, "pretrained: efficientnet-dual\ndata: missing\n")?;
     let request = TrainingRequest::from_config(&config)?;
@@ -565,16 +565,25 @@ fn config_defers_pretrained_download_until_the_dataset_is_ready() -> Result<()> 
         TrainingInitialization::Preset(ModelId::EfficientNetDual)
     ));
     let cache = dir.path().join("cache");
-    for extra in [&[][..], &["--batch", "-1"][..]] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .args(["train", "--config"])
-            .arg(&config)
-            .args(extra)
-            .env("WAYLON_CACHE", &cache)
-            .env("WAYLON_PYTHON", "absent")
-            .output()?;
-        assert_eq!(output.status.code(), Some(1));
-        assert!(!cache.exists());
+    let preset = ["--pretrained", "mn04", "--data", "demo"];
+    for (source, args) in [
+        (&[][..], ["--config", "model.yaml"]),
+        (&preset, ["--teacher", "missing.bpk"]),
+        (&preset, ["--background", "missing.wav"]),
+    ] {
+        for extra in [&[][..], &["--batch", "-1"][..]] {
+            let output = std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
+                .current_dir(dir.path())
+                .arg("train")
+                .args(source)
+                .args(args)
+                .args(extra)
+                .env("WAYLON_CACHE", &cache)
+                .env("WAYLON_PYTHON", "absent")
+                .output()?;
+            assert_eq!(output.status.code(), Some(1), "{args:?} {extra:?}");
+            assert!(!cache.exists(), "{args:?} {extra:?}");
+        }
     }
     Ok(())
 }

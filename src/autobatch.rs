@@ -145,15 +145,23 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
     } else {
         dataset.task
     };
+    // Validate before resolving a download. --batch -1 replaces any batch
+    // size from a config, so use the smallest possible probe.
+    let minimum = request.options.minimum_batch_size(task);
+    let mut options = request.options.clone();
+    options.batch_size = minimum;
+    options.validate_dataset(&dataset)?;
+    if let Some(path) = &options.background {
+        crate::require_input(path, "background recording")?;
+    }
+    let teacher = options
+        .teacher
+        .as_ref()
+        .map(ModelSpec::from_burnpack)
+        .transpose()?;
     let mut initialization = request.initialization.clone();
     let (id, config) = match &request.initialization {
         TrainingInitialization::Scratch(id) => {
-            let teacher = request
-                .options
-                .teacher
-                .as_ref()
-                .map(ModelSpec::from_burnpack)
-                .transpose()?;
             let preferred = dataset
                 .audio
                 .as_ref()
@@ -163,6 +171,7 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
         TrainingInitialization::Pretrained(_) | TrainingInitialization::Preset(_) => {
             let path = request.initialization.pretrained_path()?;
             let spec = ModelSpec::from_burnpack(&path)?;
+            // Only probes reuse the resolved path. The real run retains the preset.
             initialization = TrainingInitialization::Pretrained(path);
             (spec.architecture, spec.audio)
         }
@@ -172,12 +181,6 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
         &config,
         matches!(initialization, TrainingInitialization::Pretrained(_)),
     )?;
-    // Validate with the smallest possible probe, since --batch -1 replaces
-    // any batch size from a config. Pairing examples does not multiply views.
-    let minimum = request.options.minimum_batch_size(task);
-    let mut options = request.options.clone();
-    options.batch_size = minimum;
-    options.validate_dataset(&dataset)?;
     let views = match task {
         ModelTask::Tag => options.bag_size,
         ModelTask::Embeddings => 2,

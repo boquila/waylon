@@ -37,9 +37,12 @@ pub struct Epoch {
 pub(super) struct State {
     pub spec: ModelSpec,
     pub data: PathBuf,
-    /// Original initialization for replay. Resume uses the checkpoint's own weights.
+    /// Local warm start. Older checkpoints also stored resolved cache paths here.
     #[serde(default)]
     pub pretrained: Option<PathBuf>,
+    /// Replay resolves the preset through the current cache. Resume only needs its own weights.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preset: Option<crate::ModelId>,
     pub dataset_fingerprint: String,
     #[serde(default)]
     pub source_classes: usize,
@@ -337,6 +340,12 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
         "unsupported training checkpoint version"
     );
     let state = &manifest.state;
+    if let Some(id) = state.preset {
+        ensure!(
+            state.pretrained.is_none() && id == state.spec.architecture,
+            "inconsistent checkpoint initialization"
+        );
+    }
     ensure!(
         state.options.ema == manifest.ema_sha256.is_some(),
         "inconsistent checkpoint EMA state"
@@ -489,6 +498,53 @@ pub(super) fn load_for_inference(path: &Path, device: &Device) -> Result<(State,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn replay_preserves_presets_and_legacy_local_paths() -> Result<()> {
+        use crate::training::{TrainingInitialization, TrainingRequest, report};
+        use crate::{ModelId, ModelTask};
+
+        let run = tempfile::tempdir()?;
+        let mut manifest = serde_json::json!({
+            "version": VERSION,
+            "state": {
+                "spec": ModelSpec::new(ModelId::Mn04, ModelTask::Tag, vec!["rain".into()]),
+                "preset": "mn04",
+                "data": "demo",
+                "dataset_fingerprint": "",
+                "options": {},
+                "history": [{"epoch": 1, "optimizer_steps": 1, "learning_rate": 0.001,
+                             "loss": 0.5, "fitness": 0.6}],
+                "best_epoch": 1
+            },
+            "model_sha256": "",
+            "optimizer_sha256": ""
+        });
+        let replay = |document: &serde_json::Value| -> Result<TrainingInitialization> {
+            fs::write(
+                run.path().join("manifest.json"),
+                serde_json::to_vec(document)?,
+            )?;
+            let state = read_manifest(run.path())?.state;
+            report::begin(run.path(), None, &state, &Device::flex())?;
+            Ok(TrainingRequest::from_config(run.path().join("args.yaml"))?.initialization)
+        };
+        assert!(matches!(
+            replay(&manifest)?,
+            TrainingInitialization::Preset(ModelId::Mn04)
+        ));
+        manifest["state"]["preset"] = "mn10".into();
+        assert!(replay(&manifest).is_err());
+        manifest["state"]["preset"] = "mn04".into();
+        manifest["state"]["pretrained"] = "original.bpk".into();
+        assert!(replay(&manifest).is_err());
+        manifest["state"].as_object_mut().unwrap().remove("preset");
+        assert!(matches!(
+            replay(&manifest)?,
+            TrainingInitialization::Pretrained(path) if path == run.path().join("original.bpk")
+        ));
+        Ok(())
+    }
 
     #[test]
     fn verified_payload_survives_checkpoint_rotation() -> Result<()> {
