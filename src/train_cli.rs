@@ -350,6 +350,9 @@ pub struct ValArgs {
     /// Defaults to the checkpoint setting or 8 for an inference artifact.
     #[arg(long)]
     batch: Option<usize>,
+    /// Window spacing in seconds, just like predict. Defaults to the model stride.
+    #[arg(long)]
+    stride: Option<f32>,
     /// Dataset split to evaluate.
     #[arg(long, value_enum, default_value = "val")]
     split: Split,
@@ -419,6 +422,7 @@ impl ValArgs {
                 rolling_floor: self.rolling_floor,
                 trim_overlap: self.trim_overlap || defaults.trim_overlap,
                 batch: self.batch.unwrap_or(defaults.batch),
+                stride: self.stride.or(defaults.stride),
                 split: self.split,
             },
         )?;

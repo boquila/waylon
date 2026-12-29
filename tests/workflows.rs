@@ -889,6 +889,15 @@ fn pretraining_counts_held_out_windows_after_resampling() -> Result<()> {
     p.run(&[&train[..], &["--window-size", "0.16", "--name", "short"]].concat());
     let log = fs::read_to_string(p.path().join("runs/short/validation.jsonl"))?;
     assert_eq!(json(log)["metrics"]["pairs"], 2);
+    let overlap = json(p.run(&[
+        "val",
+        "--checkpoint",
+        "runs/short/checkpoints/last",
+        "--stride",
+        "0.08",
+        "--json",
+    ]));
+    assert_eq!(overlap["pairs"], 3);
     fs::write(
         root.join("single.yaml"),
         "task: embeddings\ntrain: train/000.wav\n",

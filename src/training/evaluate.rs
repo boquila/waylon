@@ -113,7 +113,15 @@ pub(super) fn evaluate_with_cache(
         ..Default::default()
     };
     config.cache_mb = config.cache_mb.min(remaining_pcm_mb);
-    let loader = Loader::new(records, predictor.spec(), &config)?;
+    let mut overridden;
+    let spec = if let Some(stride) = options.stride {
+        overridden = predictor.spec().clone();
+        overridden.audio.stride = stride;
+        &overridden
+    } else {
+        predictor.spec()
+    };
+    let loader = Loader::new(records, spec, &config)?;
     ensure!(
         loader.len() >= 2,
         "{} split needs at least two held-out windows for embedding retrieval",

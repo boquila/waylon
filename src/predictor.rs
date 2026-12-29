@@ -1056,6 +1056,7 @@ impl Predictor {
                     }
                     spans.push(Span {
                         recording,
+                        start_sample: window.start_sample,
                         start: window.start_time,
                         end: window.end_time,
                         nyquist: window.source_rate as f32 * 0.5,
@@ -1125,6 +1126,7 @@ impl RecordingOutput {
 #[derive(Clone, Copy)]
 struct Span {
     recording: usize,
+    start_sample: usize,
     start: f32,
     end: f32,
     nyquist: f32,

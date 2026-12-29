@@ -687,6 +687,7 @@ fn train_inner(
             )?;
             let validation = ValidationOptions {
                 batch: options.batch_size,
+                stride: None,
                 confidence: options.val_confidence,
                 median_frames: options.median_frames,
                 iou: options.val_iou,
@@ -832,6 +833,7 @@ pub fn checkpoint_validation_settings(
         task,
         ValidationOptions {
             batch: options.batch_size,
+            stride: None,
             confidence: options.val_confidence,
             median_frames: options.median_frames,
             iou: options.val_iou,

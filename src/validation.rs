@@ -62,6 +62,8 @@ impl Split {
 pub struct ValidationOptions {
     /// Windows per forward pass, including windows from different recordings.
     pub batch: usize,
+    /// Window spacing in seconds. Defaults to the artifact's stride.
+    pub stride: Option<f32>,
     /// Operating point for tagging and detection precision, recall and F1.
     pub confidence: f32,
     /// Odd-width median over stitched frames before scoring temporal events.
@@ -82,6 +84,7 @@ impl Default for ValidationOptions {
         let options = PredictOptions::default();
         Self {
             batch: 1,
+            stride: None,
             confidence: options.confidence,
             median_frames: 1,
             iou: options.iou,
@@ -155,6 +158,7 @@ pub(crate) fn validate_by(
     }
     let windows = WindowOptions {
         batch: options.batch,
+        stride: options.stride,
         max_detections: options.max_detections,
         median_frames: options.median_frames,
         rolling_floor: options.rolling_floor,

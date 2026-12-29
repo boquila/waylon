@@ -65,6 +65,30 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
         fs::read(p.path().join("runs/full/results.csv"))?,
         fs::read(p.path().join("runs/resume/results.csv"))?,
     );
+    let spaced = p.run(&["val", "--checkpoint", last, "--stride", "0.16", "--json"]);
+    assert_eq!(
+        spaced,
+        p.run(&[
+            "val",
+            "--model",
+            "runs/resume/exports/last.bpk",
+            "--data",
+            "demo",
+            "--stride",
+            "0.16",
+            "--median-frames",
+            "3",
+            "--batch",
+            "7",
+            "--json",
+        ])
+    );
+    assert_ne!(spaced, p.run(&["val", "--checkpoint", last, "--json"]));
+    for stride in ["0", "0.17", "NaN"] {
+        let out = p.invoke(&["val", "--checkpoint", last, "--stride", stride]);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("stride"));
+    }
     for (name, budget) in [("cached", "8"), ("online", "0")] {
         let output = p.invoke(&[
             "train",

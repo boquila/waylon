@@ -55,7 +55,8 @@ pub(crate) type ScoreVisitor<'a> = dyn FnMut(usize, f32, f32, &[f32]) -> Result<
 pub(super) struct ScoreStream<'a, 'b> {
     predictor: &'a Predictor,
     overlap: bool,
-    window: f64,
+    window_samples: f64,
+    sample_rate: f64,
     classes: usize,
     visit: &'a mut ScoreVisitor<'b>,
     median: Option<Median>,
@@ -85,7 +86,8 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
         Ok(Self {
             predictor,
             overlap: predictor.window_stride(options)? < cfg.window_samples(),
-            window: cfg.window_samples() as f64 / f64::from(cfg.sample_rate),
+            window_samples: cfg.window_samples() as f64,
+            sample_rate: f64::from(cfg.sample_rate),
             classes: predictor.class_names().len(),
             visit,
             median: (options.median_frames > 1)
@@ -116,10 +118,13 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
         let mut left = span.start;
         if let Some(prev) = self.previous.take() {
             let right = if prev.recording == span.recording {
-                // Both predictions are valid here. Split at equal distance
-                // from the two window centers, even for an unaligned stride.
-                left = ((f64::from(prev.start) + self.window + f64::from(span.start)) * 0.5)
-                    .min(f64::from(prev.end)) as f32;
+                // Derive both cuts and frame edges from absolute samples.
+                // Adding rounded timestamps can create a spurious short
+                // frame where the split coincides with a frame edge.
+                let split =
+                    (prev.start_sample as f64 + self.window_samples + span.start_sample as f64)
+                        / (2. * self.sample_rate);
+                left = (split as f32).min(prev.end);
                 left
             } else {
                 prev.end
@@ -148,8 +153,9 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
             let end = if i + 1 == frames {
                 right
             } else {
-                let t = f64::from(span.start) + self.window * (i + 1) as f64 / frames as f64;
-                (t as f32).min(right)
+                let sample =
+                    span.start_sample as f64 + self.window_samples * (i + 1) as f64 / frames as f64;
+                ((sample / self.sample_rate) as f32).min(right)
             };
             if end > left {
                 if let Some(filter) = &mut self.median {
@@ -235,6 +241,32 @@ mod tests {
     use super::*;
     use crate::{Audio, Device, ModelId, ModelSpec, ModelTask, PredictOptions};
     use burn::{module::Param, tensor::Tensor};
+
+    #[test]
+    fn aligned_overlap_has_no_extra_frames_at_the_cut() -> Result<()> {
+        let device = Device::flex();
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Segment, vec!["a".into()]);
+        spec.audio.window_size = 0.32;
+        spec.audio.stride = 0.16;
+        spec.audio.n_bins = 32;
+        let net = spec.init(&device)?;
+        let model = Predictor::from_parts(spec, net, PredictOptions::default(), device)?;
+        // Four 80 ms frames per window. Every cut lies exactly on a frame
+        // edge, even where 1.2 s cannot be represented exactly in f32.
+        let audio = Audio::new(vec![0.; 32_137], 16_000)?;
+        let options = WindowOptions {
+            batch: 3,
+            median_frames: 3,
+            ..Default::default()
+        };
+        let rows = model.predict_scores(&audio, options)?;
+        assert_eq!(rows.len(), 26);
+        for (i, row) in rows.iter().enumerate() {
+            let edge = |j: usize| (j * 1280).min(audio.samples.len()) as f32 / 16_000.;
+            assert_eq!((row.start_time, row.end_time), (edge(i), edge(i + 1)));
+        }
+        Ok(())
+    }
 
     #[test]
     fn unaligned_windows_form_one_timeline_with_independent_simultaneous_events() -> Result<()> {

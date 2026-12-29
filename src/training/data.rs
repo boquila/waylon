@@ -39,6 +39,50 @@ struct Index {
     start: Option<usize>,
 }
 
+struct Tile<'a> {
+    recording: &'a Recording,
+    start_sample: f64,
+    rate: f64,
+    start_time: f32,
+    end_time: f32,
+    duration: f32,
+}
+
+impl Tile<'_> {
+    fn clip(&self, interval: Interval) -> Option<Interval> {
+        // Check half-open bounds before converting to local time. Subtracting
+        // rounded timestamps can move a touching event into this window.
+        if interval.end_time <= self.start_time || interval.start_time >= self.end_time {
+            return None;
+        }
+        let relative = |time: f32| {
+            if time <= self.start_time {
+                return 0.;
+            }
+            if time >= self.end_time {
+                return self.duration;
+            }
+            let sample = f64::from(time) * self.rate;
+            let nearest = sample.round();
+            // Recover an exact sample index only if it round-trips. For
+            // example, 0.40 - 0.32 in f32 exceeds the 80 ms frame edge.
+            let at = if (nearest / self.rate) as f32 == time {
+                nearest
+            } else {
+                sample
+            };
+            ((at - self.start_sample) / self.rate) as f32
+        };
+        let start_time = relative(interval.start_time);
+        let end_time = relative(interval.end_time);
+        (start_time < end_time).then_some(Interval {
+            start_time,
+            end_time,
+            ..interval
+        })
+    }
+}
+
 pub(super) struct Loader<'a> {
     spec: &'a ModelSpec,
     records: &'a [Recording],
@@ -390,7 +434,7 @@ impl<'a> Loader<'a> {
 
     /// Map a dense training tile to the recording and real source bounds,
     /// including the offset of a partial recording in an AutoBatch probe.
-    fn tile(&self, entry: &Index) -> (&Recording, f32, f32) {
+    fn tile(&self, entry: &Index) -> Tile<'_> {
         let (source, origin) = self
             .spans
             .get(entry.recording)
@@ -399,12 +443,16 @@ impl<'a> Loader<'a> {
         let start = entry.start.expect("tiled target");
         let cfg = &self.spec.audio;
         let samples = (self.storage[entry.recording].len() - start).min(cfg.window_samples());
-        let rate = cfg.sample_rate as f32;
-        (
-            &self.records[source],
-            (origin + start) as f32 / rate,
-            samples as f32 / rate,
-        )
+        let rate = f64::from(cfg.sample_rate);
+        let start_sample = (origin + start) as f64;
+        Tile {
+            recording: &self.records[source],
+            start_sample,
+            rate,
+            start_time: (start_sample / rate) as f32,
+            end_time: ((start_sample + samples as f64) / rate) as f32,
+            duration: (samples as f64 / rate) as f32,
+        }
     }
 
     fn example(&self, index: usize, epoch: usize) -> Result<Example> {
@@ -480,14 +528,12 @@ impl<'a> Loader<'a> {
         let mut events = vec![];
         if self.spec.task == ModelTask::Detect {
             for input in inputs() {
-                let (rec, offset, _) = self.tile(input);
-                for &event in &rec.events {
-                    let start_time = (event.start_time - offset).max(0.);
-                    let end_time = (event.end_time - offset).min(cfg.window_size);
-                    if start_time < end_time {
+                let tile = self.tile(input);
+                for &event in &tile.recording.events {
+                    if let Some(crop) = tile.clip(event.into()) {
                         events.push(Event {
-                            start_time,
-                            end_time,
+                            start_time: crop.start_time,
+                            end_time: crop.end_time,
                             ..event
                         });
                     }
@@ -517,20 +563,12 @@ impl<'a> Loader<'a> {
                 let mut intervals = Vec::new();
                 let mut duration = 0f32;
                 for input in inputs() {
-                    let (rec, offset, length) = self.tile(input);
+                    let tile = self.tile(input);
                     // Raw windows are aligned at time zero. Ignore a padded
                     // frame only when neither waveform contributes real audio.
-                    duration = duration.max(length);
-                    intervals.extend(rec.intervals.iter().filter_map(|&interval| {
-                        let start_time = (interval.start_time - offset).max(0.);
-                        let end_time = (interval.end_time - offset).min(length);
-                        (start_time < end_time)
-                            .then_some(Interval {
-                                start_time,
-                                end_time,
-                                ..interval
-                            })
-                            .and_then(|crop| timing.apply(crop))
+                    duration = duration.max(tile.duration);
+                    intervals.extend(tile.recording.intervals.iter().filter_map(|&interval| {
+                        tile.clip(interval).and_then(|crop| timing.apply(crop))
                     }));
                 }
                 let support = Interval {
@@ -723,6 +761,65 @@ mod tests {
             assert_eq!(example.labels, [1., 1.]);
             assert_eq!(example.features, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn dense_tiles_keep_half_open_events_on_the_sample_grid() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("audio.wav");
+        Audio::new(vec![0.; 36_000], 16_000)?.write_wav(&path)?;
+        let interval = |start_time, end_time| Interval {
+            class_id: 0,
+            start_time,
+            end_time,
+        };
+        let mut record = Recording {
+            path,
+            labels: vec![0],
+            intervals: vec![
+                interval(1.68, 1.76),
+                interval(1.76, 1.84),
+                interval(2.08, 2.16),
+            ],
+            events: vec![],
+        };
+        let options = TrainOptions {
+            augment: AugmentConfig::disabled(),
+            workers: 1,
+            ..TrainOptions::default()
+        };
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Segment, vec!["a".into()]);
+        spec.audio.window_size = 0.32;
+        spec.audio.stride = 0.16;
+        // The eleventh stride begins at 1.76 s. Both neighboring events
+        // touch the tile and the middle one fills only its first frame.
+        let records = std::slice::from_ref(&record);
+        let loader = Loader::new(records, &spec, &options)?;
+        let labels = loader.example(11, 1)?.frames.unwrap();
+        assert_eq!(labels.intervals, [interval(0., 0.08)]);
+        // Preserve annotations narrower than one sample.
+        let tile = loader.tile(&loader.entries[11]);
+        let fine = tile.clip(interval(1.840023, 1.840029)).unwrap();
+        assert!(fine.start_time > 0.08 && fine.end_time > fine.start_time);
+        drop(loader);
+        spec.task = ModelTask::Detect;
+        record.events = record
+            .intervals
+            .drain(..)
+            .map(|event| Event {
+                class_id: event.class_id,
+                start_time: event.start_time,
+                end_time: event.end_time,
+                low_freq: 300.,
+                high_freq: 2_000.,
+            })
+            .collect();
+        let events = Loader::new(&[record], &spec, &options)?
+            .example(11, 1)?
+            .events;
+        assert_eq!(events.len(), 1);
+        assert_eq!(Interval::from(events[0]), interval(0., 0.08));
         Ok(())
     }
 
