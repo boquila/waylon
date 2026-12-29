@@ -159,6 +159,14 @@ struct Settings {
         help_heading = "Augmentation"
     )]
     mixup: Option<f32>,
+    /// Probability of mixing another recording and keeping both sets of tags or events.
+    #[arg(
+        long,
+        conflicts_with = "no_augment",
+        hide_short_help = true,
+        help_heading = "Augmentation"
+    )]
+    overlay: Option<f32>,
     /// Random speed and pitch change. Use 0.1 for 90–110% playback speed.
     #[arg(
         long,
@@ -217,6 +225,9 @@ impl Settings {
         }
         if let Some(prob) = self.mixup {
             options.augment.mixup = prob;
+        }
+        if let Some(prob) = self.overlay {
+            options.augment.overlay = prob;
         }
         if let Some(fraction) = self.speed {
             options.augment.speed = fraction;

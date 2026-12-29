@@ -28,7 +28,9 @@ frequency_mask: 0.06
 mixup: 0
 ```
 
-`--speed 0.1` varies playback by ±10%. Speed and shifts move event labels too. Masks hide times and frequencies. Mixup blends examples and labels for classification or tagging.
+`--speed 0.1` varies playback by ±10% and moves event labels. Masks hide times and frequencies.
+
+`--overlay 0.3` mixes audio 30% of the time and keeps both sets of tags or events. `--mixup` blends features and labels for classification or tagging.
 
 ## Unlabeled audio
 

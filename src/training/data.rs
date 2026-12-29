@@ -388,23 +388,39 @@ impl<'a> Loader<'a> {
         })
     }
 
-    fn example(&self, index: usize, epoch: usize) -> Result<Example> {
-        let mut rng = rng(self.seed, epoch, index as u64);
-        let entry = &self.entries[index];
+    /// Map a dense training tile to the recording and real source bounds,
+    /// including the offset of a partial recording in an AutoBatch probe.
+    fn tile(&self, entry: &Index) -> (&Recording, f32, f32) {
         let (source, origin) = self
             .spans
             .get(entry.recording)
             .copied()
             .unwrap_or((entry.recording, 0));
-        let rec = &self.records[source];
+        let start = entry.start.expect("tiled target");
+        let cfg = &self.spec.audio;
+        let samples = (self.storage[entry.recording].len() - start).min(cfg.window_samples());
+        let rate = cfg.sample_rate as f32;
+        (
+            &self.records[source],
+            (origin + start) as f32 / rate,
+            samples as f32 / rate,
+        )
+    }
+
+    fn example(&self, index: usize, epoch: usize) -> Result<Example> {
+        let mut rng = rng(self.seed, epoch, index as u64);
+        let entry = &self.entries[index];
         let cfg = &self.spec.audio;
         let warmup = self.self_distill_after.is_some_and(|end| epoch <= end);
-        let starts = bag_starts(
-            self.storage[entry.recording].len(),
-            cfg.window_samples(),
-            self.bag_size,
-            &mut rng,
-        );
+        let starts_for = |item: &Index, rng: &mut ChaCha8Rng| {
+            bag_starts(
+                self.storage[item.recording].len(),
+                cfg.window_samples(),
+                self.bag_size,
+                rng,
+            )
+        };
+        let starts = starts_for(entry, &mut rng);
         let mut samples = self.sample(
             &Index {
                 recording: entry.recording,
@@ -412,11 +428,25 @@ impl<'a> Loader<'a> {
             },
             &mut rng,
         )?;
+        // Pair whole bags so a recording's tags never refer to a third
+        // source absent from the model input. Overlay keeps both hard
+        // targets, as in https://arxiv.org/abs/2508.04665 (section 2.1).
+        let overlay = self
+            .augment
+            .overlay_pair(index, self.len(), &mut rng)
+            .map(|(i, weight)| (&self.entries[i], weight));
+        let mut paired_starts = overlay
+            .map(|(other, _)| starts_for(other, &mut rng))
+            .unwrap_or_default()
+            .into_iter();
+        let inputs = || std::iter::once(entry).chain(overlay.map(|(other, _)| other));
         let mut labels = vec![0.; self.spec.class_names.len()];
         let mut sources = vec![];
         if matches!(self.spec.task, ModelTask::Classify | ModelTask::Tag) {
-            for &id in &rec.labels {
-                labels[id] = 1.;
+            for input in inputs() {
+                for &id in &self.records[input.recording].labels {
+                    labels[id] = 1.;
+                }
             }
         }
         if warmup {
@@ -449,21 +479,33 @@ impl<'a> Loader<'a> {
         }
         let mut events = vec![];
         if self.spec.task == ModelTask::Detect {
-            let offset = (origin + entry.start.unwrap()) as f32 / cfg.sample_rate as f32;
-            for &event in &rec.events {
-                let start_time = (event.start_time - offset).max(0.);
-                let end_time = (event.end_time - offset).min(cfg.window_size);
-                if start_time < end_time {
-                    events.push(Event {
-                        start_time,
-                        end_time,
-                        ..event
-                    });
+            for input in inputs() {
+                let (rec, offset, _) = self.tile(input);
+                for &event in &rec.events {
+                    let start_time = (event.start_time - offset).max(0.);
+                    let end_time = (event.end_time - offset).min(cfg.window_size);
+                    if start_time < end_time {
+                        events.push(Event {
+                            start_time,
+                            end_time,
+                            ..event
+                        });
+                    }
                 }
             }
         }
         let mut frames = None;
         let mut view = |mut data: Vec<f32>, rng: &mut ChaCha8Rng| -> Result<Vec<f32>> {
+            if let Some((other, weight)) = overlay {
+                let clip = self.sample(
+                    &Index {
+                        recording: other.recording,
+                        start: paired_starts.next().or(other.start),
+                    },
+                    rng,
+                )?;
+                blend(&mut data, &clip, weight);
+            }
             let timing = self.augment.waveform_with_timing(
                 &mut data,
                 &mut events,
@@ -472,11 +514,25 @@ impl<'a> Loader<'a> {
                 rng,
             )?;
             if self.spec.task == ModelTask::Segment {
-                let start = entry.start.expect("tiled segmentation");
-                let available =
-                    (self.storage[entry.recording].len() - start).min(cfg.window_samples());
-                let offset = (origin + start) as f32 / cfg.sample_rate as f32;
-                let duration = available as f32 / cfg.sample_rate as f32;
+                let mut intervals = Vec::new();
+                let mut duration = 0f32;
+                for input in inputs() {
+                    let (rec, offset, length) = self.tile(input);
+                    // Raw windows are aligned at time zero. Ignore a padded
+                    // frame only when neither waveform contributes real audio.
+                    duration = duration.max(length);
+                    intervals.extend(rec.intervals.iter().filter_map(|&interval| {
+                        let start_time = (interval.start_time - offset).max(0.);
+                        let end_time = (interval.end_time - offset).min(length);
+                        (start_time < end_time)
+                            .then_some(Interval {
+                                start_time,
+                                end_time,
+                                ..interval
+                            })
+                            .and_then(|crop| timing.apply(crop))
+                    }));
+                }
                 let support = Interval {
                     class_id: 0,
                     start_time: 0.,
@@ -485,21 +541,6 @@ impl<'a> Loader<'a> {
                 let valid = timing
                     .apply(support)
                     .map_or([0., 0.], |s| [s.start_time, s.end_time]);
-                let intervals = rec
-                    .intervals
-                    .iter()
-                    .filter_map(|&interval| {
-                        let start_time = (interval.start_time - offset).max(0.);
-                        let end_time = (interval.end_time - offset).min(duration);
-                        (start_time < end_time)
-                            .then_some(Interval {
-                                start_time,
-                                end_time,
-                                ..interval
-                            })
-                            .and_then(|crop| timing.apply(crop))
-                    })
-                    .collect();
                 frames = Some(FrameLabels { valid, intervals });
             }
             if self.augment.speed > 0. {
@@ -640,6 +681,113 @@ impl<'a> Loader<'a> {
 mod tests {
     use super::*;
     use crate::ModelId;
+
+    fn overlay_options() -> TrainOptions {
+        TrainOptions {
+            augment: AugmentConfig {
+                overlay: 1.,
+                ..AugmentConfig::disabled()
+            },
+            workers: 1,
+            ..TrainOptions::default()
+        }
+    }
+
+    #[test]
+    fn overlay_blends_every_crop_before_the_frontend_and_keeps_both_tags() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = crate::dataset::demo(dir.path().join("tags"), ModelTask::Tag)?;
+        let dataset = crate::dataset::Dataset::load(path)?;
+        let records = &dataset.train[..2];
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Tag, dataset.class_names);
+        spec.audio = dataset.audio.unwrap();
+        spec.audio.window_size = 0.08;
+        spec.audio.stride = 0.08;
+        let mut options = overlay_options();
+        options.bag_size = 4;
+        let mut signal = Audio::from_file(&records[0].path)?.samples;
+        let other = Audio::from_file(&records[1].path)?.samples;
+        let (_, weight) = options
+            .augment
+            .overlay_pair(0, 2, &mut rng(options.seed, 3, 0))
+            .unwrap();
+        blend(&mut signal, &other, weight);
+        let frontend = Frontend::new(spec.audio.clone())?;
+        let mut expected = Vec::new();
+        for clip in signal.chunks_exact(spec.audio.window_samples()) {
+            expected.extend(frontend.extract(clip)?);
+        }
+        for cache_mb in [0, 1] {
+            options.cache_mb = cache_mb;
+            let example = Loader::new(records, &spec, &options)?.example(0, 3)?;
+            assert_eq!(example.labels, [1., 1.]);
+            assert_eq!(example.features, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlay_tracks_both_tile_origins_and_only_masks_the_shared_padding() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let record = |class_id, samples, times: &[f32]| -> Result<Recording> {
+            let path = dir.path().join(format!("{class_id}.wav"));
+            Audio::new(vec![0.1; samples], 16000)?.write_wav(&path)?;
+            let events = times
+                .iter()
+                .map(|&start_time| Event {
+                    class_id,
+                    start_time,
+                    end_time: start_time + 0.0625,
+                    low_freq: 400.,
+                    high_freq: 2000.,
+                })
+                .collect();
+            Ok(Recording {
+                path,
+                labels: vec![class_id],
+                events,
+                intervals: vec![],
+            })
+        };
+        let records = [record(0, 44000, &[2.25])?, record(1, 6000, &[0.125, 0.25])?];
+        let mut timed = records.clone();
+        for record in &mut timed {
+            record.intervals = record.events.drain(..).map(Interval::from).collect();
+        }
+        let mut spec = ModelSpec::new(
+            ModelId::TinyCnn,
+            ModelTask::Detect,
+            vec!["a".into(), "b".into()],
+        );
+        spec.audio.stride = 1.;
+        let mut options = overlay_options();
+        for speed in [0., 0.15] {
+            options.augment.speed = speed;
+            options.augment.shift = speed;
+            spec.task = ModelTask::Detect;
+            let loader = Loader::with_limit(&records, &spec, &options, 2)?;
+            assert_eq!(loader.spans, [(1, 0), (0, 32000)]);
+            let boxes = loader.example(0, 1)?;
+            drop(loader);
+            spec.task = ModelTask::Segment;
+            let segments = Loader::with_limit(&timed, &spec, &options, 2)?.example(0, 1)?;
+            assert_eq!(segments.features, boxes.features);
+            let frames = segments.frames.unwrap();
+            let intervals = boxes
+                .events
+                .into_iter()
+                .map(Interval::from)
+                .collect::<Vec<_>>();
+            assert_eq!(frames.intervals, intervals);
+            assert_eq!(intervals.len(), 3);
+            if speed == 0. {
+                assert_eq!(frames.valid, [0., 0.75]);
+                assert_eq!(intervals[2].class_id, 0);
+                assert_eq!(intervals[2].start_time, 0.25);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn tag_bags_cover_short_recordings_and_stratify_long_ones() {

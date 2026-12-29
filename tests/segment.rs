@@ -30,6 +30,8 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
             "7",
             "--speed",
             "0.1",
+            "--overlay",
+            "0.4",
             "--median-frames",
             "3",
             "--cache-mb",

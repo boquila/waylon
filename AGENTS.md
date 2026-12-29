@@ -150,8 +150,9 @@ comparisons to the actual reference graph are the authority for these details.
 
 ## Augmentation and training
 
-- Speed, gain, translation and additive noise operate on mono PCM. Move labels with the audio.
-  Exclude padded frames from segmentation loss. Masks and mixup operate on features.
+- Speed, gain, translation, overlay and noise operate on mono PCM. Move labels with the audio.
+  Overlay retains both sources' events. Exclude padding from segmentation loss. Apply masks and
+  mixup to features.
 - Native seeded output is a Waylon contract. For cross-language parity use injected parameters
   or traces. Equal seeds alone cannot establish numerical parity.
 - Training uses the `training` feature, enabled by default. Keep inference-only builds usable.

@@ -548,6 +548,30 @@ fn resuming_without_validation_starts_a_loss_baseline() -> Result<()> {
 }
 
 #[test]
+fn waveform_overlay_rejects_ambiguous_targets_or_settings_before_training() {
+    let p = Project::demo("classify");
+    for mode in ["train", "pretrain"] {
+        let args = [
+            mode,
+            "--architecture",
+            "tiny-cnn",
+            "--data",
+            DATA,
+            "--dry-run",
+            "--overlay",
+        ];
+        reject(&p, &[&args[..], &["0.5"]].concat(), "overlay requires");
+        reject(&p, &[&args[..], &["1.2"]].concat(), "overlay probability");
+        reject(
+            &p,
+            &[&args[..], &["0.5", "--no-augment"]].concat(),
+            "--no-augment",
+        );
+    }
+    assert!(!p.path().join("runs").exists());
+}
+
+#[test]
 fn detection_bounds_dry_run_and_export_only_from_checkpoint() -> Result<()> {
     let p = Project::demo("detect");
     reject(
@@ -588,6 +612,10 @@ fn detection_bounds_dry_run_and_export_only_from_checkpoint() -> Result<()> {
         "--no-export",
         "--cache-mb",
         "0",
+        "--overlay",
+        "0.6",
+        "--speed",
+        "0.05",
         "--max-detections",
         "2",
     ]);

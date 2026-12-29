@@ -1,6 +1,6 @@
 //! Seeded, training-only audio augmentations. All geometry is in seconds.
 //!
-//! Speed, gain, additive noise and translation operate on the waveform.
+//! Overlay, speed, gain, additive noise and translation operate on the waveform.
 //! Time/frequency masking and mixup operate on the extracted features.
 
 use crate::{
@@ -49,6 +49,9 @@ pub struct AugmentConfig {
     pub frequency_mask: f32,
     /// Probability of mixing a second training example and its target.
     pub mixup: f32,
+    /// Probability of overlaying another training waveform and retaining
+    /// both sets of tags, boxes or intervals. Zero disables overlay.
+    pub overlay: f32,
 }
 
 impl Default for AugmentConfig {
@@ -61,6 +64,7 @@ impl Default for AugmentConfig {
             time_mask: 0.08,
             frequency_mask: 0.06,
             mixup: 0.,
+            overlay: 0.,
         }
     }
 }
@@ -75,6 +79,7 @@ impl AugmentConfig {
             time_mask: 0.,
             frequency_mask: 0.,
             mixup: 0.,
+            overlay: 0.,
         }
     }
 
@@ -104,7 +109,39 @@ impl AugmentConfig {
             self.mixup == 0. || matches!(task, ModelTask::Classify | ModelTask::Tag),
             "mixup requires classification or multi-label tagging"
         );
+        ensure!(
+            (0.0..=1.0).contains(&self.overlay),
+            "overlay probability must be in [0,1]"
+        );
+        ensure!(
+            self.overlay == 0.
+                || matches!(
+                    task,
+                    ModelTask::Tag | ModelTask::Detect | ModelTask::Segment
+                ),
+            "overlay requires tagging, detection or time segmentation"
+        );
         Ok(())
+    }
+
+    // Choose a different example, even for a batch of one. Keep both
+    // waveform weights within a factor of two of each other.
+    pub(crate) fn overlay_pair(
+        &self,
+        index: usize,
+        count: usize,
+        rng: &mut impl Rng,
+    ) -> Option<(usize, f32)> {
+        if self.overlay == 0. || count < 2 || !rng.random_bool(self.overlay.into()) {
+            return None;
+        }
+        let partner = rng.random_range(0..count - 1);
+        let partner = if partner < index {
+            partner
+        } else {
+            partner + 1
+        };
+        Some((partner, rng.random_range(1.0..=2.0) / 3.0))
     }
 
     /// Apply a sampled waveform transform in place. Optional recorded background
@@ -276,6 +313,33 @@ mod tests {
     use super::*;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
+
+    #[test]
+    fn overlay_skips_self_and_preserves_rng_when_disabled() -> Result<()> {
+        let mut cfg = serde_json::from_str::<AugmentConfig>("{}")?;
+        assert_eq!(cfg.overlay, 0.);
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut reference = rng.clone();
+        assert_eq!(cfg.overlay_pair(1, 5, &mut rng), None);
+        cfg.overlay = 1.;
+        assert_eq!(cfg.overlay_pair(0, 1, &mut rng), None);
+        assert_eq!(rng.random::<u64>(), reference.random::<u64>());
+        for i in 0..10 {
+            let (other, weight) = cfg.overlay_pair(i, 10, &mut rng).unwrap();
+            assert!(other < 10 && other != i);
+            assert!((1.0 / 3.0..=2.0 / 3.0).contains(&weight));
+        }
+        for task in [ModelTask::Tag, ModelTask::Detect, ModelTask::Segment] {
+            cfg.validate(task)?;
+        }
+        assert!(cfg.validate(ModelTask::Classify).is_err());
+        assert!(cfg.validate(ModelTask::Embeddings).is_err());
+        for invalid in [-0.01, 1.01, f32::NAN, f32::INFINITY] {
+            cfg.overlay = invalid;
+            assert!(cfg.validate(ModelTask::Tag).is_err());
+        }
+        Ok(())
+    }
 
     #[test]
     fn transformed_intervals_agree_with_box_times_and_keep_cropped_audio_out() -> Result<()> {

@@ -33,6 +33,8 @@ fn pooled_tag_training_preserves_recordings_on_disk_in_cache_and_on_resume() -> 
             "7",
             "--mixup",
             "0.3",
+            "--overlay",
+            "0.6",
             "--json",
         ])
     };
@@ -54,6 +56,7 @@ fn pooled_tag_training_preserves_recordings_on_disk_in_cache_and_on_resume() -> 
     assert_eq!(fs::read(report("direct"))?, fs::read(report("spool"))?);
     let config = TrainingRequest::from_config(p.path().join("runs/spool/args.yaml"))?;
     assert_eq!(config.options.bag_size, 3);
+    assert_eq!(config.options.augment.overlay, 0.6);
 
     let source = "runs/direct/exports/best.bpk";
     for (name, budget) in [("cached", "1"), ("online", "0")] {
