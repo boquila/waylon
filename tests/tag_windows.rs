@@ -1,12 +1,114 @@
 mod common;
 
+use burn_store::{ModuleSnapshot, SafetensorsStore};
 use common::Project;
 use serde_json::Value;
 use std::fs;
 use waylon::{
-    Audio, ModelTask, Result,
+    Audio, Device, ModelId, ModelSpec, ModelTask, PredictOptions, Predictor, Result, WindowOptions,
     dataset::{ConvertOptions, Dataset, convert, convert_with_options, inspect},
+    pack_weights_to,
 };
+
+fn predictor(task: ModelTask) -> Result<Predictor> {
+    let dir = tempfile::tempdir()?;
+    let weights = dir.path().join("model.safetensors");
+    let manifest = weights.with_extension("json");
+    let model = weights.with_extension("bpk");
+    let names = ('a'..='f').map(|c| c.to_string()).collect();
+    let mut spec = ModelSpec::new(ModelId::TinyCnn, task, names);
+    spec.audio.window_size = 0.32;
+    spec.audio.stride = 0.16;
+    spec.audio.n_bins = 32;
+    let device = Device::flex();
+    spec.init(&device)?
+        .save_into(&mut SafetensorsStore::from_file(&weights))?;
+    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
+    pack_weights_to(spec.architecture, weights, manifest, &model)?;
+    Predictor::with_options_on_device(
+        model,
+        device,
+        PredictOptions {
+            confidence: 0.,
+            ..Default::default()
+        },
+    )
+}
+
+#[test]
+fn typed_labels_keep_window_times_across_batches_and_files() -> Result<()> {
+    let clips = [
+        Audio::new(vec![0.25; 4_003], 8_000)?,
+        Audio::new(vec![-0.125; 185], 16_000)?,
+    ];
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clip.wav");
+    clips[0].write_wav(&path)?;
+    for (task, count) in [(ModelTask::Classify, 5), (ModelTask::Tag, 6)] {
+        let model = predictor(task)?;
+        assert_eq!(model.predict_classification(&clips[1])?.len(), count);
+        let model = model.with_classes(["f"])?;
+        assert!(model.predict_classification_batch(&[])?.is_empty());
+        let batch = model.predict_classification_batch(&clips)?;
+        let expected = model.inference_batch(
+            &clips,
+            WindowOptions {
+                batch: clips.len(),
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(batch.len(), clips.len());
+        assert_eq!(batch[0].len(), 3);
+        assert_eq!(batch[0][1].start_time, 0.16);
+        assert_eq!(batch[0][2].start_time, 0.32);
+        assert_eq!(batch[1].len(), 1);
+        for ((labels, prediction), clip) in batch.iter().zip(expected).zip(&clips) {
+            assert_eq!(prediction.classifications(), Some(labels.as_slice()));
+            assert_eq!(labels[0].start_time, 0.);
+            assert_eq!(labels.last().unwrap().end_time, clip.duration() as f32);
+            let single = model.predict_classification(clip)?;
+            assert_eq!(single.len(), labels.len());
+            for (a, b) in single.iter().zip(labels) {
+                assert_eq!(a.class_name, "f");
+                assert_eq!((a.start_time, a.end_time), (b.start_time, b.end_time));
+                assert!((a.confidence - b.confidence).abs() < 1e-5);
+            }
+            if task == ModelTask::Tag {
+                assert_eq!(model.predict_tagging(clip)?, single);
+            }
+        }
+        let decoded = model.predict_classification_path(&path)?;
+        assert_eq!(decoded.0, clips[0]);
+        assert_eq!(decoded.1, model.predict_classification(&clips[0])?);
+        if task == ModelTask::Tag {
+            assert!(model.predict_tagging_batch(&[])?.is_empty());
+            assert_eq!(model.predict_tagging_batch(&clips)?, batch);
+            assert_eq!(model.predict_tagging_path(&path)?, decoded);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn typed_labels_reject_incompatible_tasks_even_for_empty_batches() -> Result<()> {
+    let clip = Audio::new(vec![0.; 185], 16_000)?;
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clip.wav");
+    clip.write_wav(&path)?;
+    let classifier = predictor(ModelTask::Classify)?;
+    let segmenter = predictor(ModelTask::Segment)?;
+    for error in [
+        classifier.predict_tagging(&clip).unwrap_err(),
+        classifier.predict_tagging_batch(&[]).unwrap_err(),
+        classifier.predict_tagging_path(&path).unwrap_err(),
+        segmenter.predict_classification(&clip).unwrap_err(),
+        segmenter.predict_classification_batch(&[]).unwrap_err(),
+        segmenter.predict_classification_path(&path).unwrap_err(),
+    ] {
+        assert!(error.to_string().contains("tagging model"), "{error}");
+    }
+    Ok(())
+}
 
 fn windows(seconds: f32) -> ConvertOptions {
     ConvertOptions {

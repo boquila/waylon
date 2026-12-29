@@ -20,6 +20,7 @@ use std::{
 };
 
 mod aggregate;
+mod labels;
 mod median;
 mod segment;
 pub(crate) use aggregate::RecordingScores;
@@ -1007,22 +1008,6 @@ impl Predictor {
             unreachable!()
         };
         Ok(e)
-    }
-
-    pub fn predict_classification(&self, audio: &Audio) -> Result<Vec<Classification>> {
-        match self.inference(audio)? {
-            Prediction::Classifications(list) | Prediction::Tags(list) => Ok(list),
-            _ => anyhow::bail!("expected a classification or tagging model"),
-        }
-    }
-
-    pub fn predict_classification_path(
-        &self,
-        path: impl AsRef<Path>,
-    ) -> Result<(Audio, Vec<Classification>)> {
-        let audio = Audio::from_file(path)?;
-        let result = self.predict_classification(&audio)?;
-        Ok((audio, result))
     }
 
     pub fn predict(&self, audio: &Audio) -> Result<Vec<Detection>> {
