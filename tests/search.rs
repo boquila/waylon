@@ -261,8 +261,11 @@ fn cli_index_paths_survive_directory_changes_and_reject_source_overrides() -> Re
     clip.write_wav(root.join("query.wav"))?;
     let folder = root.join("audio");
     fs::create_dir(&folder)?;
+    // Keep distinct files with the same samples. For hard links, keep only
+    // the first name in folder order even when that name was created last.
     clip.write_wav(folder.join("b.wav"))?;
-    clip.write_wav(folder.join("a.wav"))?;
+    clip.write_wav(folder.join("c.wav"))?;
+    fs::hard_link(folder.join("c.wav"), folder.join("a.wav"))?;
     let run = |cmd, args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_waylon"))
             .current_dir(root)
@@ -288,7 +291,9 @@ fn cli_index_paths_survive_directory_changes_and_reject_source_overrides() -> Re
     );
     let direct: Vec<SearchMatch> = serde_json::from_slice(&direct.stdout)?;
     let hits: Vec<SearchMatch> = serde_json::from_slice(&indexed.stdout)?;
+    assert_eq!(direct.len(), 2);
     assert_eq!(direct[0].source, Path::new("audio").join("a.wav"));
+    assert_eq!(direct[1].source, Path::new("audio").join("b.wav"));
     assert_eq!(hits.len(), direct.len());
     for (hit, mut expected) in hits.iter().zip(direct) {
         assert!(hit.source.is_absolute());
@@ -340,7 +345,12 @@ fn nested_inputs_keep_the_first_path_and_all_distinct_windows() -> Result<()> {
     let first = nested.join("../nested/tone.wav");
     let query = Audio::new(tone(0.25), RATE)?;
     Audio::new(query.samples.repeat(2), RATE)?.write_wav(&clip)?;
-    let sources = [&first, &folder, &clip, &nested];
+    let alias = root.join("alias.wav");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&clip, &alias)?;
+    #[cfg(not(unix))]
+    fs::hard_link(&clip, &alias)?;
+    let sources = [&first, &folder, &clip, &nested, &first, &alias];
     let opts = SearchOptions::default();
     let hits = model.search(&query, sources, opts)?;
     assert_eq!(hits.len(), 2);

@@ -1,4 +1,7 @@
-use crate::{AudioSource, Predictor, Result, WindowEmbedding, WindowOptions, audio::is_audio_path};
+use crate::{
+    AudioSource, Predictor, Result, WindowEmbedding, WindowOptions, audio::is_audio_path,
+    dataset::recording_id,
+};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -156,10 +159,7 @@ impl Predictor {
         let mut seen = HashSet::new();
         for source in sources {
             for path in recording_paths(source)? {
-                let identity = path
-                    .canonicalize()
-                    .with_context(|| format!("locating recording {}", path.display()))?;
-                if !seen.insert(identity) {
+                if !seen.insert(recording_id(&path)?) {
                     continue;
                 }
                 group.push(path);
