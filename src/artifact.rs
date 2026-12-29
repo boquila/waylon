@@ -29,6 +29,67 @@ pub(crate) fn digest(path: &Path) -> Result<String> {
     Ok(format!("{:x}", hash.finalize()))
 }
 
+// Diagnose common mix-ups only on failure. A successful load opens one
+// generation, even if a training process rotates the artifact concurrently.
+fn open_pack(path: &Path) -> Result<Reader> {
+    let error = match Reader::from_file_exact(path) {
+        Ok(reader) => return Ok(reader),
+        Err(error) => error,
+    };
+    if path.is_dir() {
+        let checkpoint = path.join("manifest.json").is_file() && path.join("model.bpk").is_file();
+        if checkpoint {
+            anyhow::bail!(
+                "{} is a training checkpoint. Use exports/best.bpk or run 'waylon export-checkpoint --checkpoint \"{}\" --output model.bpk'",
+                path.display(),
+                path.display()
+            );
+        }
+        for file in [
+            "exports/best.bpk",
+            "exports/last.bpk",
+            "best.bpk",
+            "last.bpk",
+        ] {
+            let model = path.join(file);
+            if model.is_file() {
+                anyhow::bail!(
+                    "{} is a directory. Try --model \"{}\"",
+                    path.display(),
+                    model.display()
+                );
+            }
+        }
+        anyhow::bail!(
+            "{} is a directory. Choose an exported .bpk file",
+            path.display()
+        );
+    }
+    if !path.exists()
+        && let Some(id) = path.to_str().and_then(|v| v.parse::<ModelId>().ok())
+    {
+        if id.has_pretrained_weights() {
+            anyhow::bail!(
+                "--model needs a .bpk file. Use --pretrained {id} to download or --architecture {id} to train from scratch"
+            );
+        }
+        anyhow::bail!("--model needs a .bpk file. Use --architecture {id} to train from scratch");
+    }
+    if path.is_file()
+        && path.extension().and_then(|v| v.to_str()).is_some_and(|v| {
+            ["onnx", "pt", "pth", "tflite", "keras", "h5", "safetensors"]
+                .iter()
+                .any(|ext| ext.eq_ignore_ascii_case(v))
+        })
+    {
+        anyhow::bail!(
+            "{} needs conversion to .bpk. See 'waylon pack-weights --help' for supported inputs",
+            path.display()
+        );
+    }
+    Err(error).with_context(|| format!("opening {}", path.display()))
+}
+
 /// Everything needed to turn a waveform into a prediction, except the weights.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -159,13 +220,19 @@ impl ModelSpec {
     /// Read the manifest without materializing model tensors.
     pub fn from_burnpack(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
-        let reader =
-            Reader::from_file_exact(path).with_context(|| format!("opening {}", path.display()))?;
-        Self::read(&reader)
+        Self::read(&open_pack(path)?)
     }
 
     fn read(reader: &Reader) -> Result<Self> {
         let meta = reader.metadata();
+        if matches!(
+            meta.get("waylon.format").map(String::as_str),
+            Some("waylon-training-v1" | "waylon-ema-v1" | "waylon-target-v1")
+        ) {
+            anyhow::bail!(
+                "training weights need their checkpoint directory. Use exports/best.bpk or 'waylon export-checkpoint --checkpoint DIR --output model.bpk'"
+            );
+        }
         ensure!(
             meta.get("waylon.format").is_some_and(|s| s == FORMAT),
             "expected a {FORMAT} Burnpack"
@@ -223,9 +290,7 @@ pub(crate) fn load_for(
     device: &Device,
     target: LoadTarget,
 ) -> Result<(ModelSpec, AudioNet)> {
-    let reader =
-        Reader::from_file_exact(path).with_context(|| format!("opening {}", path.display()))?;
-    load_reader(reader, device, target)
+    load_reader(open_pack(path)?, device, target)
 }
 
 pub(crate) fn load_bytes(data: &[u8], device: &Device) -> Result<(ModelSpec, AudioNet)> {

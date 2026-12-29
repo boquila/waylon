@@ -72,6 +72,30 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
     ]);
     run("reference", "2");
 
+    for (model, hint) in [
+        ("runs/train", "best.bpk"),
+        (CHECKPOINT, "waylon export-checkpoint"),
+        (
+            "runs/train/checkpoints/last/model.bpk",
+            "waylon export-checkpoint",
+        ),
+        ("tiny-cnn", "--architecture tiny-cnn"),
+        ("mobilenet-v1", "--pretrained mobilenet-v1"),
+    ] {
+        reject(&p, &["info", "--model", model], hint);
+    }
+    fs::write(p.path().join("foreign.onnx"), b"foreign format")?;
+    reject(
+        &p,
+        &["info", "--model", "foreign.onnx"],
+        "waylon pack-weights",
+    );
+    reject(
+        &p,
+        &["train", "--model", "tiny-cnn", "--data", DATA, "--dry-run"],
+        "--architecture tiny-cnn",
+    );
+
     let results = fs::read_to_string(p.path().join("runs/train/results.csv"))?;
     let args: serde_yaml::Value =
         serde_yaml::from_slice(&fs::read(p.path().join("runs/train/args.yaml"))?)?;
