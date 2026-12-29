@@ -1,5 +1,18 @@
 # Waylon agent guide
 
+## Documentation
+
+Keep the README and docs extremely short and simple. Use the fewest words possible.
+
+- Lead with a working command or example. Add only what the reader needs to run it.
+- Keep the README to the logo, example image, quickstart, short Rust example and model table.
+  Link to the docs once.
+- Keep each guide short enough to skim. Delete repetition. Leave flag lists in `--help`,
+  API details in rustdoc and implementation notes beside the code.
+- Use plain English and links sparingly. Check the examples before committing.
+
+## Workspace
+
 This directory is the active Rust/Burn crate. Work from the repository root unless a task
 explicitly targets a sibling project. Use `target/` for disposable build and test output.
 Store local worktrees, datasets, fixtures, benchmark results, and review drafts that must survive
@@ -7,8 +20,6 @@ Store local worktrees, datasets, fixtures, benchmark results, and review drafts 
 short `<model>.bpk` name in the repository root and are gitignored.
 
 For ongoing performance work in this checkout, start with `.waylon-local/HANDOFF.md` when present.
-
-For a new family, scale, or task, follow [docs/MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md) end to end.
 
 ## Code reuse
 
@@ -32,6 +43,8 @@ math explicit where the architecture or checkpoint requires it.
 - `src/lib.rs` exposes the public API. `src/predictor.rs`, `src/postprocess.rs` and `src/results.rs`
   implement shared inference, window aggregation and typed outputs.
 - `src/main.rs` dispatches the CLI to `src/*_cli.rs`. `src/export.rs` stages and verifies ONNX.
+- `src/bench_cli.rs` records and replays benchmarks. `src/plot.rs` draws spectrograms.
+  `src/autobatch.rs` probes training batch sizes in isolated processes.
 - `tools/` contains conversion, reference and ONNX utilities. Standalone scripts declare Python
   dependencies inline for `uv run`. The ONNX exporter embeds its Python sources at compile time.
 
@@ -52,17 +65,16 @@ target/release/waylon train --architecture tiny-cnn --data target/demo/data.yaml
 target/release/waylon predict --model target/runs/train/exports/best.bpk --source target/demo/val/low/000.wav
 ```
 
-Run Python tools from the repository root. Convert an upstream checkpoint to a tensor state,
-pack it into a native Burnpack, then run inference. See the [EfficientNet guide](docs/EFFICIENTNET.md)
-for the reference encoder and hashes.
+Use Python for [conversion](docs/WEIGHTS.md), export and reference checks.
+Inference and training run in Rust/Burn.
 
-```console
-uv run tools/efficientnet/convert.py --source encoder.safetensors --output target/encoder.safetensors
-waylon pack-weights --architecture efficientnet-b3 --state target/encoder.safetensors
-waylon predict --model efficientnet-b3.bpk --source recording.wav --embeddings
-```
+## New models
 
-Python is for conversion, export and reference checks. Inference and training run in Rust/Burn.
+1. Check the paper, original implementation and released weights. Record the input shape,
+   normalization and output semantics beside the relevant code.
+2. Register the model, implement the shared task interfaces and verify tensor shapes.
+3. If weights exist, compare intermediate features and final outputs with the original model.
+4. Run training, resume, inference and export checks. Update the model table.
 
 ## Verification
 
@@ -94,7 +106,8 @@ Keep external checkpoints out of the default suite. When working on the correspo
 run the checks below.
 
 ```console
-cargo test --locked --release --lib models::efficientnet::tests -- --include-ignored --test-threads 1
+cargo test --locked --release --lib models::efficientnet -- --include-ignored --test-threads 1
+cargo test --locked --release --test workflows two_phase -- --ignored --test-threads 1
 cargo test --locked --release --test onnx -- --ignored --test-threads 1
 cargo test --locked --release --features gpu --test workflows wgpu_ -- --ignored --test-threads 1
 ```
