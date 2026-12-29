@@ -51,7 +51,7 @@ For `task: segment`, omit both frequency columns. DCASE TSV files with `filename
 For Raven, run `waylon predict --model best.bpk --source audio --format raven --output tables`.
 Review `Label`, then use `train: {audio: audio, raven: tables}` in `data.yaml`.
 
-For `task: tag`, keep `path,label,group`. Repeat paths for multiple tags. Training samples one crop per recording. Try `--bag-size 4` to learn each tag from its strongest of four windows.
+Use `path,tag,group` for tags, one row per tag. Training samples one crop per recording. Try `--bag-size 4` to learn each tag from its strongest of four windows.
 
 ## Split or convert
 

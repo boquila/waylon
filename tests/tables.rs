@@ -211,22 +211,33 @@ fn recording_tags_keep_multiple_labels_and_blank_negatives() -> Result<()> {
     };
     table.write(
         "b.wav",
-        &Prediction::Tags(vec![label(0, "a,b"), label(1, "c")]),
+        &Prediction::Tags(vec![label(0, "a,b"), label(1, "c|d")]),
     )?;
     table.finish()?;
     assert!(fs::read_to_string(root.join("tags.csv"))?.contains("\na.wav,,\n"));
     fs::write(root.join("data.yaml"), "task: tag\ntrain: tags.csv\n")?;
     let data = Dataset::load(root)?;
     assert_eq!(Dataset::load(root.join("tags.csv"))?, data);
-    assert_eq!(data.class_names, ["a,b", "c"]);
+    assert_eq!(data.class_names, ["a,b", "c|d"]);
     assert!(data.train[0].labels.is_empty());
     assert_eq!(data.train[1].labels, [0, 1]);
     Ok(())
 }
 
 #[test]
+fn tag_and_label_columns_are_mutually_exclusive() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let table = dir.path().join("labels.csv");
+    clip(&dir.path().join("a.wav"))?;
+    fs::write(&table, "path,tag,label\na.wav,call,other\n")?;
+    let err = Dataset::load(table).unwrap_err();
+    assert!(format!("{err:#}").contains("exactly 1 label column"));
+    Ok(())
+}
+
+#[test]
 fn cli_aggregate_csv_round_trips_classification_and_tag_splits() -> Result<()> {
-    for task in [ModelTask::Classify, ModelTask::Tag] {
+    for (task, column) in [(ModelTask::Classify, "label"), (ModelTask::Tag, "tag")] {
         let dir = tempfile::tempdir()?;
         let root = dir.path();
         model(root, task)?;
@@ -261,15 +272,18 @@ fn cli_aggregate_csv_round_trips_classification_and_tag_splits() -> Result<()> {
             let mut reader = csv::Reader::from_path(root.join(file))?;
             assert_eq!(
                 reader.headers()?.iter().collect::<Vec<_>>(),
-                ["path", "label", "confidence"]
+                ["path", column, "confidence"]
             );
             let row = reader.records().next().unwrap()?;
             assert_eq!(row[2].parse::<f32>()?, labels[0].confidence);
+            let standalone = Dataset::for_training(root.join(file), false)?;
+            assert_eq!(standalone.task, task);
             fs::write(
                 root.join("data.yaml"),
                 format!("task: {task}\ntrain: {file}\n"),
             )?;
             let data = Dataset::load(root)?;
+            assert_eq!(standalone, data);
             assert_eq!(data.train.len(), 1);
             assert_eq!(data.train[0].labels, [0]);
             assert_eq!(data.class_names, ["call"]);

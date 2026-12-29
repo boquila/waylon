@@ -531,7 +531,12 @@ struct RawEvent {
 struct Row {
     #[serde(alias = "file", alias = "filename")]
     path: PathBuf,
-    #[serde(alias = "class", alias = "class_name", alias = "event_label")]
+    #[serde(
+        alias = "class",
+        alias = "class_name",
+        alias = "event_label",
+        alias = "tag"
+    )]
     label: Option<String>,
     labels: Option<String>,
     class_id: Option<usize>,
@@ -548,8 +553,9 @@ struct Row {
     high_freq: Option<f32>,
 }
 
-const LABELS: [&str; 6] = [
+const LABELS: [&str; 7] = [
     "label",
+    "tag",
     "class",
     "class_name",
     "event_label",
@@ -568,7 +574,7 @@ fn infer_task(headers: &csv::StringRecord) -> Option<ModelTask> {
         Some(ModelTask::Detect)
     } else if TIMES.iter().any(|names| has(names)) {
         Some(ModelTask::Segment)
-    } else if has(&["labels"]) {
+    } else if has(&["tag", "labels"]) {
         Some(ModelTask::Tag)
     } else if has(&LABELS) {
         None

@@ -47,7 +47,7 @@ impl<W: Write> PredictionCsv<W> {
         self
     }
 
-    /// Write aggregated classes and tags as `path,label,confidence`.
+    /// Write `path,label,confidence` for classes or `path,tag,confidence` for tags.
     /// Set [`crate::WindowOptions::aggregate`] when predicting. This writer
     /// only omits the window times and never discards event coordinates.
     pub fn recording_labels(mut self, enabled: bool) -> Self {
@@ -88,7 +88,12 @@ impl<W: Write> PredictionCsv<W> {
             .context("CSV source paths must be UTF-8")?;
         match prediction {
             Prediction::Classifications(rows) | Prediction::Tags(rows) if self.recording_labels => {
-                self.header(&["path", "label", "confidence"])?;
+                // The header preserves the task even with a single tag per recording.
+                self.header(if matches!(prediction, Prediction::Tags(_)) {
+                    &["path", "tag", "confidence"]
+                } else {
+                    &["path", "label", "confidence"]
+                })?;
                 for row in rows {
                     self.out
                         .serialize((path, &row.class_name, row.confidence))?;
