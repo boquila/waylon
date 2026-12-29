@@ -3,7 +3,8 @@
 
 use super::Teacher;
 use crate::{
-    Device, Frontend, ModelId, ModelSpec, ModelTask, Result, artifact,
+    AudioConfig, Device, Frontend, ModelId, ModelSpec, ModelTask, Result, artifact,
+    features::Compression,
     models::{AudioNet, Output},
 };
 use anyhow::{Context, ensure};
@@ -60,7 +61,7 @@ impl Default for DistillOptions {
         Self {
             method: Method::Adi,
             iterations: 1,
-            inversion_steps: 100,
+            inversion_steps: 10,
             batch: 8,
             learning_rate: 0.001,
             temperature: 3.,
@@ -117,7 +118,7 @@ pub fn distill(
     let mut student = spec.init(&ad)?;
     let mut optimizer = AdamConfig::new().init();
     for step in 1..=options.iterations {
-        let noise = noise(&frontend, options.batch, &mut rng, &device)?;
+        let noise = synthesize(&frontend, options.batch, options.method, &mut rng, &device)?;
         let input = if let Some(frozen) = &frozen {
             // Materialize the student before freezing a snapshot. Its live
             // parameters and running statistics still train in the update below.
@@ -132,7 +133,7 @@ pub fn distill(
                 labels,
                 frozen,
                 snapshot.as_ref(),
-                spec.task == ModelTask::Tag,
+                &spec,
                 options.inversion_steps,
             )?
         } else {
@@ -154,9 +155,10 @@ pub fn distill(
 
 // Draw a range of levels so initialization respects the actual mel scale,
 // compression and other transforms stored with the checkpoint.
-fn noise(
+fn synthesize(
     frontend: &Frontend,
     batch: usize,
+    method: Method,
     rng: &mut ChaCha8Rng,
     device: &Device,
 ) -> Result<Tensor<4>> {
@@ -172,12 +174,36 @@ fn noise(
     let mut samples = vec![0.; cfg.window_samples()];
     for i in 0..batch {
         let gain = 10f32.powf(-3. * (i as f32 + rng.random::<f32>()) / batch as f32);
+        let level = if method == Method::Noise { 1. } else { 0.15 };
         for sample in &mut samples {
-            *sample = rng.random_range(-gain..gain);
+            *sample = rng.random_range(-gain..gain) * level;
+        }
+        if method != Method::Noise {
+            sweep(cfg, &mut samples, rng);
         }
         rows.extend(frontend.extract(&samples)?);
     }
     Ok(Tensor::from_data(TensorData::new(rows, shape), device))
+}
+
+// White noise alone activates similar bands in every example. Seed narrow-band
+// energy at arbitrary times and frequencies in the teacher's passband.
+fn sweep(cfg: &AudioConfig, samples: &mut [f32], rng: &mut ChaCha8Rng) {
+    let center = rng.random::<f32>();
+    let drift = rng.random_range(-0.15..0.15);
+    let start = cfg.unit_to_hz(center - drift);
+    let end = cfg.unit_to_hz(center + drift);
+    let length = rng.random_range((samples.len() / 4).max(1)..=samples.len());
+    let offset = rng.random_range(0..=samples.len() - length);
+    let amplitude = rng.random_range(0.1..0.85);
+    let rate = std::f32::consts::TAU / cfg.sample_rate as f32;
+    let mut phase = 0.0_f32;
+    for (j, sample) in samples[offset..offset + length].iter_mut().enumerate() {
+        let t = j as f32 / length as f32;
+        let envelope = (std::f32::consts::PI * t).sin().powi(2);
+        *sample += amplitude * phase.sin() * envelope;
+        phase = (phase + rate * (start + (end - start) * t)) % std::f32::consts::TAU;
+    }
 }
 
 fn logits(model: &AudioNet, x: Tensor<4>) -> Tensor<2> {
@@ -189,31 +215,62 @@ fn logits(model: &AudioNet, x: Tensor<4>) -> Tensor<2> {
 
 fn invert(
     noise: Tensor<4>,
-    labels: Tensor<2, Int>,
+    mut labels: Tensor<2, Int>,
     teacher: &AudioNet,
     student: Option<&AudioNet>,
-    tags: bool,
+    spec: &ModelSpec,
     steps: usize,
 ) -> Result<Tensor<4>> {
+    let tags = spec.task == ModelTask::Tag;
+    // AST pads the normalized filterbank to a fixed grid. Never optimize
+    // those extra columns as though they contained acoustic information.
+    let frames = spec.audio.stft_frames();
+    let width = noise.dims()[3];
+    let (noise, tail) = if spec.audio.compression == Compression::Kaldi && frames < width {
+        let tail = noise.clone().narrow(3, frames, width - frames).autodiff();
+        (noise.narrow(3, 0, frames), Some(tail))
+    } else {
+        (noise, None)
+    };
     // Optimize in [0, 1] even for frontends with widely different dB ranges.
     let low = noise.clone().min().reshape([1; 4]);
     let span = (noise.clone().max().reshape([1; 4]) - low.clone()).clamp_min(1e-6);
     let mut pattern = (noise - low.clone()) / span.clone();
     let low = low.autodiff();
     let span = span.autodiff();
-    let restore = |x: Tensor<4>| x * span.clone() + low.clone();
+    let restore = |x: Tensor<4>| {
+        let x = x * span.clone() + low.clone();
+        match &tail {
+            Some(padding) => Tensor::cat(vec![x, padding.clone()], 3),
+            None => x,
+        }
+    };
     let adam = AdamConfig::new().build();
     let mut state = None;
-    for _ in 0..steps {
+    for step in 0..steps {
         let x = pattern.clone().autodiff().require_grad();
         let features = restore(x.clone());
         let (p, penalty) = with_moments(|| logits(teacher, features.clone()));
+        if step == 0 && student.is_some() {
+            // Preserve the cues already present in half the inputs. Uniform
+            // targets for the rest continue to cover less frequent classes.
+            let batch = p.dims()[0];
+            let n = batch / 2;
+            let predicted = p.clone().detach().argmax(1);
+            labels = Tensor::cat(
+                vec![labels.narrow(0, 0, n), predicted.narrow(0, n, batch - n)],
+                0,
+            );
+        }
         let target = if tags {
             log_sigmoid(p.clone().gather(1, labels.clone()))
         } else {
             log_softmax(p.clone(), 1).gather(1, labels.clone())
         };
-        let mut loss = -target.mean() + penalty * 0.01;
+        let mut loss = -target.mean();
+        if let Some(penalty) = penalty {
+            loss = loss + penalty * 0.01;
+        }
         for axis in [2, 3] {
             let n = x.dims()[axis] - 1;
             if n > 0 {
@@ -257,7 +314,7 @@ thread_local! {
     static MOMENTS: RefCell<Option<Vec<Tensor<1>>>> = const { RefCell::new(None) };
 }
 
-fn with_moments<T>(forward: impl FnOnce() -> T) -> (T, Tensor<1>) {
+fn with_moments<T>(forward: impl FnOnce() -> T) -> (T, Option<Tensor<1>>) {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -268,7 +325,11 @@ fn with_moments<T>(forward: impl FnOnce() -> T) -> (T, Tensor<1>) {
     MOMENTS.set(Some(Vec::new()));
     let result = forward();
     let losses = MOMENTS.take().unwrap();
-    (result, Tensor::cat(losses, 0).sum())
+    // Layer-normalized transformers have no running moments to match.
+    (
+        result,
+        (!losses.is_empty()).then(|| Tensor::cat(losses, 0).sum()),
+    )
 }
 
 pub(crate) fn observe(norm: &BatchNorm, input: &Tensor<4>) {
@@ -300,10 +361,18 @@ mod tests {
         let x = Tensor::from_data([[[[0.]]], [[[4.]]]], &d).require_grad();
         // Population mean 2 and variance 4 against the initial moments 0 and 1.
         let (_, loss) = with_moments(|| observe(&bn, &x));
+        let loss = loss.unwrap();
         assert_eq!(loss.clone().into_scalar::<f32>(), 5.);
         let grad = x.grad(&loss.backward()).unwrap().into_data();
         assert_eq!(grad.as_slice::<f32>().unwrap(), [-1.5, 2.5]);
         assert!(MOMENTS.take().is_none());
+    }
+
+    #[test]
+    fn a_teacher_without_batch_norm_has_no_moment_penalty() {
+        let (logits, penalty) = with_moments(|| Tensor::<2>::zeros([2, 3], &Device::flex()));
+        assert_eq!(logits.dims(), [2, 3]);
+        assert!(penalty.is_none());
     }
 
     #[test]
@@ -322,22 +391,32 @@ mod tests {
     fn inversion_updates_inputs_and_keeps_frozen_predictions() -> Result<()> {
         let device = Device::flex();
         let ad = device.clone().autodiff();
-        let spec = ModelSpec::new(
+        let mut spec = ModelSpec::new(
             ModelId::TinyCnn,
             ModelTask::Classify,
             vec!["a".into(), "b".into()],
         );
+        spec.audio = AudioConfig::ast_tiny();
         let teacher = spec.init(&ad)?.freeze();
         let mut rng = ChaCha8Rng::seed_from_u64(42);
-        let initial = noise(&Frontend::new(spec.audio)?, 2, &mut rng, &device)?;
+        let initial = synthesize(
+            &Frontend::new(spec.audio.clone())?,
+            2,
+            Method::Inversion,
+            &mut rng,
+            &device,
+        )?;
         let predict = || logits(&teacher, initial.clone().autodiff()).into_data();
         let before = predict();
         let labels = Tensor::from_data([[0], [1]], &ad);
-        let input = invert(initial.clone(), labels, &teacher, None, false, 2)?;
-        let delta = (input.without_autodiff() - initial.clone())
-            .abs()
-            .mean()
-            .into_scalar::<f32>();
+        let input = invert(initial.clone(), labels, &teacher, None, &spec, 2)?.without_autodiff();
+        let frames = spec.audio.stft_frames();
+        let padding = |x: Tensor<4>| {
+            x.narrow(3, frames, spec.audio.frames() - frames)
+                .into_data()
+        };
+        assert_eq!(padding(input.clone()), padding(initial.clone()));
+        let delta = (input - initial.clone()).abs().mean().into_scalar::<f32>();
         assert!(delta.is_finite() && delta > 0.);
         assert_eq!(before, predict());
         Ok(())
