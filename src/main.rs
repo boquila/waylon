@@ -23,6 +23,7 @@ mod distill_cli;
 mod pack_cli;
 mod predict_cli;
 mod search_cli;
+mod stream_cli;
 #[cfg(feature = "training")]
 mod train_cli;
 
@@ -306,6 +307,8 @@ enum Command {
   waylon predict --pretrained mobilenet-v1 --source recording.wav
   waylon predict --model best.bpk --source recordings --batch 8 --json")]
     Predict(predict_cli::PredictArgs),
+    /// Predict from raw mono PCM on stdin and emit one JSON line per window.
+    Stream(stream_cli::StreamArgs),
     /// Save window embeddings for repeated searches.
     #[command(after_help = "Example:
   waylon index --model best.bpk --source recordings --output audio.wli")]
@@ -425,6 +428,7 @@ fn run(Args { command, threads }: Args) -> Result<()> {
             }
         }
         Command::Predict(args) => args.run(auto_threads)?,
+        Command::Stream(args) => args.run(auto_threads)?,
         Command::Index(args) => args.run(auto_threads)?,
         Command::Search(args) => args.run(auto_threads)?,
         Command::Bench(args) => args.run(threads)?,

@@ -34,7 +34,7 @@ cargo run --release --example train
 cargo run --release --example search
 ```
 
-Use `Model::pretrained(ModelId::MobileNetV1)?` or `Model::new("best.bpk")?`. Pass mono PCM with `model.inference((samples, 16_000))?`. See [live audio](../examples/live.rs) for microphone buffers.
+Use `Model::pretrained(ModelId::MobileNetV1)?` or `Model::new("best.bpk")?`. Pass mono PCM with `model.inference((samples, 16_000))?`. For live input, use `waylon stream --help` or [feed microphone buffers](../examples/live.rs).
 
 ## ONNX
 
