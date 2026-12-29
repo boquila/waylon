@@ -315,6 +315,44 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+    #[test]
+    #[ignore = "requires Vulkan graph capture and FP16"]
+    fn wgpu_ast_index_matches_effective_encoder_precision() -> crate::Result<()> {
+        use crate::{Audio, ModelId, ModelSpec, ModelTask, Predictor, SearchOptions};
+        use burn::module::Module;
+
+        let (device, _) = crate::try_wgpu_device()?;
+        if !device.supports_dtype(DType::F16) {
+            return Ok(());
+        }
+        let mut spec = ModelSpec::new(ModelId::AstBase, ModelTask::Embeddings, vec![]);
+        spec.audio.n_bins = 36;
+        spec.audio.window_size = 0.32;
+        spec.audio.stride = 0.32;
+        let cpu = Device::flex();
+        let mut net = spec.init(&cpu)?;
+        net.encoder.ast.as_mut().unwrap().blocks.truncate(1);
+        let full = Predictor::from_parts(spec.clone(), net.clone(), Default::default(), cpu)?;
+        let graph = full.with_thresholds(full.options())?.with_gpu_graph(true)?;
+        let eager =
+            Predictor::from_parts(spec, net.to_device(&device), Default::default(), device)?
+                .with_fp16()?;
+        let dir = tempfile::tempdir()?;
+        let clip = dir.path().join("clip.wav");
+        let cfg = full.audio_config();
+        Audio::new(vec![0.1; cfg.window_samples() * 3], cfg.sample_rate)?.write_wav(&clip)?;
+        for (i, writer) in [&graph, &eager, &full].into_iter().enumerate() {
+            let path = dir.path().join(format!("{i}.wli"));
+            assert_eq!(writer.index([&clip], &path, SearchOptions::default())?, 3);
+            assert_eq!(graph.open_index(&path).is_ok(), i != 2);
+            assert_eq!(eager.open_index(&path).is_ok(), i != 2);
+            assert_eq!(full.open_index(&path).is_ok(), i == 2);
+        }
+        assert!(graph.graph_replays() > 0);
+        Ok(())
+    }
+
     #[test]
     fn projected_windows_match_the_patch_convolution() {
         let device = Device::flex();

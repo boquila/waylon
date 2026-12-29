@@ -407,6 +407,16 @@ impl Predictor {
         Ok(self)
     }
 
+    // Graph sessions retain the host model but can change the encoder's
+    // precision on upload. Inspect the same parameters that produce embeddings.
+    pub(crate) fn with_encoder<R>(&self, inspect: impl FnOnce(&crate::models::Encoder) -> R) -> R {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        if let Some(graph) = &self.graph {
+            return graph.with_encoder(inspect);
+        }
+        inspect(&self.net.encoder)
+    }
+
     /// Successful executions of the captured GPU graph, shared across threshold changes.
     pub fn graph_replays(&self) -> u64 {
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]

@@ -166,6 +166,11 @@ impl Session {
         })
     }
 
+    // Materialize any weight reads on the session's stream before unlocking.
+    pub(crate) fn with_encoder<R>(&self, inspect: impl FnOnce(&crate::models::Encoder) -> R) -> R {
+        self.with(|state| inspect(&state.model.encoder))
+    }
+
     pub(crate) fn replays(&self) -> u64 {
         self.with(|state| state.replays)
     }

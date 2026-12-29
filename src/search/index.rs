@@ -98,13 +98,22 @@ impl Predictor {
     fn encoder_digest(&self) -> Result<[u8; 32]> {
         let mut hash = Sha256::new();
         serde_json::to_writer(&mut hash, &(self.model_id(), self.audio_config()))?;
-        let mut tensors = self.net.encoder.collect(None, None, false);
-        tensors.sort_unstable_by(|a, b| a.name.cmp(&b.name));
-        for tensor in tensors {
-            serde_json::to_writer(&mut hash, &(&tensor.name, tensor.dtype, &tensor.shape[..]))?;
-            hash.update(&tensor.into_bytes()?[..]);
-        }
-        Ok(hash.finalize().into())
+        self.with_encoder(|encoder| {
+            let mut tensors = encoder.collect(None, None, false);
+            // Old AST Base graph indexes used the FP32 digest even in FP16.
+            // Retire that ambiguous digest but keep ordinary FP16 indexes usable.
+            if self.model_id() == crate::ModelId::AstBase
+                && !tensors.iter().any(|t| t.dtype == burn_pack::DType::F16)
+            {
+                hash.update(b"ast-base-fp32-v2");
+            }
+            tensors.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+            for tensor in tensors {
+                serde_json::to_writer(&mut hash, &(&tensor.name, tensor.dtype, &tensor.shape[..]))?;
+                hash.update(&tensor.into_bytes()?[..]);
+            }
+            Ok(hash.finalize().into())
+        })
     }
 
     /// Stream every source window into a new index and return the window count.
@@ -183,7 +192,7 @@ impl Predictor {
         let stride_samples = u64::from_le_bytes(read(&mut file)?);
         ensure!(
             dim == self.model_id().embedding_dim() && fingerprint == self.encoder_digest()?,
-            "search index requires the same encoder weights, audio settings and precision"
+            "search index requires the same encoder weights, audio settings and precision. Rebuild it with `waylon index`"
         );
         ensure!(
             (1..=self.audio_config().window_samples() as u64).contains(&stride_samples),
