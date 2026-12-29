@@ -411,6 +411,31 @@ impl AudioNet {
         }
     }
 
+    /// Retain the smallest frozen representation the trainable head needs.
+    #[cfg(feature = "training")]
+    pub(crate) fn frozen_features(&self, input: Tensor<4>) -> Tensor<4> {
+        if self.multihead.is_some() || self.prototypes.is_some() {
+            self.encoder.spatial(input)
+        } else {
+            self.encoder
+                .forward(input)
+                .unsqueeze_dim::<3>(2)
+                .unsqueeze_dim(3)
+        }
+    }
+
+    #[cfg(feature = "training")]
+    pub(crate) fn forward_frozen(&self, features: Tensor<4>) -> Output {
+        if let Some(head) = &self.prototypes {
+            return Output::Logits(head.forward(features));
+        }
+        if let Some(head) = &self.multihead {
+            let pooled = self.encoder.pool(features.clone());
+            return Output::Logits(head.forward(features, pooled));
+        }
+        self.forward_embedding(features.flatten(1, 3))
+    }
+
     /// Apply the projection used by self-supervised training.
     pub fn project(&self, embeddings: Tensor<2>) -> Result<Tensor<2>> {
         let head = self

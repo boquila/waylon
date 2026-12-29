@@ -93,6 +93,21 @@ pub fn validate(
     dataset: &Dataset,
     options: ValidationOptions,
 ) -> Result<ValidationMetrics> {
+    validate_by(predictor, dataset, options, |group, windows, visit| {
+        predictor.visit_scores_batch(group.iter().map(|r| &r.path), windows, visit)
+    })
+}
+
+pub(crate) type ScoreVisitor<'a> = dyn FnMut(usize, f32, f32, &[f32]) -> Result<()> + 'a;
+
+/// Keep all window aggregation, class mapping and metrics identical when a
+/// frozen training run can replay validation features instead of decoding PCM.
+pub(crate) fn validate_by(
+    predictor: &Predictor,
+    dataset: &Dataset,
+    options: ValidationOptions,
+    mut scores: impl FnMut(&[Recording], WindowOptions, &mut ScoreVisitor<'_>) -> Result<()>,
+) -> Result<ValidationMetrics> {
     ensure!(options.batch > 0, "validation batch size must be positive");
     PredictOptions {
         confidence: options.confidence,
@@ -125,18 +140,20 @@ pub fn validate(
 
     // Keep low-scoring candidates for the AP curves, even when the caller
     // selected a high operating threshold for reporting precision and recall.
-    let mut dataset_ids = vec![None; predictor.class_names().len()];
+    let mut dataset_ids = Vec::new();
     let detector;
     let predictor = if task == ModelTask::Detect {
+        dataset_ids.resize(predictor.class_names().len(), None);
         for (dataset_id, &model_id) in model_ids.iter().enumerate() {
             dataset_ids[model_id] = Some(dataset_id);
         }
+        // Only annotated classes may consume window or recording detection slots.
         detector = predictor
             .with_thresholds(PredictOptions {
                 confidence: options.confidence.min(0.001),
                 iou: options.iou,
             })?
-            .all_classes();
+            .with_class_ids(&model_ids);
         &detector
     } else {
         predictor
@@ -144,11 +161,10 @@ pub fn validate(
     // Keep at most one group of summaries or unsuppressed event lists in
     // memory. The predictor streams PCM and fills batches across file boundaries.
     for group in recordings.chunks(options.batch) {
-        let paths = group.iter().map(|recording| &recording.path);
         match task {
             ModelTask::Classify => {
                 let mut means = vec![MeanScores::default(); group.len()];
-                predictor.visit_scores_batch(paths, windows, |i, start, end, row| {
+                scores(group, windows, &mut |i, start, end, row| {
                     means[i].add(start, end, row);
                     Ok(())
                 })?;
@@ -164,7 +180,7 @@ pub fn validate(
             }
             ModelTask::Tag => {
                 let mut maxima = vec![vec![0.0_f32; model_ids.len()]; group.len()];
-                predictor.visit_scores_batch(paths, windows, |i, _, _, scores| {
+                scores(group, windows, &mut |i, _, _, scores| {
                     for (maximum, &id) in maxima[i].iter_mut().zip(&model_ids) {
                         *maximum = maximum.max(scores[id]);
                     }
@@ -175,20 +191,17 @@ pub fn validate(
                 }
             }
             ModelTask::Detect => {
+                let paths = group.iter().map(|recording| &recording.path);
                 let results = predictor.inference_batch_with_info(paths, windows)?;
                 for (recording, (prediction, info)) in group.iter().zip(results) {
                     recording.validate_info(info, predictor.audio_config())?;
                     let Prediction::Detections(mut predictions) = prediction else {
                         bail!("detector returned an unexpected prediction type");
                     };
-                    predictions.retain_mut(|p| {
-                        if let Some(id) = dataset_ids[p.class_id] {
-                            p.class_id = id;
-                            true
-                        } else {
-                            false
-                        }
-                    });
+                    for prediction in &mut predictions {
+                        prediction.class_id = dataset_ids[prediction.class_id]
+                            .context("detector returned an unannotated class")?;
+                    }
                     metrics.update_detections(&recording.events, &predictions)?;
                 }
             }
@@ -369,6 +382,40 @@ mod tests {
             );
         }
         assert_eq!(actual.classes[0].support, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn unannotated_classes_cannot_take_the_last_detection_slot() -> Result<()> {
+        let (_dir, mut data, mut model) = fixture(ModelTask::Detect)?;
+        let device = Device::flex();
+        let head = model.net.detector.as_mut().unwrap();
+        head.heat.weight = Param::from_tensor(Tensor::zeros(head.heat.weight.dims(), &device));
+        // The unannotated class "extra" wins, then "a", then "b".
+        head.heat.bias = Some(Param::from_data([1.0, 2.0, 3.0], &device));
+        let audio = Audio::from_file(&data.val[0].path)?;
+        let mut target = model
+            .with_thresholds(PredictOptions::default())?
+            .predict(&audio)?
+            .into_iter()
+            .find(|d| d.class_name == "a")
+            .unwrap()
+            .event();
+        target.class_id = 0; // "a" is first in the dataset and second in the model.
+        data.val[0].events.push(target);
+        let options = ValidationOptions {
+            max_detections: Some(1),
+            ..Default::default()
+        };
+        let metrics = validate(&model, &data, options)?;
+        assert_eq!(metrics.map50, Some(1.0));
+        assert_eq!(metrics.f1, Some(1.0));
+        assert_eq!(metrics.classes[0].true_positives, 1);
+        assert_eq!(metrics.classes[1].predictions, 0);
+        assert_eq!(
+            validate(&model.with_classes(["b"])?, &data, options)?,
+            metrics
+        );
         Ok(())
     }
 

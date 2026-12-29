@@ -39,12 +39,7 @@ pub(super) fn loss(
         let logits = crate::models::efficientnet_v2::MultiHead::combine(parts.clone());
         (Output::Logits(logits), Some(parts))
     } else if batch.encoded {
-        let output = if let Some(head) = &net.prototypes {
-            Output::Logits(head.forward(batch.input))
-        } else {
-            net.forward_embedding(batch.input.flatten(1, 3))
-        };
-        (output, None)
+        (net.forward_frozen(batch.input), None)
     } else {
         (net.forward(batch.input), None)
     };

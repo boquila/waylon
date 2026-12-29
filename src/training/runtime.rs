@@ -490,6 +490,8 @@ fn train_inner(
             }
         }
     }
+    let mut validation_cache =
+        crate::predictor::ValidationCache::new(loader.validation_budget(options));
     let mut steps = state.history.last().map_or(0, |e| e.optimizer_steps);
     if benchmark.is_some() {
         device.sync()?;
@@ -580,17 +582,19 @@ fn train_inner(
                 PredictOptions::default(),
                 device.clone(),
             )?;
-            Some(evaluate(
-                &predictor,
-                &dataset,
-                ValidationOptions {
-                    batch: options.batch_size,
-                    confidence: options.val_confidence,
-                    iou: options.val_iou,
-                    max_detections: options.max_detections,
-                    split: Split::Val,
-                },
-            )?)
+            let validation = ValidationOptions {
+                batch: options.batch_size,
+                confidence: options.val_confidence,
+                iou: options.val_iou,
+                max_detections: options.max_detections,
+                split: Split::Val,
+            };
+            Some(match &mut validation_cache {
+                Some(cache) => {
+                    ValidationSummary::Supervised(cache.evaluate(&predictor, &dataset, validation)?)
+                }
+                None => evaluate(&predictor, &dataset, validation)?,
+            })
         } else {
             None
         };

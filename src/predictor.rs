@@ -18,6 +18,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(feature = "training")]
+mod validation_cache;
+#[cfg(feature = "training")]
+pub(crate) use validation_cache::ValidationCache;
+
 /// Thresholds for tags, events and class-aware non-maximum suppression.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PredictOptions {
@@ -314,13 +319,21 @@ impl Predictor {
             self.task() != ModelTask::Embeddings,
             "embedding models have no classes"
         );
+        let ids = self.class_ids(names)?;
+        Ok(self.with_thresholds(self.options)?.with_class_ids(&ids))
+    }
+
+    /// Replace the selection using IDs already checked by [`Self::class_ids`].
+    pub(crate) fn with_class_ids(mut self, ids: &[usize]) -> Self {
+        if ids.len() == self.class_names().len() {
+            return self.all_classes();
+        }
         let mut selected = vec![false; self.class_names().len()];
-        for id in self.class_ids(names)? {
+        for &id in ids {
             selected[id] = true;
         }
-        let mut predictor = self.with_thresholds(self.options)?;
-        predictor.report_classes = Some(selected);
-        Ok(predictor)
+        self.report_classes = Some(selected);
+        self
     }
 
     /// Clear the selection made by [`Self::with_classes`].
@@ -687,7 +700,11 @@ impl Predictor {
     }
 
     fn scores(&self, x: Tensor<4>) -> Result<Vec<f32>> {
-        let Output::Logits(logits) = self.net.forward(x) else {
+        self.probabilities(self.net.forward(x))
+    }
+
+    fn probabilities(&self, output: Output) -> Result<Vec<f32>> {
+        let Output::Logits(logits) = output else {
             unreachable!()
         };
         values(if self.task() == ModelTask::Tag {
@@ -842,6 +859,7 @@ struct RecordingOutput {
     embeddings: Vec<WindowEmbedding>,
 }
 
+#[derive(Clone, Copy)]
 struct Span {
     recording: usize,
     start: f32,

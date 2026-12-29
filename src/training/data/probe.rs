@@ -40,6 +40,20 @@ impl Features {
 }
 
 impl Loader<'_> {
+    /// The training cache has already replaced all PCM at this point.
+    /// Only share the remaining cache space when the encoder is fixed.
+    pub(in crate::training) fn validation_budget(&self, options: &TrainOptions) -> usize {
+        let Some(features) = &self.cached else {
+            return 0;
+        };
+        let used =
+            features.rows.len() * features.shape.iter().product::<usize>() * size_of::<f32>();
+        options
+            .cache_mb
+            .saturating_mul(1024 * 1024)
+            .saturating_sub(used)
+    }
+
     pub(in crate::training) fn cache_frozen(
         &mut self,
         model: &AudioNet,
@@ -74,21 +88,12 @@ impl Loader<'_> {
                 _ => 0,
             })
         });
-        let spatial = model.multihead.is_some() || model.prototypes.is_some();
         let mut rows = vec![Vec::new(); windows];
         let mut shape = [0; 3];
         let mut seen = 0;
         for ids in order.chunks(options.batch_size) {
             let input = self.prepare(ids, 0)?.into_device(device).input;
-            let output = if spatial {
-                model.encoder.spatial(input)
-            } else {
-                model
-                    .encoder
-                    .forward(input)
-                    .unsqueeze_dim::<3>(2)
-                    .unsqueeze_dim(3)
-            };
+            let output = model.frozen_features(input);
             let [_, c, h, w] = output.dims();
             let width = c * h * w;
             if seen == 0 {
