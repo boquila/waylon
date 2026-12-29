@@ -10,6 +10,8 @@ use burn::tensor::{
     activation::{log_sigmoid, log_softmax, sigmoid},
 };
 
+mod yolo11;
+
 pub(super) fn loss(
     net: &AudioNet,
     batch: Batch,
@@ -73,6 +75,9 @@ pub(super) fn loss(
                 value = value + head.orthogonality_loss();
             }
             Ok(value)
+        }
+        Output::Dense(raw) if spec.architecture.is_yolo11() => {
+            yolo11::loss(raw, &batch.events, spec)
         }
         Output::Dense(raw) if spec.architecture == crate::ModelId::Net2d => {
             onset(raw, &batch.events, spec)

@@ -18,6 +18,27 @@ fn records(output: &str) -> Vec<Value> {
 }
 
 #[test]
+fn fixed_frontends_can_train_from_an_ordinary_dataset_manifest() {
+    let custom = waylon::AudioConfig {
+        n_bins: 32,
+        ..Default::default()
+    };
+    for id in [
+        ModelId::Yolo11n,
+        ModelId::Yolo11s,
+        ModelId::Net2d,
+        ModelId::EfficientNetDual,
+        ModelId::EfficientNetV2S,
+    ] {
+        assert_eq!(id.training_audio(Some(&custom)), id.audio_config());
+        let mut valid = id.audio_config();
+        valid.stride /= 2.;
+        assert_eq!(id.training_audio(Some(&valid)), valid);
+    }
+    assert_eq!(ModelId::ResNet.training_audio(Some(&custom)), custom);
+}
+
+#[test]
 fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
     let p = Project::demo("classify");
     let config = p.path().join("input.yaml");
@@ -39,6 +60,8 @@ fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
         "80",
         "--n-fft",
         "256",
+        "--win-length",
+        "200",
         "--batch",
         "-1",
         "--workers",
@@ -48,6 +71,7 @@ fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
     let spec = waylon::ModelSpec::from_burnpack(p.path().join(artifact))?;
     assert_eq!(spec.audio.sample_rate, 8_000);
     assert_eq!(spec.audio.n_fft, 256);
+    assert_eq!(spec.audio.win_length, Some(200));
     assert_eq!(spec.audio.frames(), 40);
     assert_eq!(spec.audio.n_bins, 48);
     assert_eq!(spec.audio.window_size, 0.4);

@@ -325,6 +325,9 @@ pub struct ValArgs {
     /// Maximum detections kept per recording after suppression.
     #[arg(long)]
     max_detections: Option<usize>,
+    /// Use the previous minute of audio to estimate the log-floor background on YOLO11.
+    #[arg(long, hide_short_help = true)]
+    rolling_floor: bool,
     #[arg(long)]
     json: bool,
 }
@@ -355,6 +358,7 @@ impl ValArgs {
                 confidence: self.confidence.unwrap_or(defaults.confidence),
                 iou: self.iou.unwrap_or(defaults.iou),
                 max_detections: self.max_detections.or(defaults.max_detections),
+                rolling_floor: self.rolling_floor,
                 batch: self.batch.unwrap_or(defaults.batch),
                 split: self.split,
             },

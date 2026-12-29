@@ -87,6 +87,9 @@ def build(info):
         raw = None
     elif arch == "net2d":
         spatial, embedding, raw = net2d(g, x, spec)
+    elif arch in ("yolo11n", "yolo11s"):
+        from yolo11 import yolo11
+        spatial, embedding, raw = yolo11(g, x, info)
     else:
         spatial, embedding, raw = compact(g, x, spec, info)
     outputs = []
@@ -157,6 +160,22 @@ def _peak_fixture(info):
     batch = 2 if info["dynamic_batch"] else info["batch"]
     channels, h, w = info["shapes"]["dense"]
     dense = np.zeros((batch, channels, h, w), np.float32)
+    if spec["architecture"] in ("yolo11n", "yolo11s"):
+        dense.fill(-100)
+        for i, grid in enumerate(dense):
+            # Interior and clipped boxes from all three scales. Each edge has
+            # two plausible distances to distinguish expectation from argmax.
+            for j, cell in enumerate((0, 547, 1024, 1172, 1280, 1316, 1343)):
+                grid[64 + (i + j) % count, 0, cell] = 3.0 - j * 0.65
+                for side in range(4):
+                    k = side * 16 + (j + side) % 4
+                    grid[k:k + 2, 0, cell] = [0.0, 0.4 + side * 0.3]
+            if count > 1:
+                grid[64 + (i + 1) % count, 0, 0] = 2.7
+            # A higher scoring zero-area candidate must not survive clipping.
+            grid[64, 0, 1] = 4.0
+            grid[:64:16, 0, 1] = 0.0
+        return dense
     dense[:, :count] = -100
     for i, grid in enumerate(dense):
         anchors = [(0, 0), (h // 2, w // 2), (h - 1, w - 1)]
@@ -177,6 +196,12 @@ def _peak_fixture(info):
             grid[-2:, 0, 1] = [1.0, 2.0]
             grid[0, h // 4, w // 4] = 3.0
             grid[-2:, h // 4, w // 4] = [-1.0, 2.0]
+            if count > 1:
+                # Both adjacent foreground scores round to one. Keep both
+                # onsets and choose the first class when logits are equal.
+                row, col = 3 * h // 4, w // 2
+                grid[:2, row, col:col + 2] = [[20.0, 18.5], [20.0, 20.0]]
+                grid[-2:, row, col:col + 2] = 2.0
         elif count > 1:
             # Compact detectors suppress independently for each class.
             grid[(i + 1) % count, 0, 1] = 0.15

@@ -147,12 +147,17 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
     };
     let (id, config) = match &request.initialization {
         TrainingInitialization::Scratch(id) => {
-            let cfg = match (&dataset.audio, &request.options.teacher) {
-                (Some(cfg), _) => cfg.clone(),
-                (_, Some(path)) => ModelSpec::from_burnpack(path)?.audio,
-                _ => id.audio_config(),
-            };
-            (*id, cfg)
+            let teacher = request
+                .options
+                .teacher
+                .as_ref()
+                .map(ModelSpec::from_burnpack)
+                .transpose()?;
+            let preferred = dataset
+                .audio
+                .as_ref()
+                .or_else(|| teacher.as_ref().map(|t| &t.audio));
+            (*id, id.training_audio(preferred))
         }
         TrainingInitialization::Pretrained(path) => {
             let spec = ModelSpec::from_burnpack(path)?;

@@ -29,6 +29,7 @@ impl AudioNet {
         self.encoder.efficientnet.fold();
         self.encoder.efficientnet_v2.fold();
         self.encoder.efficientnet_dual.fold();
+        self.encoder.yolo11.fold();
         self.detector.fold();
     }
 }

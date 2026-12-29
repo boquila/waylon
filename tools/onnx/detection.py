@@ -38,8 +38,55 @@ def _frequency_edges(g, cells, height, config):
     return g.op("Clip", hz, const(low), const(high))
 
 
-def detections(g, dense, spec, info):
-    """Return fixed-size [N, K] outputs in score order. Ignore zero-score slots."""
+def _yolo11(g, dense, spec, info):
+    """Decode 16-bin distance distributions around the three anchor grids."""
+    config = spec["audio"]
+    classes = len(spec["class_names"])
+    duration = info["samples"] / config["sample_rate"]
+
+    def i(x):
+        return g.const(np.asarray(x, np.int64))
+
+    def f(x):
+        return g.const(np.asarray(x, np.float32))
+
+    # Ascending raster indices start in the upper left (high frequencies).
+    grids = []
+    for stride in (8, 16, 32):
+        side = 256 // stride
+        y, x = np.indices((side, side), dtype=np.float32).reshape(2, -1)
+        grids.append(np.stack((x + 0.5, y + 0.5, np.full_like(x, stride)), axis=1))
+    anchors = np.concatenate(grids)
+    count = min(300, len(anchors) * classes)
+    boxes, logits = g.op("Split", dense, i([64, classes]), axis=1, outputs=2)
+    values = g.op("Flatten", g.op("Sigmoid", logits), axis=1)
+    scores, ids = g.op("TopK", values, i([count]), axis=1, outputs=2)
+    labels = g.op("Div", ids, i(len(anchors)))
+    cells = g.op("Mod", ids, i(len(anchors)))
+    picked = g.op("Gather", f(anchors), cells, axis=0)
+    x, y, stride = [g.op("Gather", picked, i(axis), axis=2) for axis in range(3)]
+
+    # Evaluate the four distance distributions only for the selected anchors.
+    indices = g.op("Expand", g.op("Unsqueeze", cells, i([1, 2])), i([1, 64, 1, count]))
+    boxes = g.op("GatherElements", boxes, indices, axis=3)
+    boxes = g.op("Reshape", boxes, i([0, 4, 16, -1]))
+    bins = f(np.arange(16).reshape(1, 1, 16, 1))
+    weighted = g.op("Mul", g.op("Softmax", boxes, axis=2), bins)
+    distances = g.op("ReduceSum", weighted, i([2]), keepdims=0)
+
+    def edge(center, side):
+        distance = g.op("Gather", distances, i(side), axis=1)
+        position = g.op("Sub" if side < 2 else "Add", center, distance)
+        return g.op("Clip", g.op("Mul", position, stride), f(0), f(256))
+
+    start = g.op("Mul", edge(x, 0), f(duration / 256))
+    end = g.op("Mul", edge(x, 2), f(duration / 256))
+    low = _frequency_edges(g, g.op("Sub", f(256), edge(y, 3)), 256, config)
+    high = _frequency_edges(g, g.op("Sub", f(256), edge(y, 1)), 256, config)
+    return count, scores, labels, start, end, low, high
+
+
+def _peaks(g, dense, spec, info):
     config = spec["audio"]
     onset = spec["architecture"] == "net2d"
     classes = len(spec["class_names"])
@@ -55,20 +102,19 @@ def detections(g, dense, spec, info):
     def f(x):
         return g.const(np.asarray(x, np.float32))
 
-    def prefix(v, n):
-        return g.op("Slice", v, i([0]), i([n]), i([1]))
-
-    def topk(v):
-        return g.op("TopK", v, i([count]), axis=1, largest=1, sorted=1, outputs=2)
-
+    logits = g.op("Slice", dense, i([0]), i([classes]), i([1]))
     if onset:
-        logits = prefix(dense, classes + 1)
-        foreground = prefix(g.op("Softmax", logits, axis=1), classes)
-        score = g.op("ReduceSum", foreground, i([1]), keepdims=1)
+        # Match Net2d's single division. Summing rounded class probabilities
+        # breaks ties on saturated foreground peaks in the same 9x9 grid.
+        background = g.op("Gather", dense, i([classes]), axis=1)
+        maximum = g.op("Max", g.op("ReduceMax", logits, axes=[1], keepdims=1), background)
+        foreground = g.op("Exp", g.op("Sub", logits, maximum))
+        mass = g.op("ReduceSum", foreground, i([1]), keepdims=1)
+        noise = g.op("Exp", g.op("Sub", background, maximum))
+        score = g.op("Div", mass, g.op("Add", mass, noise))
         pooled = g.op("MaxPool", score, kernel_shape=[9, 9], pads=[4] * 4)
         keep = g.op("Equal", pooled, score)
     else:
-        logits = prefix(dense, classes)
         score = g.op("Sigmoid", logits)
         # Compare indices in raw logit space. On a plateau the first maximum
         # in row-major order wins, even if sigmoid saturates at adjacent cells.
@@ -77,7 +123,7 @@ def detections(g, dense, spec, info):
         grid = g.op("Reshape", cells, i([1, 1, h, w]))
         keep = g.op("Equal", g.op("Mod", maxima, i(plane)), grid)
     peaks = g.op("Where", keep, score, f(0))
-    scores, indices = topk(g.op("Flatten", peaks, axis=1))
+    scores, indices = g.op("TopK", g.op("Flatten", peaks, axis=1), i([count]), axis=1, outputs=2)
     cells = indices if onset else g.op("Mod", indices, i(plane))
     col = g.op("Cast", g.op("Mod", cells, i(w)), to=1)
     row = g.op("Cast", g.op("Div", cells, i(w)), to=1)
@@ -89,7 +135,7 @@ def detections(g, dense, spec, info):
         return gather(g.op("Gather", dense, i(classes + offset), axis=1))
 
     if onset:
-        labels = gather(g.op("ArgMax", foreground, axis=1, keepdims=0))
+        labels = gather(g.op("ArgMax", logits, axis=1, keepdims=0))
         base, limit = config["f_min"], config["f_max"]
         span = limit - base
         start = g.op("Mul", g.op("Div", col, f(w)), f(duration))
@@ -113,9 +159,18 @@ def detections(g, dense, spec, info):
         low = _frequency_edges(g, g.op("Sub", y, df), h, config)
         high = _frequency_edges(g, g.op("Add", y, df), h, config)
 
-    # Apply the peak limit before rejecting empty boxes, as in native inference.
+    return count, scores, labels, start, end, low, high
+
+
+def detections(g, dense, spec, info):
+    """Return fixed-size [N, K] outputs in score order. Ignore zero-score slots."""
+    decode = _yolo11 if spec["architecture"] in ("yolo11n", "yolo11s") else _peaks
+    count, scores, labels, start, end, low, high = decode(g, dense, spec, info)
+
+    # Apply the window limit before rejecting empty boxes, as in native inference.
     valid = g.op("And", g.op("Less", start, end), g.op("Less", low, high))
-    scores, order = topk(g.op("Where", valid, scores, f(0)))
+    scores = g.op("Where", valid, scores, g.const(np.asarray(0, np.float32)))
+    scores, order = g.op("TopK", scores, g.const(np.asarray([count], np.int64)), axis=1, outputs=2)
     outputs = {"scores": scores}
     for name, value in (
         ("class_id", labels),

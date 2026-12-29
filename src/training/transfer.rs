@@ -73,7 +73,7 @@ pub(crate) fn linear(dst: &mut Linear, src: &Linear, ids: &[Option<usize>]) -> R
     )
 }
 
-fn conv(dst: &mut Conv2d, src: &Conv2d, ids: &[Option<usize>]) -> Result<()> {
+pub(crate) fn conv(dst: &mut Conv2d, src: &Conv2d, ids: &[Option<usize>]) -> Result<()> {
     remap(&mut dst.weight, &src.weight, 0, ids)?;
     remap(
         dst.bias.as_mut().unwrap(),
@@ -128,6 +128,9 @@ pub(super) fn transfer(
         *new = prev;
     }
     let mut encoder = source.encoder;
+    if let (Some(new), Some(previous)) = (&mut net.encoder.yolo11, encoder.yolo11.take()) {
+        return new.transfer_from(*previous, &ids);
+    }
     if let (Some(new), Some(prev)) = (&mut net.encoder.net2d, &mut encoder.net2d) {
         ids.push(Some(old.class_names.len())); // background
         conv(&mut new.classifier, &prev.classifier, &ids)?;
@@ -142,6 +145,10 @@ pub(super) fn tune(net: &mut AudioNet, id: ModelId, mode: BackboneTuning) -> Res
         BackboneTuning::All => {}
         BackboneTuning::Last(n) => net.encoder.freeze_before_last(id, n)?,
         BackboneTuning::Frozen => {
+            if let Some(model) = &mut net.encoder.yolo11 {
+                model.freeze_first(id.backbone_stages());
+                return Ok(());
+            }
             net.encoder = net.encoder.clone().freeze();
             if let Some(model) = &mut net.encoder.net2d {
                 model.classifier = model.classifier.clone().unfreeze();

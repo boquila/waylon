@@ -81,6 +81,8 @@ fn cli_finds_and_reuses_literal_names() -> Result<()> {
     fs::write(path, "  \n\n")?;
     for (flags, reason) in [
         (&["--classes", "names.txt"][..], "no class names"),
+        (&["--max-detections", "1"], "use --top-k"),
+        (&["--embeddings", "--top-k", "1"], "no labels to rank"),
         (&["--class", "noise"], "unknown class"),
         (&["--class", "Noise", "--class", "Noise"], "duplicate class"),
         (

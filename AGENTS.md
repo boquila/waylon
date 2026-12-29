@@ -106,12 +106,12 @@ Keep external checkpoints out of the default suite. When working on the correspo
 run the checks below.
 
 ```console
-cargo test --locked --release --lib models::efficientnet -- --include-ignored --test-threads 1
-cargo test --locked --release --lib models::ast -- --include-ignored --test-threads 1
+cargo test --locked --release --lib models:: -- --include-ignored --test-threads 1
 cargo test --locked --release --test mobile -- --include-ignored --test-threads 1
 cargo test --locked --release --test workflows two_phase -- --ignored --test-threads 1
 cargo test --locked --release --test onnx -- --ignored --test-threads 1
 cargo test --locked --release --features gpu --test workflows wgpu_ -- --ignored --test-threads 1
+cargo test --locked --release --features gpu --lib training::loss::yolo11::tests::wgpu_ -- --ignored --test-threads 1
 ```
 
 Real training, hardware smoke tests and latency measurements use `--release`. Single-recording
@@ -128,7 +128,8 @@ boundary, compare CPU and GPU predictions on the same mono samples.
 - Public detections use continuous source seconds and hertz. Keep start before end and low
   frequency below high frequency. Apply class-aware suppression across overlapping windows.
 - Compact detectors emit class centers, two offsets and two log extents. Net2d uses foreground
-  maxima, an onset and low-frequency corner, and positive extents. Keep these decoders distinct.
+  maxima, an onset and low-frequency corner, and positive extents. YOLO11 predicts four edge
+  distributions at three scales on a high-frequency-first image. Keep these decoders distinct.
 - Runtime artifacts are native `.bpk` files. Upstream ONNX, PyTorch and SafeTensors files are
   conversion and parity inputs. Validate the complete tensor set when packing.
 

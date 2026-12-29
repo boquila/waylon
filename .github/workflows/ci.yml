@@ -84,10 +84,10 @@ jobs:
           uv run tools/efficientnet_v2/test_convert.py
           uv run tools/efficientnet_dual/test_convert.py
           uv run tools/ast/test_convert.py
+          uv run tools/yolo11/test_convert.py
       - name: All encoder scales
         run: |
-          cargo test --locked --release --lib models::efficientnet -- --include-ignored --test-threads 1
-          cargo test --locked --release --lib models::ast -- --include-ignored --test-threads 1
+          cargo test --locked --release --lib models:: -- --include-ignored --test-threads 1
           cargo test --locked --release --test mobile -- --include-ignored --test-threads 1
       - name: Import a synthetic checkpoint from outside the checkout
         run: WAYLON_BIN=target/release/waylon uv run tools/mobilenet/test_convert.py
@@ -107,7 +107,6 @@ jobs:
       CUBECL_AUTOTUNE_RACE: "false"
       GALLIVM_PERF: nopt
       LP_NUM_THREADS: "1"
-      VK_DRIVER_FILES: /usr/share/vulkan/icd.d/lvp_icd.json
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
@@ -116,12 +115,16 @@ jobs:
           cache-on-failure: true
       - name: Install software Vulkan
         run: |
-          sudo apt-get update
-          sudo apt-get install -y mesa-vulkan-drivers
-          if [ ! -f "$VK_DRIVER_FILES" ]; then
-            echo "VK_DRIVER_FILES=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)" >> "$GITHUB_ENV"
+          if ! compgen -G "/usr/share/vulkan/icd.d/lvp*.json" > /dev/null; then
+            opts=(-o Acquire::Retries=2 -o Acquire::http::Timeout=15 -o Acquire::https::Timeout=15)
+            sudo apt-get "${opts[@]}" update
+            sudo apt-get "${opts[@]}" install -y mesa-vulkan-drivers
           fi
+          driver=$(find /usr/share/vulkan/icd.d -name 'lvp*.json' -print -quit)
+          test -f "$driver"
+          echo "VK_DRIVER_FILES=$driver" >> "$GITHUB_ENV"
       - name: Train on WGPU and compare CPU and GPU predictions
         run: |
           cargo test --locked --release --features gpu --test workflows wgpu_ -- --ignored --test-threads 1
+          cargo test --locked --release --features gpu --lib training::loss::yolo11::tests::wgpu_ -- --ignored --test-threads 1
           target/release/waylon check-gpu --json

@@ -220,10 +220,15 @@ fn initialize(
                 "freezing a backbone requires pretrained weights"
             );
             let mut spec = ModelSpec::new(*id, task, names);
-            if let Some(cfg) = &dataset.audio {
-                spec.audio = cfg.clone();
-            } else if let Some(teacher) = &teacher {
-                spec.audio = teacher.audio.clone();
+            let preferred = dataset
+                .audio
+                .as_ref()
+                .or_else(|| teacher.as_ref().map(|t| &t.audio));
+            spec.audio = id.training_audio(preferred);
+            if dataset.audio.as_ref().is_some_and(|cfg| cfg != &spec.audio) {
+                notify(TrainingEvent::Notice {
+                    message: "Using the architecture's required audio preset in place of the dataset settings.",
+                })?;
             }
             (spec, None)
         }
@@ -597,6 +602,7 @@ fn train_inner(
                 confidence: options.val_confidence,
                 iou: options.val_iou,
                 max_detections: options.max_detections,
+                rolling_floor: false,
                 split: Split::Val,
             };
             Some(match &mut validation_cache {
@@ -722,6 +728,7 @@ pub fn checkpoint_validation_options(path: impl AsRef<Path>) -> Result<Validatio
         confidence: options.val_confidence,
         iou: options.val_iou,
         max_detections: options.max_detections,
+        rolling_floor: false,
         split: Split::Val,
     })
 }

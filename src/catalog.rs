@@ -57,6 +57,14 @@ pub enum ModelId {
     MobileNetV1,
     /// Coordinate convolutions, temporal self-attention and a skip decoder.
     Net2d,
+    /// Nano three-scale detector on log-floor mel spectrograms.
+    #[serde(rename = "yolo11n")]
+    #[value(name = "yolo11n")]
+    Yolo11n,
+    /// Small three-scale detector on log-floor mel spectrograms.
+    #[serde(rename = "yolo11s")]
+    #[value(name = "yolo11s")]
+    Yolo11s,
     /// EfficientNet-B0 with a single input channel.
     #[serde(rename = "efficientnet-b0")]
     #[value(name = "efficientnet-b0")]
@@ -86,6 +94,8 @@ impl ModelId {
             Self::Cnn6 => "cnn6",
             Self::MobileNetV1 => "mobilenet-v1",
             Self::Net2d => "net2d",
+            Self::Yolo11n => "yolo11n",
+            Self::Yolo11s => "yolo11s",
             Self::EfficientNetB0 => "efficientnet-b0",
             Self::EfficientNetB3 => "efficientnet-b3",
             Self::EfficientNetV2S => "efficientnet-v2-s",
@@ -97,9 +107,13 @@ impl ModelId {
         format!("{self}.bpk")
     }
 
+    pub(crate) const fn is_yolo11(self) -> bool {
+        matches!(self, Self::Yolo11n | Self::Yolo11s)
+    }
+
     pub const fn supports(self, task: ModelTask) -> bool {
         match self {
-            Self::Net2d => matches!(task, ModelTask::Detect),
+            Self::Net2d | Self::Yolo11n | Self::Yolo11s => matches!(task, ModelTask::Detect),
             Self::TinyCnn | Self::DsCnn | Self::ResNet => true,
             _ => !matches!(task, ModelTask::Detect),
         }

@@ -38,7 +38,10 @@ pub struct PredictArgs {
     /// Override the window stride in seconds.
     #[arg(long, hide_short_help = true, help_heading = "Windowing")]
     stride: Option<f32>,
-    /// Results per window. Defaults to five classes or all above-threshold tags.
+    /// Estimate the noise floor from up to 60 seconds of preceding audio on YOLO11.
+    #[arg(long, hide_short_help = true, help_heading = "Windowing")]
+    rolling_floor: bool,
+    /// Limit classes or tags per window (per recording with --aggregate).
     #[arg(long)]
     top_k: Option<NonZeroUsize>,
     /// Rank once per recording using mean class scores or maximum tag scores.
@@ -51,7 +54,7 @@ pub struct PredictArgs {
     #[arg(long, value_name = "FILE", conflicts_with_all = ["embeddings", "patch_embeddings"])]
     classes: Option<PathBuf>,
     /// Keep the strongest N detections across each recording after suppression.
-    #[arg(long, hide_short_help = true, help_heading = "Detections")]
+    #[arg(long, value_name = "N")]
     max_detections: Option<NonZeroUsize>,
     /// Minimum confidence for multi-label tags or detections.
     #[arg(long, default_value_t = 0.25)]
@@ -147,6 +150,25 @@ impl PredictArgs {
             None => self.class,
         };
         let mut predictor = self.compute.load(self.model, options)?;
+        let task = if self.embeddings || self.patch_embeddings {
+            ModelTask::Embeddings
+        } else {
+            predictor.task()
+        };
+        match task {
+            ModelTask::Detect => ensure!(
+                self.top_k.is_none() && !self.aggregate,
+                "use --max-detections to limit detections per recording. --top-k and --aggregate rank classes or tags"
+            ),
+            ModelTask::Classify | ModelTask::Tag => ensure!(
+                self.max_detections.is_none(),
+                "use --top-k to limit classes or tags. --max-detections requires a detector"
+            ),
+            ModelTask::Embeddings => ensure!(
+                self.top_k.is_none() && self.max_detections.is_none() && !self.aggregate,
+                "embeddings have no labels to rank. Omit --top-k, --max-detections and --aggregate"
+            ),
+        }
         if !names.is_empty() {
             predictor = predictor.with_classes(names).context(
                 "selecting classes (list names with waylon info --model <MODEL> --classes)",
@@ -154,14 +176,9 @@ impl PredictArgs {
         }
         let format = self.format.unwrap_or_default();
         if self.csv.is_some() || format != Format::Json {
+            ensure!(task != ModelTask::Embeddings, "use JSON for embeddings");
             ensure!(
-                !self.embeddings
-                    && !self.patch_embeddings
-                    && predictor.task() != ModelTask::Embeddings,
-                "use JSON for embeddings"
-            );
-            ensure!(
-                format != Format::Raven || predictor.task() == ModelTask::Detect,
+                format != Format::Raven || task == ModelTask::Detect,
                 "Raven requires detection results"
             );
         }
@@ -170,6 +187,7 @@ impl PredictArgs {
             stride: self.stride,
             top_k: self.top_k.map(NonZeroUsize::get),
             aggregate: self.aggregate,
+            rolling_floor: self.rolling_floor,
             max_detections: self.max_detections.map(NonZeroUsize::get),
             embeddings: self.embeddings,
             patch_embeddings: self.patch_embeddings,

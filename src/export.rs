@@ -183,7 +183,7 @@ fn snapshot(
                 let count = if predictor.model_id() == ModelId::Net2d {
                     50.min(h * w)
                 } else {
-                    300.min(h * w * predictor.class_names().len())
+                    crate::postprocess::WINDOW_LIMIT.min(h * w * predictor.class_names().len())
                 };
                 for name in [
                     "scores",
@@ -216,6 +216,8 @@ fn snapshot(
         "dynamic_batch":options.dynamic_batch, "frames":frames, "samples":samples,
         "window":predictor.frontend.window(), "filterbank":predictor.frontend.filterbank(),
         "secondary_band":predictor.frontend.secondary_band(),
+        "spectral_frames": cfg.stft_frames(),
+        "inferno": predictor.model_id().is_yolo11().then_some(crate::features::INFERNO.as_slice()),
         "padding":cfg.padding(), "pcen_coefficient":cfg.pcen_coefficient(), "shapes":shapes,
     });
     fs::write(dir.join("export.json"), serde_json::to_vec(&metadata)?)?;
@@ -227,6 +229,10 @@ fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
         ("convert.py", include_str!("../tools/onnx/convert.py")),
         ("deployment.py", include_str!("../tools/onnx/deployment.py")),
         ("frontend.py", include_str!("../tools/onnx/frontend.py")),
+        (
+            "frontend_floor.py",
+            include_str!("../tools/onnx/frontend_floor.py"),
+        ),
         (
             "frontend_ast.py",
             include_str!("../tools/onnx/frontend_ast.py"),
@@ -250,6 +256,7 @@ fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
             include_str!("../tools/onnx/efficientnet.py"),
         ),
         ("net2d.py", include_str!("../tools/onnx/net2d.py")),
+        ("yolo11.py", include_str!("../tools/onnx/yolo11.py")),
         (
             "efficientnet_v2.py",
             include_str!("../tools/onnx/efficientnet_v2.py"),

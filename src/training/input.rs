@@ -27,6 +27,10 @@ pub struct AudioOverrides {
     #[arg(long, hide_short_help = true)]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub n_fft: Option<usize>,
+    /// Length of the analysis window in samples, up to the FFT size.
+    #[arg(long, hide_short_help = true)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub win_length: Option<usize>,
     /// Samples between analysis frames.
     #[arg(long, hide_short_help = true)]
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -64,6 +68,7 @@ impl AudioOverrides {
         self.window_size = other.window_size.or(self.window_size);
         self.stride = other.stride.or(other.window_size).or(self.stride);
         self.n_fft = other.n_fft.or(self.n_fft);
+        self.win_length = other.win_length.or(self.win_length);
         self.hop_length = other.hop_length.or(self.hop_length);
         self.n_bins = other.n_bins.or(self.n_bins);
         self.f_min = other.f_min.or(self.f_min);
@@ -79,6 +84,7 @@ impl AudioOverrides {
             window_size: self.window_size.unwrap_or(base.window_size),
             stride: self.stride.or(self.window_size).unwrap_or(base.stride),
             n_fft: self.n_fft.unwrap_or(base.n_fft),
+            win_length: self.win_length.or(base.win_length),
             hop_length: self.hop_length.unwrap_or(base.hop_length),
             n_bins: self.n_bins.unwrap_or(base.n_bins),
             f_min: self.f_min.unwrap_or(base.f_min),

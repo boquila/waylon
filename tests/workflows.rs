@@ -591,6 +591,19 @@ fn detection_bounds_dry_run_and_export_only_from_checkpoint() -> Result<()> {
         "--output",
         "events.bpk",
     ]);
+    reject(
+        &p,
+        &[
+            "predict",
+            "--model",
+            "events.bpk",
+            "--source",
+            "demo/val/002.wav",
+            "--top-k",
+            "1",
+        ],
+        "use --max-detections",
+    );
     let output = json(p.run(&[
         "predict",
         "--model",

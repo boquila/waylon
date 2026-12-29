@@ -185,7 +185,7 @@ impl Detector {
     }
 }
 
-fn fuse(x: Tensor<4>, skip: Tensor<4>) -> Tensor<4> {
+pub(super) fn fuse(x: Tensor<4>, skip: Tensor<4>) -> Tensor<4> {
     let [_, _, f, t] = skip.dims();
     let up = Interpolate2dConfig::new()
         .with_output_size(Some([f, t]))

@@ -69,7 +69,7 @@ impl ModelId {
 
     /// A verified download is available, directly or via a format conversion.
     pub const fn has_pretrained_weights(self) -> bool {
-        self.has_official_weights() || matches!(self, Self::EfficientNetB3)
+        self.has_official_weights() || matches!(self, Self::EfficientNetB3 | Self::Yolo11s)
     }
 
     fn converter(self) -> Result<&'static str> {
@@ -82,6 +82,7 @@ impl ModelId {
             Self::EfficientNetDual => include_str!("../tools/efficientnet_dual/convert.py"),
             Self::EfficientNetV2S => include_str!("../tools/efficientnet_v2/convert.py"),
             Self::Net2d => include_str!("../tools/net2d/convert.py"),
+            Self::Yolo11n | Self::Yolo11s => include_str!("../tools/yolo11/convert.py"),
             Self::AstTiny | Self::AstBase => include_str!("../tools/ast/convert.py"),
             _ => {
                 bail!("{self} has no upstream converter. Use --state for a native tensor snapshot")
@@ -163,7 +164,7 @@ pub fn import_weights(
             "{architecture} does not support {task}"
         );
         match architecture {
-            ModelId::Net2d => {}
+            ModelId::Net2d | ModelId::Yolo11n | ModelId::Yolo11s => {}
             ModelId::Cnn6 => ensure!(
                 task == ModelTask::Tag,
                 "the CNN6 converter imports an AudioSet tagger"

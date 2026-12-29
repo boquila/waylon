@@ -46,3 +46,12 @@ Use a [BatDetect2](https://github.com/macaodha/batdetect2) Net2DFast waveform gr
 waylon pack-weights --architecture net2d --source detector.onnx
 waylon predict --model net2d.bpk --source recording.wav --stride 0.25
 ```
+
+## YOLO11s
+
+```console
+waylon pack-weights --architecture yolo11s --pretrained
+waylon predict --model yolo11s.bpk --source recording.wav --rolling-floor --confidence 0.15
+```
+
+Uses [BirdBox weights](https://github.com/birdnet-team/BirdBox/releases/tag/v2.2.2) with Waylon’s overlap suppression. `--rolling-floor` estimates noise over the last minute. ONNX uses each three-second clip.

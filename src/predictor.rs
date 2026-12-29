@@ -2,6 +2,7 @@ use crate::{
     Audio, AudioConfig, AudioInfo, AudioSource, Classification, Detection, Device, Embeddings,
     Frontend, ModelId, ModelSpec, ModelTask, PatchEmbeddings, Prediction, Result, WindowEmbedding,
     artifact,
+    features::{Framing, RollingFloor},
     models::{AudioNet, Output},
     postprocess,
 };
@@ -65,6 +66,9 @@ pub struct WindowOptions {
     /// Rank once per recording. Average class scores by window duration or
     /// take the maximum tag scores before applying class and result limits.
     pub aggregate: bool,
+    /// Estimate each band's noise floor over the last minute of the source.
+    /// Only available with clip framing on the log-floor frontend.
+    pub rolling_floor: bool,
     /// Keep up to this many strongest detections per recording after suppression.
     pub max_detections: Option<usize>,
     /// Request embeddings regardless of the model's training task.
@@ -79,6 +83,7 @@ impl Default for WindowOptions {
             stride: None,
             top_k: None,
             aggregate: false,
+            rolling_floor: false,
             max_detections: None,
             embeddings: false,
             patch_embeddings: false,
@@ -125,6 +130,14 @@ pub struct Predictor {
     pub(crate) device: Device,
     options: PredictOptions,
     report_classes: Option<Vec<bool>>,
+}
+
+/// Live inputs present a sequence of one-window sources that share history.
+/// File inputs start a new history for each recording.
+enum ReadMode<'a, 'p> {
+    Strict,
+    Recover,
+    Live(&'a mut RollingFloor<'p>, usize),
 }
 
 impl Predictor {
@@ -444,9 +457,13 @@ impl Predictor {
         I::IntoIter: ExactSizeIterator,
         I::Item: Into<AudioSource<'a>>,
     {
-        self.infer_batch(sources.into_iter().map(Into::into), options, false)?
-            .into_iter()
-            .collect()
+        self.infer_batch(
+            sources.into_iter().map(Into::into),
+            options,
+            ReadMode::Strict,
+        )?
+        .into_iter()
+        .collect()
     }
 
     /// Return one result per input, keeping the other recordings when a
@@ -462,14 +479,32 @@ impl Predictor {
         I::IntoIter: ExactSizeIterator,
         I::Item: Into<AudioSource<'a>>,
     {
-        self.infer_batch(sources.into_iter().map(Into::into), options, true)
+        self.infer_batch(
+            sources.into_iter().map(Into::into),
+            options,
+            ReadMode::Recover,
+        )
     }
 
-    fn infer_batch<'a>(
-        &self,
+    pub(crate) fn stream_batch<'a, 'p>(
+        &'p self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
-        keep_going: bool,
+        floor: Option<&mut RollingFloor<'p>>,
+        start: usize,
+    ) -> Result<Vec<Prediction>> {
+        let mode = floor.map_or(ReadMode::Strict, |floor| ReadMode::Live(floor, start));
+        self.infer_batch(sources, options, mode)?
+            .into_iter()
+            .map(|row| row.map(|(prediction, _)| prediction))
+            .collect()
+    }
+
+    fn infer_batch<'a, 'p>(
+        &'p self,
+        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
+        options: WindowOptions,
+        read_mode: ReadMode<'_, 'p>,
     ) -> Result<Vec<Result<(Prediction, AudioInfo)>>> {
         let mut recordings = Vec::new();
         recordings.resize_with(sources.len(), RecordingOutput::default);
@@ -482,7 +517,7 @@ impl Predictor {
             !options.aggregate || matches!(mode, ModelTask::Classify | ModelTask::Tag),
             "aggregation requires classification or tagging scores"
         );
-        let info = self.visit_sources(sources, options, keep_going, |batch, tensor| {
+        let info = self.visit_sources(sources, options, read_mode, |batch, tensor| {
             match mode {
                 ModelTask::Classify | ModelTask::Tag => {
                     let scores = self.scores(tensor)?;
@@ -858,6 +893,16 @@ impl Predictor {
             .map(|s| (f64::from(s) * f64::from(cfg.sample_rate)).round() as usize)
             .unwrap_or_else(|| cfg.stride_samples());
         crate::audio::validate_window(cfg.window_samples(), stride)?;
+        if options.rolling_floor {
+            ensure!(
+                cfg.framing == Framing::Clip,
+                "a rolling noise floor requires the log-floor clip preset"
+            );
+            ensure!(
+                stride.is_multiple_of(cfg.hop_length),
+                "the rolling noise floor needs a stride aligned to the spectrogram hop. Try 1.5 seconds"
+            );
+        }
         Ok(stride)
     }
 
@@ -867,16 +912,16 @@ impl Predictor {
         options: WindowOptions,
         action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
     ) -> Result<Vec<AudioInfo>> {
-        self.visit_sources(sources, options, false, action)?
+        self.visit_sources(sources, options, ReadMode::Strict, action)?
             .into_iter()
             .collect()
     }
 
-    fn visit_sources<'a>(
-        &self,
+    fn visit_sources<'a, 'p>(
+        &'p self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
-        keep_going: bool,
+        mut mode: ReadMode<'_, 'p>,
         mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
     ) -> Result<Vec<Result<AudioInfo>>> {
         let stride = self.window_stride(options)?;
@@ -901,13 +946,28 @@ impl Predictor {
         let grouped = sources.len() > 1;
         let mut infos = Vec::with_capacity(sources.len());
         for (recording, source) in sources.enumerate() {
+            let mut local;
+            let (mut floor, offset) = match &mut mode {
+                ReadMode::Live(floor, start) => (Some(&mut **floor), *start + recording * stride),
+                _ if options.rolling_floor => {
+                    local = self.frontend.rolling_floor()?;
+                    (Some(&mut local), 0)
+                }
+                _ => (None, 0),
+            };
             // A callback can process windows from several sources. Only an
             // error from the individual decoder can be isolated safely.
             let mut in_callback = false;
             let info =
                 source.visit_windows(cfg.sample_rate, cfg.window_samples(), stride, |window| {
                     in_callback = true;
-                    features.push(window.samples)?;
+                    if let Some(floor) = &mut floor {
+                        features.push_features(
+                            floor.extract(offset + window.start_sample, window.samples)?,
+                        )?;
+                    } else {
+                        features.push(window.samples)?;
+                    }
                     spans.push(Span {
                         recording,
                         start: window.start_time,
@@ -925,7 +985,7 @@ impl Predictor {
             } else {
                 info
             };
-            if keep_going && !in_callback {
+            if matches!(mode, ReadMode::Recover) && !in_callback {
                 infos.push(info);
             } else {
                 infos.push(Ok(info?));
@@ -967,6 +1027,72 @@ pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rolling_floor_survives_live_chunks_and_resets_between_recordings() -> Result<()> {
+        let device = Device::flex();
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Embeddings, vec![]);
+        spec.audio = AudioConfig::yolo11();
+        let rate = spec.audio.sample_rate;
+        let net = spec.init(&device)?;
+        let predictor = Predictor::from_parts(spec, net, PredictOptions::default(), device)?;
+        let options = WindowOptions {
+            rolling_floor: true,
+            batch: 2,
+            ..Default::default()
+        };
+        assert!(
+            predictor
+                .stream(WindowOptions {
+                    stride: Some(0.8),
+                    ..options
+                })
+                .is_err()
+        );
+        // Quiet opening, abrupt gain change, and a final partial window.
+        let samples: Vec<_> = (0..168_101u32)
+            .map(|i| {
+                let noise = i.wrapping_mul(3_073_515_841) as i32 as f32 / i32::MAX as f32;
+                noise * if i < 96_000 { 0.001 } else { 0.8 }
+            })
+            .collect();
+        let first = &samples[..96_000];
+        let references = predictor.inference_batch(
+            [
+                AudioSource::mono(&samples, rate),
+                AudioSource::mono(first, rate),
+            ],
+            options,
+        )?;
+        let expected = &references[0].embeddings().unwrap().windows;
+        let close = |a: &WindowEmbedding, b: &WindowEmbedding| {
+            assert_eq!((a.start_time, a.end_time), (b.start_time, b.end_time));
+            for (x, y) in a.embedding.iter().zip(&b.embedding) {
+                assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+            }
+        };
+        assert_eq!(expected.len(), 3);
+        close(
+            &expected[0],
+            &references[1].embeddings().unwrap().windows[0],
+        );
+        for size in [701, 150_000] {
+            let mut stream = predictor.stream(options)?;
+            let mut actual = Vec::new();
+            for block in samples.chunks(size) {
+                actual.extend(stream.push(block)?);
+            }
+            actual.extend(stream.finish()?);
+            assert_eq!(actual.len(), expected.len());
+            for (window, reference) in actual.iter().zip(expected) {
+                close(
+                    &window.prediction.embeddings().unwrap().windows[0],
+                    reference,
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn fp16_requires_ast_base_and_wgpu() -> Result<()> {

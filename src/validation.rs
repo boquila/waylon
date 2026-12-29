@@ -67,6 +67,8 @@ pub struct ValidationOptions {
     pub iou: f32,
     /// Limit detections per recording after class-aware suppression.
     pub max_detections: Option<usize>,
+    /// Use the previous minute of audio to estimate the log-floor background.
+    pub rolling_floor: bool,
     pub split: Split,
 }
 
@@ -78,6 +80,7 @@ impl Default for ValidationOptions {
             confidence: options.confidence,
             iou: options.iou,
             max_detections: None,
+            rolling_floor: false,
             split: Split::Val,
         }
     }
@@ -136,6 +139,7 @@ pub(crate) fn validate_by(
     let windows = WindowOptions {
         batch: options.batch,
         max_detections: options.max_detections,
+        rolling_floor: options.rolling_floor,
         ..Default::default()
     };
 

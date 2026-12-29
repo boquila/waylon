@@ -6,7 +6,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use crate::{AudioConfig, Device, ModelId, ModelTask, Result, models::AudioNet};
+use crate::{
+    AudioConfig, Device, ModelId, ModelTask, Result,
+    features::{Compression, Framing},
+    models::AudioNet,
+};
 use anyhow::{Context, ensure};
 use burn_pack::{Bytes, Reader, Writer};
 use burn_store::{ApplyResult, BurnpackStore, ModuleSnapshot, SafetensorsStore};
@@ -50,6 +54,7 @@ impl ModelId {
             Self::Cnn6 => AudioConfig::cnn6(),
             Self::MobileNetV1 => AudioConfig::mobilenet_v1(),
             Self::Net2d => AudioConfig::net2d(),
+            Self::Yolo11n | Self::Yolo11s => AudioConfig::yolo11(),
             Self::EfficientNetV2S => AudioConfig::efficientnet_v2_s(),
             Self::EfficientNetDual => AudioConfig::efficientnet_dual(),
             Self::EfficientNetB0 | Self::EfficientNetB3 => AudioConfig::efficientnet_b3(),
@@ -65,6 +70,27 @@ impl ModelId {
     pub fn default_input_size(self) -> [usize; 2] {
         let audio = self.audio_config();
         [audio.n_bins, audio.frames()]
+    }
+
+    fn check_frontend(self, audio: &AudioConfig) -> Result<()> {
+        let required = match self {
+            Self::EfficientNetDual if audio.compression != Compression::DualPower => "dual-power",
+            Self::EfficientNetV2S if audio.compression != Compression::DbImage => "normalized dB",
+            Self::Net2d if audio.compression != Compression::PcenDenoise => "PCEN denoising",
+            Self::Yolo11n | Self::Yolo11s if audio.framing != Framing::Clip => "log-floor clip",
+            _ => return Ok(()),
+        };
+        anyhow::bail!("{self} requires its {required} frontend")
+    }
+
+    /// Use the dataset's audio settings for scratch training unless the
+    /// architecture requires a particular frontend. CLI overrides apply last.
+    #[cfg(feature = "training")]
+    pub fn training_audio(self, preferred: Option<&AudioConfig>) -> AudioConfig {
+        preferred
+            .filter(|audio| self.check_frontend(audio).is_ok())
+            .cloned()
+            .unwrap_or_else(|| self.audio_config())
     }
 }
 
@@ -83,28 +109,11 @@ impl ModelSpec {
     /// Reject mismatched class tables, tasks and spectrogram dimensions.
     pub fn validate(&self) -> Result<()> {
         self.audio.validate()?;
+        self.architecture.check_frontend(&self.audio)?;
         ensure!(
-            self.architecture != ModelId::EfficientNetDual
-                || self.audio.compression == crate::features::Compression::DualPower,
-            "efficientnet-dual requires its dual-power preset"
-        );
-        ensure!(
-            self.task != ModelTask::Detect
-                || self.audio.compression != crate::features::Compression::DualPower,
+            self.task != ModelTask::Detect || self.audio.compression != Compression::DualPower,
             "event detection needs a single continuous frequency axis"
         );
-        if self.architecture == ModelId::EfficientNetV2S {
-            ensure!(
-                self.audio.compression == crate::features::Compression::DbImage,
-                "efficientnet-v2-s requires normalized dB images. Omit audio from the manifest for the preset"
-            );
-        }
-        if self.architecture == ModelId::Net2d {
-            ensure!(
-                self.audio.compression == crate::features::Compression::PcenDenoise,
-                "net2d requires its PCEN denoising frontend. Omit audio from the manifest for the preset"
-            );
-        }
         self.architecture
             .check_shape(self.audio.n_bins, self.audio.frames())?;
         let mut names = HashSet::new();

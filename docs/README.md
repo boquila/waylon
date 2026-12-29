@@ -6,10 +6,13 @@
 
 ```console
 waylon predict --model runs/detector/exports/best.bpk --source events/val --plot plots --output results
+waylon predict --model runs/detector/exports/best.bpk --source events/val --csv events.csv --quiet
 waylon val --model runs/detector/exports/best.bpk --data events
 ```
 
 Choose new output paths. Open `plots/002.wav.svg` or read `results/002.wav.json` (seconds and Hz).
+
+Use `--class low` to filter results. For classification and tagging, `--aggregate` ranks the whole recording.
 
 ## Rust
 

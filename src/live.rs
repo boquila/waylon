@@ -16,6 +16,7 @@ pub struct WindowPrediction {
 /// A rolling buffer of mono PCM for a borrowed predictor.
 pub struct LiveStream<'a> {
     model: &'a Predictor,
+    floor: Option<crate::features::RollingFloor<'a>>,
     options: WindowOptions,
     window: usize,
     stride: usize,
@@ -27,8 +28,9 @@ impl Predictor {
     /// Start a stream at the model's sample rate. Pass arbitrary PCM blocks to
     /// [`LiveStream::push`], then call [`LiveStream::finish`] once.
     ///
-    /// Each window is independent. Detection suppression, detection limits and
-    /// embedding means apply per window. Overlaps can report the same event.
+    /// Detection suppression, detection limits and embedding means apply per
+    /// window. Overlaps can report the same event. A rolling floor, if enabled,
+    /// uses the stream's preceding audio across calls.
     pub fn stream(&self, options: WindowOptions) -> Result<LiveStream<'_>> {
         ensure!(!options.aggregate, "live streams emit individual windows");
         Ok(LiveStream {
@@ -36,6 +38,10 @@ impl Predictor {
             options,
             window: self.audio_config().window_samples(),
             stride: self.window_stride(options)?,
+            floor: options
+                .rolling_floor
+                .then(|| self.frontend.rolling_floor())
+                .transpose()?,
             start: 0,
             pending: Vec::new(),
         })
@@ -78,7 +84,9 @@ impl LiveStream<'_> {
             };
             AudioSource::mono(&block[..self.window], rate)
         });
-        let predictions = self.model.inference_batch(sources, self.options);
+        let predictions =
+            self.model
+                .stream_batch(sources, self.options, self.floor.as_mut(), self.start);
         self.pending.truncate(prior);
         let rows = predictions?
             .into_iter()
@@ -97,7 +105,7 @@ impl LiveStream<'_> {
     }
 
     /// Score a padded tail only if it includes previously uncovered samples.
-    pub fn finish(self) -> Result<Option<WindowPrediction>> {
+    pub fn finish(mut self) -> Result<Option<WindowPrediction>> {
         let overlap = if self.start == 0 {
             0
         } else {
@@ -107,7 +115,16 @@ impl LiveStream<'_> {
             return Ok(None);
         }
         let source = AudioSource::mono(&self.pending, self.model.audio_config().sample_rate);
-        let prediction = self.model.inference_with(source, self.options)?;
+        let prediction = self
+            .model
+            .stream_batch(
+                [source].into_iter(),
+                self.options,
+                self.floor.as_mut(),
+                self.start,
+            )?
+            .pop()
+            .context("missing prediction for final window")?;
         Ok(Some(self.stamp(prediction, self.start, self.pending.len())))
     }
 

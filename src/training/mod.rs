@@ -15,7 +15,7 @@ mod loss;
 pub(crate) mod pretraining;
 mod report;
 pub mod runtime;
-mod transfer;
+pub(crate) mod transfer;
 pub use checkpoint::Epoch;
 pub use distill::{DistillOptions, Method as DistillMethod, distill};
 pub use evaluate::{ValidationSummary, evaluate};

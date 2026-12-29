@@ -232,11 +232,13 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
         ModelId::EfficientNetV2S,
         ModelId::EfficientNetDual,
         ModelId::Net2d,
+        ModelId::Yolo11n,
+        ModelId::Yolo11s,
     ] {
-        let task = if id == ModelId::Net2d {
-            ModelTask::Detect
-        } else {
+        let task = if id.supports(ModelTask::Tag) {
             ModelTask::Tag
+        } else {
+            ModelTask::Detect
         };
         let mut spec = ModelSpec::new(id, task, vec!["one".into(), "two".into(), "ü".into()]);
         if matches!(id, ModelId::EfficientNetB0 | ModelId::EfficientNetB3) {
@@ -258,7 +260,10 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
             output,
             OnnxExportOptions {
                 dynamic_batch: true,
-                opset: if matches!(id, ModelId::AstTiny | ModelId::EfficientNetDual) {
+                opset: if matches!(
+                    id,
+                    ModelId::AstTiny | ModelId::EfficientNetDual | ModelId::Yolo11s
+                ) {
                     19
                 } else {
                     17

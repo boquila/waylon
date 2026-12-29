@@ -43,6 +43,18 @@ impl<'a> FeatureBatch<'a> {
         Ok(())
     }
 
+    /// Stateful frontends compute windows in order before batching.
+    pub fn push_features(&mut self, values: Vec<f32>) -> Result<()> {
+        debug_assert!(self.pending.is_empty());
+        if self.output.is_empty() {
+            self.output = values;
+        } else {
+            self.output.try_reserve(values.len())?;
+            self.output.extend(values);
+        }
+        Ok(())
+    }
+
     fn flush(&mut self) -> Result<()> {
         match self.pending.len() {
             0 => return Ok(()),
@@ -50,14 +62,7 @@ impl<'a> FeatureBatch<'a> {
                 let values = self
                     .frontend
                     .transform_window(self.pending.pop().unwrap())?;
-                if self.output.is_empty() {
-                    // Hand the feature allocation directly to Burn for batch one.
-                    self.output = values;
-                } else {
-                    self.output.try_reserve(values.len())?;
-                    self.output.extend(values);
-                }
-                return Ok(());
+                return self.push_features(values);
             }
             _ => {}
         }

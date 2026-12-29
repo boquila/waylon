@@ -15,9 +15,13 @@ mod ast;
 mod batch;
 mod denoise;
 mod dual;
+mod floor;
+mod inferno;
 mod v2;
 
 pub(crate) use batch::FeatureBatch;
+pub use floor::RollingFloor;
+pub(crate) use inferno::INFERNO;
 
 /// Spacing and shape of analysis filters.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, clap::ValueEnum)]
@@ -59,6 +63,8 @@ pub enum Compression {
     Log,
     /// Natural log of magnitude plus 0.001, with a periodic Hann window.
     LogOffset,
+    /// Power in dB relative to each band's 20th percentile in this window.
+    LogFloor,
     /// Kaldi log-mel filterbanks with per-frame pre-emphasis and AST normalization.
     Kaldi,
     /// Two squared mel projections of the real FFT, compressed by the encoder.
@@ -83,6 +89,8 @@ pub enum Framing {
     Reflect,
     /// Keep only complete analysis frames, zero-padding each to the FFT size.
     Valid,
+    /// Align 252 flat-top frames to the 256-column detector input.
+    Clip,
 }
 
 /// Audio geometry and feature extraction settings persisted with the model.
@@ -99,7 +107,7 @@ pub struct AudioConfig {
     pub stride: f32,
     /// Number of FFT points per analysis frame.
     pub n_fft: usize,
-    /// Hann window length in samples. Defaults to `n_fft`.
+    /// Analysis window length in samples. Defaults to `n_fft`.
     pub win_length: Option<usize>,
     /// Distance in samples between consecutive FFT frames.
     pub hop_length: usize,
@@ -212,6 +220,7 @@ impl AudioConfig {
     /// Number of time columns in each model input after preprocessing.
     pub fn frames(&self) -> usize {
         match self.compression {
+            Compression::LogFloor if self.framing == Framing::Clip => floor::WIDTH,
             Compression::PcenDenoise => self.stft_frames() / 2,
             Compression::DbImage => v2::frames(self),
             Compression::Kaldi => ast::frames(self),
@@ -225,6 +234,7 @@ impl AudioConfig {
             return 0;
         }
         match self.framing {
+            Framing::Clip => floor::FRAMES,
             Framing::Same => self.window_samples().div_ceil(self.hop_length),
             Framing::Reflect => (self.window_samples() / self.hop_length).saturating_add(1),
             Framing::Valid => self
@@ -238,6 +248,7 @@ impl AudioConfig {
     /// Includes extra right padding for trailing zeros of a short Hann window.
     pub fn padding(&self) -> [usize; 2] {
         match self.framing {
+            Framing::Clip => [floor::PREFIX, 0],
             Framing::Reflect => [self.n_fft / 2; 2],
             Framing::Valid => [
                 0,
@@ -302,6 +313,9 @@ impl AudioConfig {
 
     /// Validate dimensions and frequency limits before building a transform.
     pub fn validate(&self) -> Result<()> {
+        if self.framing == Framing::Clip {
+            floor::validate(self)?;
+        }
         if self.compression == Compression::Kaldi {
             ast::validate(self)?;
         }
@@ -390,8 +404,8 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
             .collect();
     }
     let (low, high) = config.bounds();
-    // HTK triangles have linear slopes in mel space. Slaney filters use mel
-    // spacing for their centers but linear slopes and area normalization in Hz.
+    // Clip framing uses HTK centers with Slaney-style slopes and normalization in Hz.
+    let area_normalized = config.scale == FrequencyScale::Slaney || config.framing == Framing::Clip;
     let rows = if config.compression == Compression::DbImage {
         v2::MEL_BANDS
     } else {
@@ -405,7 +419,7 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
         (0..rows + 2)
             .map(|i| {
                 let v = low + (high - low) * i as f64 / (rows + 1) as f64;
-                if config.scale == FrequencyScale::Slaney {
+                if area_normalized {
                     config.scale.unscale(v)
                 } else {
                     v
@@ -421,7 +435,7 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
                 Compression::DualPower | Compression::Kaldi
             ) {
                 f64::from(dual::mel(hz as f32))
-            } else if config.scale == FrequencyScale::Mel {
+            } else if config.scale == FrequencyScale::Mel && !area_normalized {
                 config.scale.scale(hz)
             } else {
                 hz
@@ -432,7 +446,7 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
         .windows(3)
         .map(|points| {
             let (left, center, right) = (points[0], points[1], points[2]);
-            let scale = if config.scale == FrequencyScale::Slaney {
+            let scale = if area_normalized {
                 2.0 / (right - left)
             } else {
                 1.0
@@ -456,6 +470,7 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
     let active = config.win_length.unwrap_or(config.n_fft);
     let mut window = vec![0.0; config.n_fft];
     let offset = match config.framing {
+        Framing::Clip => return floor::flattop(config.n_fft),
         Framing::Same | Framing::Valid => 0,
         Framing::Reflect => (config.n_fft - active) / 2,
     };
@@ -519,10 +534,11 @@ impl Band {
 #[derive(Clone)]
 enum Transform {
     Single(Arc<dyn RealToComplex<f32>>),
+    LogFloor(Arc<dyn RealToComplex<f64>>),
     Dual(dual::Dual),
 }
 
-/// Reusable, thread-safe FFT plans, Hann windows and sparse filterbanks.
+/// Reusable, thread-safe FFT plans, analysis windows and sparse filterbanks.
 #[derive(Clone)]
 pub struct Frontend {
     config: AudioConfig,
@@ -536,6 +552,11 @@ impl Frontend {
         let (primary, transform) = if config.compression == Compression::DualPower {
             let (low, plan) = dual::Dual::new(&config)?;
             (low, Transform::Dual(plan))
+        } else if config.compression == Compression::LogFloor {
+            (
+                Band::new(&config)?,
+                Transform::LogFloor(RealFftPlanner::new().plan_fft_forward(config.n_fft)),
+            )
         } else {
             (
                 Band::new(&config)?,
@@ -593,15 +614,16 @@ impl Frontend {
         let [left, right] = config.padding();
         let mut padded = vec![0.0; left + samples + right];
         padded[left..left + window.len()].copy_from_slice(window);
+        if config.framing == Framing::Clip {
+            // The first frame starts 250 samples before the clip. The source
+            // grid prepends a copy of the first half-second before framing.
+            padded.copy_within(16_000..16_000 + left, 0);
+        }
         padded
     }
 
     fn transform_window(&self, mut padded: Vec<f32>) -> Result<Vec<f32>> {
         let config = &self.config;
-        let fft = match &self.transform {
-            Transform::Single(fft) => fft,
-            Transform::Dual(plan) => return plan.extract(&self.primary, padded),
-        };
         if config.framing == Framing::Reflect {
             let samples = config.window_samples();
             let [left, _] = config.padding();
@@ -610,6 +632,13 @@ impl Frontend {
                 padded[left + samples - 1 + i] = padded[left + samples - 1 - i];
             }
         }
+        let fft = match &self.transform {
+            Transform::Single(fft) => fft,
+            Transform::LogFloor(fft) => {
+                return floor::extract(config, &self.primary, fft.as_ref(), &padded);
+            }
+            Transform::Dual(plan) => return plan.extract(&self.primary, padded),
+        };
 
         let frames = config.stft_frames();
         let mut result = vec![0.0; frames * self.primary.filters.len()];
@@ -650,7 +679,7 @@ impl Frontend {
             "non-finite FFT energy"
         );
         match config.compression {
-            Compression::DualPower => unreachable!("dual frontend handled before the single FFT"),
+            Compression::DualPower | Compression::LogFloor => unreachable!("separate FFT plans"),
             Compression::Log => {
                 for x in &mut result {
                     *x = 0.1 * x.max(1e-5).ln();

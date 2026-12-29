@@ -219,10 +219,10 @@ impl BenchArgs {
             }
         }
         for &id in &self.architecture {
-            let default = if id == ModelId::Net2d {
-                ModelTask::Detect
-            } else {
+            let default = if id.supports(ModelTask::Classify) {
                 ModelTask::Classify
+            } else {
+                ModelTask::Detect
             };
             models.push((id, None, self.task.unwrap_or(default)));
         }

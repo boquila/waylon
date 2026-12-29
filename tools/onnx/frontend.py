@@ -93,6 +93,9 @@ def frontend(g, x, spec, info):
     if compression == "kaldi":
         from frontend_ast import ast_fbank
         return ast_fbank(g, x, config, info, integers, floats)
+    if compression == "log-floor":
+        from frontend_floor import log_floor
+        return log_floor(g, x, config, info, integers, floats)
 
     left, right = info["padding"]
     mode = "reflect" if config["framing"] == "reflect" else "constant"

@@ -19,6 +19,7 @@ impl ModelId {
             Self::EfficientNetV2S => efficientnet_v2::FUSED.len() + efficientnet_v2::STAGES.len(),
             Self::EfficientNetDual => efficientnet_dual::STAGES.len(),
             Self::Net2d => 7, // Three reductions, temporal context, three expansions.
+            Self::Yolo11n | Self::Yolo11s => super::yolo11::STAGES,
         }
     }
 }
@@ -56,6 +57,8 @@ impl Encoder {
         } else if let Some(model) = &mut self.efficientnet_dual {
             model.freeze_first(count);
         } else if let Some(model) = &mut self.net2d {
+            model.freeze_first(count);
+        } else if let Some(model) = &mut self.yolo11 {
             model.freeze_first(count);
         }
         Ok(())

@@ -1,6 +1,10 @@
 use crate::{Detection, ModelSpec, event_iou};
 use std::collections::HashMap;
 
+pub(crate) mod yolo11;
+
+pub(crate) const WINDOW_LIMIT: usize = 300;
+
 /// Preserve ranking ties by class ID so CPU and GPU agree on all-zero logits.
 pub(crate) fn ranked(
     scores: &[f32],
@@ -33,6 +37,9 @@ pub(crate) fn decode(
     threshold: f32,
     selected: Option<&[bool]>,
 ) -> Vec<Detection> {
+    if spec.architecture.is_yolo11() {
+        return yolo11::decode(data, spec, threshold, selected);
+    }
     if spec.architecture == crate::ModelId::Net2d {
         return crate::models::net2d::decode_selected(
             data,
@@ -75,7 +82,7 @@ pub(crate) fn decode(
     let to_hz = |f: f32| cfg.unit_to_hz(f / height as f32);
     peaks
         .into_iter()
-        .take(300)
+        .take(WINDOW_LIMIT)
         .map(|(confidence, class_id, index)| {
             let param = |channel: usize| data[(classes + channel) * plane + index];
             let t = (index % width) as f32 + sigmoid(param(0));

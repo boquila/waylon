@@ -12,6 +12,7 @@ pub mod mobilenet;
 pub mod net2d;
 #[cfg(feature = "training")]
 mod tuning;
+pub(crate) mod yolo11;
 
 use crate::{ModelId, ModelTask, Result};
 use anyhow::ensure;
@@ -40,6 +41,8 @@ impl ModelId {
             Self::AstBase => ast::Variant::Base.channels(),
             Self::MobileNetV1 => mobilenet::CHANNELS,
             Self::Net2d => 32,
+            Self::Yolo11n => 256,
+            Self::Yolo11s => 512,
             Self::EfficientNetB0 => Variant::B0.channels(),
             Self::EfficientNetB3 => Variant::B3.channels(),
             Self::EfficientNetV2S => efficientnet_v2::CHANNELS,
@@ -102,6 +105,12 @@ impl ModelId {
                 "efficientnet-dual expects 192 frequency bins × 511 frames"
             );
         }
+        if self.is_yolo11() {
+            ensure!(
+                [bins, frames] == [256, 256],
+                "{self} expects a 256 × 256 spectrogram"
+            );
+        }
         if self == Self::Net2d {
             ensure!(
                 [bins, frames] == [128, 500],
@@ -138,6 +147,7 @@ pub struct Encoder {
     efficientnet_dual: Option<Box<efficientnet_dual::EfficientNetDual>>,
     efficientnet_v2: Option<Box<EfficientNetV2>>,
     pub(crate) net2d: Option<Box<net2d::Net2d>>,
+    pub(crate) yolo11: Option<Box<yolo11::Yolo11>>,
 }
 
 impl Encoder {
@@ -151,6 +161,7 @@ impl Encoder {
             efficientnet_dual: None,
             efficientnet_v2: None,
             net2d: None,
+            yolo11: None,
         };
         match id {
             ModelId::AstTiny | ModelId::AstBase => {
@@ -169,6 +180,9 @@ impl Encoder {
                 encoder.efficientnet_v2 = Some(Box::new(EfficientNetV2::new(device)))
             }
             ModelId::Net2d => encoder.net2d = Some(Box::new(net2d::Net2d::new(classes, device))),
+            ModelId::Yolo11n | ModelId::Yolo11s => {
+                encoder.yolo11 = Some(Box::new(yolo11::Yolo11::new(id, classes, device)));
+            }
             ModelId::EfficientNetB0 => {
                 encoder.efficientnet = Some(Box::new(EfficientNet::new(Variant::B0, device)))
             }
@@ -198,6 +212,9 @@ impl Encoder {
             return model.forward(x);
         }
         if let Some(net) = &self.net2d {
+            return net.spatial(x);
+        }
+        if let Some(net) = &self.yolo11 {
             return net.spatial(x);
         }
         if let Some(cnn) = &self.compact {
@@ -336,7 +353,7 @@ impl AudioNet {
                 .then(|| LinearConfig::new(dim, classes).init(device)),
             prototypes: (prototypes != 0)
                 .then(|| PrototypeHead::new(dim, classes, prototypes, device)),
-            detector: (task == ModelTask::Detect && id != ModelId::Net2d)
+            detector: (task == ModelTask::Detect && id.supports(ModelTask::Classify))
                 .then(|| Detector::new(id, classes, device)),
             projection: (task == ModelTask::Embeddings).then(|| Projection {
                 hidden: LinearConfig::new(dim, dim).init(device),
@@ -372,6 +389,11 @@ impl AudioNet {
             let grid = model.spatial(input);
             spatial_only(&grid);
             return Output::Dense(model.head(grid));
+        }
+        if let Some(model) = &self.encoder.yolo11 {
+            let (raw, grid) = model.forward(input);
+            spatial_only(&grid);
+            return Output::Dense(raw);
         }
         if let Some(head) = &self.detector {
             let pyramid = self

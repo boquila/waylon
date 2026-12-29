@@ -51,4 +51,4 @@ fn main() -> waylon::Result<()> {
 | `cnn6`, `mobilenet-v1` | Classify, tag, embeddings |
 | `ast-tiny`, `ast-base` | Classify, tag, embeddings |
 | `efficientnet-b0`, `efficientnet-b3`, `efficientnet-v2-s`, `efficientnet-dual` | Classify, tag, embeddings |
-| `net2d` | Detect |
+| `net2d`, `yolo11n`, `yolo11s` | Detect |
