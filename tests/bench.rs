@@ -51,6 +51,8 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
         ".",
         "--batch",
         "1,2",
+        "--threads",
+        "1",
         "--warmup",
         "0",
         "--runs",
@@ -65,6 +67,8 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
     assert_eq!(rows.len(), 2);
     for (i, row) in rows.iter().enumerate() {
         let measurement = &row["measurement"]["predict"];
+        assert_eq!(row["case"]["threads"], 1);
+        assert_eq!(measurement["threads"], 1);
         assert_eq!(measurement["batch"], i + 1);
         assert_eq!(
             measurement["inferences_per_second"],

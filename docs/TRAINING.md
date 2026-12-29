@@ -33,7 +33,7 @@ waylon pretrain --architecture ds-cnn --data recordings --batch 8 --epochs 30 --
 waylon train --model runs/features/exports/best.bpk --data sounds --train-backbone frozen --epochs 20
 ```
 
-[SimCLR](https://arxiv.org/abs/2002.05709) needs two or more windows. On [labeled folders](DATASETS.md), `--train-backbone` accepts `frozen`, a count of final stages, or `all` (default).
+SimCLR needs two or more windows. `--train-backbone` accepts `frozen`, a count of final stages, or `all`. For short clips, `frozen --no-augment` lets Waylon cache encoder outputs.
 
 ## Distillation
 

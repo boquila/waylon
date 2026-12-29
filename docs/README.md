@@ -19,10 +19,10 @@ Add `waylon = { path = "../waylon" }` under `[dependencies]` in a sibling crate.
 
 ```console
 cargo run --release --example train
-cargo run --release --example search -- --model target/waylon-example/train/exports/best.bpk --query target/waylon-example/clips/val/low/000.wav --source target/waylon-example/train/sequence.wav --top-k 3
+cargo run --release --example search
 ```
 
-Pass mono PCM with `model.inference((samples, 16_000))?`. Stream long files with `visit_scores` or `visit_embeddings`.
+Pass mono PCM with `model.inference((samples, 16_000))?`. See the [live audio example](../examples/live.rs) for microphone buffers.
 
 ## ONNX
 

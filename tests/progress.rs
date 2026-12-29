@@ -87,6 +87,129 @@ fn config_replay_and_machine_output_are_reproducible() -> Result<()> {
 }
 
 #[test]
+fn cached_frozen_training_matches_online_training_and_replays_its_source() -> Result<()> {
+    let p = Project::demo("classify");
+    let source = p.run(&[
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+        "--quiet",
+    ]);
+    for (name, budget) in [("cached", "1"), ("direct", "0")] {
+        let output = p.invoke(&[
+            "train",
+            "--model",
+            source.trim(),
+            "--data",
+            "demo",
+            "--name",
+            name,
+            "--train-backbone",
+            "frozen",
+            "--no-augment",
+            "--epochs",
+            "3",
+            "--cache-mb",
+            budget,
+            "--batch",
+            "7",
+            "--no-val",
+        ]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stderr}");
+        assert_eq!(stderr.contains("Cached 24 frozen"), name == "cached");
+    }
+    let predictions = |name: &str| -> Result<_> {
+        let dir = p.path().join("runs").join(name);
+        let predictor = waylon::Predictor::new(dir.join("exports/last.bpk"))?;
+        predictor.predict_scores(p.path().join("demo/val/low/000.wav"), Default::default())
+    };
+    let actual = predictions("cached")?;
+    let expected = predictions("direct")?;
+    assert_eq!(actual.len(), expected.len());
+    for (a, b) in actual.iter().zip(expected) {
+        for (&x, y) in a.scores.iter().zip(b.scores) {
+            assert!((x - y).abs() < 1e-5, "{x} vs {y}");
+        }
+    }
+    let request = TrainingRequest::from_config(p.path().join("runs/cached/args.yaml"))?;
+    let TrainingInitialization::Pretrained(path) = request.initialization else {
+        panic!("lost transfer initialization");
+    };
+    assert_eq!(path, p.path().join(source.trim()).canonicalize()?);
+    let output = p.invoke(&[
+        "train",
+        "--config",
+        "runs/cached/args.yaml",
+        "--epochs",
+        "1",
+        "--speed",
+        "0.1",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Cached"));
+    // Every epoch must still sample its own crop of a long recording.
+    let path = p.path().join("demo/train/low/000.wav");
+    let mut audio = waylon::Audio::from_file(&path)?;
+    audio.samples.extend_from_within(..);
+    audio.write_wav(&path)?;
+    let output = p.invoke(&[
+        "train",
+        "--config",
+        "runs/cached/args.yaml",
+        "--epochs",
+        "1",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("Cached"));
+    Ok(())
+}
+
+#[test]
+fn last_and_best_have_independent_payloads() -> Result<()> {
+    let p = Project::demo("classify");
+    p.run(&[
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+        "--ema",
+    ]);
+    let run = p.path().join("runs/train");
+    for (last, best) in [
+        ("exports/last.bpk", "exports/best.bpk"),
+        ("checkpoints/last/model.bpk", "checkpoints/best/model.bpk"),
+        ("checkpoints/last/ema.bpk", "checkpoints/best/ema.bpk"),
+        (
+            "checkpoints/last/optimizer.bpk",
+            "checkpoints/best/optimizer.bpk",
+        ),
+    ] {
+        let initial = fs::read(run.join(best))?;
+        assert_eq!(fs::read(run.join(last))?, initial);
+        fs::write(run.join(last), b"corrupt last")?;
+        assert_eq!(fs::read(run.join(best))?, initial);
+    }
+    training::validate(run.join("checkpoints/best"))?;
+    Ok(())
+}
+
+#[test]
 fn dry_run_reports_loss_and_invalid_config_never_starts_training() -> Result<()> {
     let p = Project::demo("tag");
     let output = p.run(&[

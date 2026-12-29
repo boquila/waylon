@@ -1,0 +1,117 @@
+//! Precompute exactly the part of a frozen classifier that cannot change
+//! between epochs. A random crop, augmentation or trainable stage disqualifies
+//! the run. The ordinary batch shuffler, optimizer and loss still apply.
+
+use super::{
+    AugmentConfig, Batch, Device, Loader, ModelTask, Result, Storage, TensorData, TrainOptions,
+};
+use crate::{
+    models::AudioNet,
+    predictor::values,
+    training::{BackboneTuning, TrainingEvent},
+};
+use std::cmp::Reverse;
+
+pub(super) struct Features {
+    shape: [usize; 3],
+    rows: Vec<Vec<f32>>,
+}
+
+impl Features {
+    pub(super) fn batch(&self, loader: &Loader<'_>, ids: &[usize]) -> Batch<TensorData> {
+        let [c, h, w] = self.shape;
+        let mut features = Vec::with_capacity(ids.len() * c * h * w);
+        let classes = loader.spec.class_names.len();
+        let mut labels = vec![0.; ids.len() * classes];
+        for (row, &id) in ids.iter().enumerate() {
+            features.extend_from_slice(&self.rows[id]);
+            for &label in &loader.records[id].labels {
+                labels[row * classes + label] = 1.;
+            }
+        }
+        Batch {
+            input: TensorData::new(features, [ids.len(), c, h, w]),
+            encoded: true,
+            labels,
+            sources: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl Loader<'_> {
+    pub(in crate::training) fn cache_frozen(
+        &mut self,
+        model: &AudioNet,
+        device: &Device,
+        options: &TrainOptions,
+        notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let limit = options.cache_mb.saturating_mul(1024 * 1024) / size_of::<f32>();
+        let windows = self.len();
+        let size = self.spec.audio.window_samples();
+        if options.train_backbone != BackboneTuning::Frozen
+            || !matches!(self.spec.task, ModelTask::Classify | ModelTask::Tag)
+            || self.augment != &AugmentConfig::disabled()
+            || options.teacher.is_some()
+            || windows.saturating_mul(self.spec.architecture.embedding_dim()) > limit
+            || self.storage.iter().any(|s| match s {
+                Storage::Memory(pcm) => pcm.len() > size,
+                Storage::Source(len) => *len > size,
+                Storage::Disk(_) => true,
+            })
+        {
+            return Ok(());
+        }
+        // Each recording has exactly one fixed window. Replace the largest
+        // in-memory buffers first, so PCM plus cached feature bytes never
+        // exceed the larger of the initial and final cache sizes.
+        debug_assert_eq!(windows, self.records.len());
+        let mut order: Vec<_> = (0..windows).collect();
+        order.sort_by_key(|&i| {
+            Reverse(match &self.storage[i] {
+                Storage::Memory(v) => v.len(),
+                _ => 0,
+            })
+        });
+        let spatial = model.multihead.is_some() || model.prototypes.is_some();
+        let mut rows = vec![Vec::new(); windows];
+        let mut shape = [0; 3];
+        let mut seen = 0;
+        for ids in order.chunks(options.batch_size) {
+            let input = self.prepare(ids, 0)?.into_device(device).input;
+            let output = if spatial {
+                model.encoder.spatial(input)
+            } else {
+                model
+                    .encoder
+                    .forward(input)
+                    .unsqueeze_dim::<3>(2)
+                    .unsqueeze_dim(3)
+            };
+            let [_, c, h, w] = output.dims();
+            let width = c * h * w;
+            if seen == 0 {
+                // Attention and prototype heads need the full spatial grid.
+                // Fall back before replacing any PCM if it would not fit.
+                if width.saturating_mul(windows) > limit {
+                    return Ok(());
+                }
+                shape = [c, h, w];
+                notify(TrainingEvent::Cache { seen, windows })?;
+            }
+            let batch = values(output)?;
+            for (&id, values) in ids.iter().zip(batch.chunks_exact(width)) {
+                if let Storage::Memory(pcm) = &mut self.storage[id] {
+                    *pcm = Vec::new();
+                }
+                rows[id] = values.to_vec();
+            }
+            seen += ids.len();
+            notify(TrainingEvent::Cache { seen, windows })?;
+        }
+        self.storage = Vec::new();
+        self.cached = Some(Features { shape, rows });
+        Ok(())
+    }
+}

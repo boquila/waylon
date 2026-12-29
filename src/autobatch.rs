@@ -41,6 +41,10 @@ pub fn run_probe() -> Result<()> {
 fn measure(probe: &Probe) -> Result<Option<usize>> {
     let mut child = Command::new(std::env::current_exe()?)
         .arg("__batch-probe")
+        .env(
+            "RAYON_NUM_THREADS",
+            rayon::current_num_threads().to_string(),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())

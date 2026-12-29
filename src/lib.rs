@@ -39,6 +39,10 @@ mod postprocess;
 pub use benchmark::{BenchmarkOptions, InferenceBenchmark};
 mod predictor;
 pub use predictor::{Model, PredictOptions, Predictor, WindowOptions, WindowScores};
+mod live;
+pub use live::{LiveStream, WindowPrediction};
+mod search;
+pub use search::{SearchMatch, SearchOptions, recording_paths};
 
 #[cfg(feature = "gpu")]
 mod gpu;

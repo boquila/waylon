@@ -104,6 +104,8 @@ struct Case {
     model: ModelId,
     weights: Option<PathBuf>,
     device: DeviceSelection,
+    #[serde(default)]
+    threads: Option<std::num::NonZeroUsize>,
     batch: usize,
     warmup: usize,
     runs: usize,
@@ -118,6 +120,10 @@ struct Case {
 
 impl Case {
     fn validate(&self) -> Result<()> {
+        ensure!(
+            self.device != DeviceSelection::Auto,
+            "a saved benchmark must specify the measured CPU or GPU device"
+        );
         ensure!(
             self.batch > 0
                 && self.runs > 0
@@ -245,7 +251,8 @@ impl BenchArgs {
                     mode,
                     model,
                     weights: weights.clone(),
-                    device: self.device.unwrap_or(DeviceSelection::Cpu),
+                    device: self.device.unwrap_or(DeviceSelection::Cpu).selected(),
+                    threads: std::num::NonZeroUsize::new(rayon::current_num_threads()),
                     batch,
                     warmup: self.warmup.unwrap_or(if training { 2 } else { 3 }),
                     runs: self.runs.unwrap_or(if training { 5 } else { 20 }),
@@ -266,6 +273,8 @@ struct PredictionTiming {
     model: ModelId,
     task: ModelTask,
     device: DeviceSelection,
+    #[serde(default)]
+    threads: usize,
     batch: usize,
     input_size: [usize; 2],
     sample_rate: u32,
@@ -301,6 +310,7 @@ fn predict(case: &Case) -> Result<PredictionTiming> {
         model: case.model,
         task: predictor.task(),
         device: case.device,
+        threads: rayon::current_num_threads(),
         batch: case.batch,
         input_size: predictor.input_size(),
         sample_rate: cfg.sample_rate,
@@ -512,6 +522,12 @@ fn measure(case: Case, fingerprint: bool) -> Result<Row> {
 fn isolated(case: &Case) -> Result<Row> {
     let mut child = Command::new(std::env::current_exe()?)
         .args(["bench", "--worker"])
+        .env(
+            "RAYON_NUM_THREADS",
+            case.threads
+                .map_or_else(rayon::current_num_threads, |n| n.get())
+                .to_string(),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -607,10 +623,7 @@ impl Row {
         println!(
             "{}  {}  batch {}  {detail}\n  {:.1} windows/s  {:.1}× real time{delta}",
             self.case.model,
-            match self.case.device {
-                DeviceSelection::Cpu => "CPU",
-                DeviceSelection::Gpu => "GPU",
-            },
+            self.case.device.label(),
             self.case.batch,
             self.windows_per_second,
             self.audio_seconds_per_second

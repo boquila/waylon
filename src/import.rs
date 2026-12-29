@@ -25,22 +25,37 @@ pub struct ImportOptions {
     #[arg(long)]
     pub labels: Option<PathBuf>,
     /// CSV column containing the class names.
-    #[arg(long, requires = "labels")]
+    #[arg(
+        long,
+        requires = "labels",
+        hide_short_help = true,
+        help_heading = "Conversion"
+    )]
     pub label_column: Option<String>,
     /// CSV column containing zero-based class indices.
-    #[arg(long, requires = "labels")]
+    #[arg(
+        long,
+        requires = "labels",
+        hide_short_help = true,
+        help_heading = "Conversion"
+    )]
     pub index_column: Option<String>,
     /// Override the converted task. Use embeddings to drop a classification head.
     #[arg(long)]
     pub task: Option<ModelTask>,
     /// Multiply EfficientNet-B0/B3 logits by this positive factor.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Conversion")]
     pub logit_scale: Option<f32>,
     /// Add to EfficientNet-B0/B3 logits after scaling.
-    #[arg(long, allow_hyphen_values = true)]
+    #[arg(
+        long,
+        allow_hyphen_values = true,
+        hide_short_help = true,
+        help_heading = "Conversion"
+    )]
     pub logit_bias: Option<f32>,
     /// Python executable with converter dependencies. Defaults to WAYLON_PYTHON or uv.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Conversion")]
     pub python: Option<PathBuf>,
 }
 

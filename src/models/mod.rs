@@ -223,7 +223,7 @@ impl Encoder {
         (spatial, embedding)
     }
 
-    fn pool(&self, spatial: Tensor<4>) -> Tensor<2> {
+    pub(crate) fn pool(&self, spatial: Tensor<4>) -> Tensor<2> {
         if let Some(model) = &self.efficientnet_dual {
             return model.pool(spatial);
         }
@@ -349,10 +349,14 @@ impl AudioNet {
         if let Some(head) = &self.prototypes {
             return Output::Logits(head.forward(self.encoder.spatial(input)));
         }
-        let (spatial, mut embedding) = self.encoder.encode(input);
+        let (spatial, embedding) = self.encoder.encode(input);
         if let Some(head) = &self.multihead {
             return Output::Logits(head.forward(spatial, embedding));
         }
+        self.forward_embedding(embedding)
+    }
+
+    pub(crate) fn forward_embedding(&self, mut embedding: Tensor<2>) -> Output {
         if let Some(norm) = &self.classifier_norm {
             embedding = norm.forward(embedding);
         }

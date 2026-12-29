@@ -21,37 +21,52 @@ pub struct TrainArgs {
     /// Train from scratch. See 'waylon models' for names.
     #[arg(long, hide_possible_values = true)]
     architecture: Option<ModelId>,
-    /// Transfer a pretrained Burnpack onto a new task or label set.
-    #[arg(long)]
+    /// Fine-tune pretrained weights.
+    #[arg(long, value_name = "FILE")]
     model: Option<PathBuf>,
-    /// Start a fresh run from YAML or a saved args.yaml. CLI settings take precedence.
-    #[arg(long)]
+    /// Use YAML or a saved args.yaml. CLI flags take precedence.
+    #[arg(long, value_name = "YAML")]
     config: Option<PathBuf>,
-    /// Continue a full checkpoint, e.g. runs/train/checkpoints/last.
-    #[arg(long)]
+    /// Resume a checkpoint directory.
+    #[arg(long, value_name = "DIR")]
     resume: Option<PathBuf>,
-    /// Dataset YAML, class folders or unlabeled audio for pretraining.
+    /// Dataset YAML or audio folders.
     #[arg(long, required_unless_present_any = ["resume", "config"], conflicts_with = "resume")]
     data: Option<PathBuf>,
-    /// Total epochs. A larger total extends a resumed constant-rate run.
+    /// Total epochs, including any resumed epochs.
     #[arg(long)]
     epochs: Option<usize>,
     /// Run one forward and backward pass without writing artifacts.
     #[arg(long)]
     dry_run: bool,
     /// Emit one JSON line at startup, per epoch and on completion.
-    #[arg(long, conflicts_with = "quiet")]
+    #[arg(
+        long,
+        conflicts_with = "quiet",
+        hide_short_help = true,
+        help_heading = "Reporting"
+    )]
     json: bool,
     /// Print only the best model path, or the run directory with --no-export.
-    #[arg(short, long)]
+    #[arg(short, long, hide_short_help = true, help_heading = "Reporting")]
     quiet: bool,
     #[arg(long, value_enum, default_value = "cpu")]
     device: DeviceSelection,
     /// Parent of the run directory.
-    #[arg(long, default_value = "runs")]
+    #[arg(
+        long,
+        default_value = "runs",
+        hide_short_help = true,
+        help_heading = "Reporting"
+    )]
     project: PathBuf,
     /// A numeric suffix is added when this name is taken.
-    #[arg(long, default_value = "train")]
+    #[arg(
+        long,
+        default_value = "train",
+        hide_short_help = true,
+        help_heading = "Reporting"
+    )]
     name: String,
     #[command(flatten)]
     settings: Settings,
@@ -62,74 +77,113 @@ pub struct TrainArgs {
 #[derive(Debug, Args)]
 #[group(id = "settings", multiple = true, conflicts_with = "resume")]
 struct Settings {
-    /// Examples per microbatch. Use -1 to probe training memory on the selected device.
+    /// Windows per batch. Use -1 for AutoBatch.
     #[arg(long, allow_hyphen_values = true)]
     batch: Option<i64>,
     /// Number of microbatches per optimizer update.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     accumulation: Option<usize>,
-    #[arg(long)]
+    /// Shuffle, weight initialization and augmentation seed.
+    #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     seed: Option<u64>,
     /// Starting AdamW rate, default 0.001.
     #[arg(long)]
     learning_rate: Option<f64>,
-    #[arg(long)]
+    /// AdamW weight decay, default 0.0001.
+    #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     weight_decay: Option<f32>,
     /// Validate and export an exponential moving average of model weights.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     ema: bool,
     /// Decay the learning rate to 1% with a cosine schedule.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     cosine: bool,
-    /// Train all weights (default), just the head (frozen), or the last N encoder stages and head.
+    /// Train all layers, just the head, or the last N stages.
     #[arg(long, value_name = "all|frozen|N")]
     train_backbone: Option<BackboneTuning>,
     /// Spatial prototypes per class for EfficientNet. Zero selects a linear head.
-    #[arg(long)]
+    #[arg(
+        long,
+        hide_short_help = true,
+        help_heading = "Transfer and pretraining"
+    )]
     prototypes: Option<usize>,
     /// Temperature of the self-supervised contrastive objective.
-    #[arg(long)]
+    #[arg(
+        long,
+        hide_short_help = true,
+        help_heading = "Transfer and pretraining"
+    )]
     temperature: Option<f32>,
     /// Distill class scores or embedding similarities from this frozen Burnpack.
-    #[arg(long)]
+    #[arg(
+        long,
+        hide_short_help = true,
+        help_heading = "Transfer and pretraining"
+    )]
     teacher: Option<PathBuf>,
     /// Fraction of loss assigned to the teacher, default 0.5.
-    #[arg(long)]
+    #[arg(
+        long,
+        hide_short_help = true,
+        help_heading = "Transfer and pretraining"
+    )]
     teacher_weight: Option<f32>,
     /// Teacher softening temperature for classification and tagging, default 2.
-    #[arg(long)]
+    #[arg(
+        long,
+        hide_short_help = true,
+        help_heading = "Transfer and pretraining"
+    )]
     teacher_temperature: Option<f32>,
     /// Supervised EfficientNet pretraining. Switch from source prediction
     /// to prototype self-distillation after N epochs (default four prototypes).
-    #[arg(long,conflicts_with_all=["teacher","cosine","mixup"])]
+    #[arg(long,conflicts_with_all=["teacher","cosine","mixup"], hide_short_help = true, help_heading = "Transfer and pretraining")]
     self_distill_after: Option<usize>,
     /// Disable random waveform and spectrogram changes.
-    #[arg(long,conflicts_with_all=["augment","background"])]
+    #[arg(long,conflicts_with_all=["augment","background"], hide_short_help = true, help_heading = "Augmentation")]
     no_augment: bool,
     /// YAML/JSON file with AugmentConfig overrides.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Augmentation")]
     augment: Option<PathBuf>,
     /// Recorded ambient noise used in place of generated white noise.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Augmentation")]
     background: Option<PathBuf>,
     /// Probability of paired feature and soft-label mixup.
-    #[arg(long, conflicts_with = "no_augment")]
+    #[arg(
+        long,
+        conflicts_with = "no_augment",
+        hide_short_help = true,
+        help_heading = "Augmentation"
+    )]
     mixup: Option<f32>,
     /// Random speed and pitch change. Use 0.1 for 90–110% playback speed.
-    #[arg(long, conflicts_with = "no_augment")]
+    #[arg(
+        long,
+        conflicts_with = "no_augment",
+        hide_short_help = true,
+        help_heading = "Augmentation"
+    )]
     speed: Option<f32>,
     /// Maximum random gain change in dB. Default 4.
-    #[arg(long, conflicts_with = "no_augment")]
+    #[arg(
+        long,
+        conflicts_with = "no_augment",
+        hide_short_help = true,
+        help_heading = "Augmentation"
+    )]
     gain_db: Option<f32>,
     /// Stop after this many epochs without improvement. Zero disables.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Validation")]
     patience: Option<usize>,
-    #[arg(long)]
+    /// Confidence threshold for tags and detections.
+    #[arg(long, hide_short_help = true, help_heading = "Validation")]
     val_confidence: Option<f32>,
-    #[arg(long)]
+    /// Overlap threshold for suppressing duplicate detections.
+    #[arg(long, hide_short_help = true, help_heading = "Validation")]
     val_iou: Option<f32>,
     /// Maximum detections kept per validation recording after suppression.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Validation")]
     max_detections: Option<usize>,
 }
 
@@ -234,8 +288,9 @@ impl TrainArgs {
         request.dry_run = self.dry_run;
         request.run_root = self.project;
         request.name = self.name;
-        let device = self.device.resolve()?;
-        let mut output = progress::Output::new(self.json, self.quiet, self.device);
+        let selected = self.device.selected();
+        let device = selected.resolve()?;
+        let mut output = progress::Output::new(self.json, self.quiet, selected);
         runtime::train_with(request, device, |event| output.update(event))?;
         Ok(())
     }

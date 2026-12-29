@@ -841,6 +841,14 @@ fn wgpu_training_and_inference_match_cpu() -> Result<()> {
     };
     let cpu = predict("cpu");
     let gpu = predict("gpu");
+    let path = p.path().join(MODEL);
+    let device = waylon::try_wgpu_device()?.0;
+    let options = PredictOptions::default();
+    let file =
+        Predictor::from_checkpoint_on_device(ModelId::TinyCnn, &path, device.clone(), options)?;
+    let bytes = Predictor::with_options_from_bytes_on_device(fs::read(path)?, device, options)?;
+    let clip = p.path().join(CLASS);
+    assert_eq!(file.inference(&clip)?, bytes.inference(&clip)?);
     assert_eq!(cpu.as_array().unwrap().len(), 2);
     for item in cpu.as_array().unwrap() {
         let other = gpu

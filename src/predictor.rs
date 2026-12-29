@@ -6,6 +6,7 @@ use crate::{
     postprocess,
 };
 use anyhow::{Context, ensure};
+use burn::module::Module;
 use burn::tensor::{
     Tensor, TensorData,
     activation::{sigmoid, softmax},
@@ -146,9 +147,9 @@ impl Predictor {
         device: Device,
         options: PredictOptions,
     ) -> Result<Self> {
-        options.validate()?;
-        let (spec, net) = artifact::load(&checkpoint.into(), &device)?;
-        Self::from_parts(spec, net, options, device)
+        Self::load(device, options, |cpu| {
+            artifact::load(&checkpoint.into(), cpu)
+        })
     }
     /// Load a Burnpack on CPU, requiring the specified architecture.
     pub fn from_checkpoint(
@@ -166,9 +167,9 @@ impl Predictor {
         device: Device,
         options: PredictOptions,
     ) -> Result<Self> {
-        options.validate()?;
-        let (spec, net) = artifact::load_for(&checkpoint.into(), &device, Some(model_id))?;
-        Self::from_parts(spec, net, options, device)
+        Self::load(device, options, |cpu| {
+            artifact::load_for(&checkpoint.into(), cpu, Some(model_id))
+        })
     }
 
     /// Load an exported training artifact, including its labels and frontend.
@@ -203,9 +204,26 @@ impl Predictor {
         device: Device,
         options: PredictOptions,
     ) -> Result<Self> {
+        Self::load(device, options, |cpu| {
+            artifact::load_bytes(artifact.as_ref(), cpu)
+        })
+    }
+
+    fn load(
+        device: Device,
+        options: PredictOptions,
+        read: impl FnOnce(&Device) -> Result<(ModelSpec, AudioNet)>,
+    ) -> Result<Self> {
         options.validate()?;
-        let (spec, net) = artifact::load_bytes(artifact.as_ref(), &device)?;
-        Self::from_parts(spec, net, options, device)
+        // Prepare weights on the host before transfer to avoid compiling GPU
+        // kernels just to fold each normalization layer once at startup.
+        let cpu = Device::flex();
+        let (spec, net) = read(&cpu)?;
+        let mut predictor = Self::from_parts(spec, net, options, device)?;
+        if predictor.device != cpu {
+            predictor.net = predictor.net.to_device(&predictor.device);
+        }
+        Ok(predictor)
     }
 
     pub(crate) fn from_parts(
@@ -643,12 +661,7 @@ impl Predictor {
         Ok((audio, result))
     }
 
-    fn visit<'a>(
-        &self,
-        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
-        options: WindowOptions,
-        mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
-    ) -> Result<Vec<AudioInfo>> {
+    pub(crate) fn window_stride(&self, options: WindowOptions) -> Result<usize> {
         ensure!(
             options.batch > 0 && options.top_k != Some(0) && options.max_detections != Some(0),
             "batch size, top-k and max-detections must be positive"
@@ -659,6 +672,17 @@ impl Predictor {
             .map(|s| (f64::from(s) * f64::from(cfg.sample_rate)).round() as usize)
             .unwrap_or_else(|| cfg.stride_samples());
         crate::audio::validate_window(cfg.window_samples(), stride)?;
+        Ok(stride)
+    }
+
+    fn visit<'a>(
+        &self,
+        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
+        options: WindowOptions,
+        mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
+    ) -> Result<Vec<AudioInfo>> {
+        let stride = self.window_stride(options)?;
+        let cfg = self.audio_config();
         let [f, t] = self.input_size();
         let mut spans = Vec::new();
         let mut features = crate::features::FeatureBatch::new(&self.frontend, options.batch);

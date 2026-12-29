@@ -11,6 +11,7 @@ mod data_cli;
 mod distill_cli;
 mod pack_cli;
 mod predict_cli;
+mod search_cli;
 #[cfg(feature = "training")]
 mod train_cli;
 
@@ -21,12 +22,35 @@ mod train_cli;
 enum DeviceSelection {
     Cpu,
     Gpu,
+    Auto,
 }
 
 impl DeviceSelection {
-    fn resolve(self) -> Result<waylon::Device> {
+    fn selected(self) -> Self {
+        if self != Self::Auto {
+            return self;
+        }
+        #[cfg(feature = "gpu")]
+        if let Ok((_, info)) = waylon::try_wgpu_device()
+            && !info.software
+        {
+            return Self::Gpu;
+        }
+        Self::Cpu
+    }
+
+    fn label(self) -> &'static str {
         match self {
+            Self::Cpu => "CPU",
+            Self::Gpu => "WGPU",
+            Self::Auto => "auto",
+        }
+    }
+
+    fn resolve(self) -> Result<waylon::Device> {
+        match self.selected() {
             Self::Cpu => Ok(waylon::Device::flex()),
+            Self::Auto => unreachable!(),
             #[cfg(feature = "gpu")]
             Self::Gpu => Ok(waylon::try_wgpu_device()?.0),
             #[cfg(not(feature = "gpu"))]
@@ -49,6 +73,9 @@ impl DeviceSelection {
   waylon predict --model runs/train/exports/best.bpk --source sounds/val"
 )]
 struct Args {
+    /// CPU compute threads. Defaults to RAYON_NUM_THREADS or available cores.
+    #[arg(long, global = true, hide_short_help = true, value_name = "N")]
+    threads: Option<std::num::NonZeroUsize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -71,9 +98,15 @@ enum Command {
     BatchProbe,
     /// Train from scratch, fine-tune weights, or resume a checkpoint.
     #[cfg(feature = "training")]
+    #[command(after_help = "Examples:
+  waylon train --architecture tiny-cnn --data sounds --epochs 20
+  waylon train --model mobilenet-v1.bpk --data sounds --train-backbone frozen --no-augment
+  waylon train --resume runs/train/checkpoints/last --epochs 40")]
     Train(train_cli::TrainArgs),
     /// Learn embeddings from two augmented views of each unlabeled window.
     #[cfg(feature = "training")]
+    #[command(after_help = "Example:
+  waylon pretrain --architecture ds-cnn --data recordings --batch 8 --epochs 30")]
     Pretrain(train_cli::TrainArgs),
     /// Train a classifier or tagger from a frozen teacher without a dataset.
     #[cfg(feature = "training")]
@@ -105,7 +138,14 @@ enum Command {
         json: bool,
     },
     /// Run a model's task on a recording or directory.
+    #[command(after_help = "Examples:
+  waylon predict --model best.bpk --source recording.wav --plot results.svg
+  waylon predict --model best.bpk --source recordings --batch 8 --json")]
     Predict(predict_cli::PredictArgs),
+    /// Find windows that sound like a query clip.
+    #[command(after_help = "Example:
+  waylon search --model best.bpk --query clip.wav --source recordings --top-k 5")]
+    Search(search_cli::SearchArgs),
     /// Measure inference or training speed and compare with a saved run.
     Bench(bench_cli::BenchArgs),
     /// Test WGPU computation and identify the selected adapter.
@@ -173,6 +213,7 @@ fn run(cmd: Command) -> Result<()> {
             }
         }
         Command::Predict(args) => args.run()?,
+        Command::Search(args) => args.run()?,
         Command::Bench(args) => args.run()?,
         Command::CheckGpu { json } => catalog_cli::check_gpu(json)?,
         Command::Data(args) => data_cli::run(args)?,
@@ -203,8 +244,17 @@ fn run(cmd: Command) -> Result<()> {
     Ok(())
 }
 
+fn start(args: Args) -> Result<()> {
+    if let Some(threads) = args.threads {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads.get())
+            .build_global()?;
+    }
+    run(args.command)
+}
+
 fn main() -> ExitCode {
-    match run(Args::parse().command) {
+    match start(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error:#}");

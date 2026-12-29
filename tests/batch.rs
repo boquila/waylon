@@ -2,7 +2,7 @@ use burn_store::{ModuleSnapshot, SafetensorsStore};
 use std::fs;
 use waylon::{
     Audio, AudioSource, Detection, Device, ModelId, ModelSpec, ModelTask, PredictOptions,
-    Prediction, Predictor, Result, WindowOptions, pack_weights_to,
+    Prediction, Predictor, Result, WindowOptions, WindowPrediction, pack_weights_to,
 };
 
 fn predictor(task: ModelTask) -> Result<Predictor> {
@@ -12,14 +12,21 @@ fn predictor(task: ModelTask) -> Result<Predictor> {
     let pack = weights.with_extension("bpk");
     let id = ModelId::TinyCnn;
     let mut spec = ModelSpec::new(id, task, vec!["a".into(), "b".into()]);
+    if task == ModelTask::Embeddings {
+        spec.class_names.clear();
+    }
     spec.audio.window_size = 0.32;
     spec.audio.stride = 0.32;
     spec.audio.n_bins = 32;
     fs::write(&manifest, serde_json::to_vec(&spec)?)?;
     let device = Device::flex();
     device.seed(42);
-    spec.init(&device)?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
+    let mut store = SafetensorsStore::from_file(&weights);
+    if task == ModelTask::Embeddings {
+        // The training-only projection is absent from inference artifacts.
+        store = store.with_regex(r"^encoder\.");
+    }
+    spec.init(&device)?.save_into(&mut store)?;
     pack_weights_to(id, weights, manifest, &pack)?;
     Predictor::with_options_from_bytes(
         fs::read(pack)?,
@@ -248,6 +255,7 @@ fn empty_batches_and_invalid_sources() -> Result<()> {
         },
     ] {
         assert!(model.inference_batch(empty, bad).is_err());
+        assert!(model.stream(bad).is_err());
     }
     let mut inputs = clips()?;
     inputs[1].samples[0] = f32::NAN;
@@ -261,5 +269,134 @@ fn empty_batches_and_invalid_sources() -> Result<()> {
         .visit_scores(&inputs[0], options, |_, _, _| anyhow::bail!("stop"))
         .unwrap_err();
     assert_eq!(err.to_string(), "stop");
+    Ok(())
+}
+
+fn live_windows(
+    model: &Predictor,
+    samples: &[f32],
+    options: WindowOptions,
+) -> Result<Vec<WindowPrediction>> {
+    let mut stream = model.stream(options)?;
+    let mut rows = vec![];
+    let mut rest = samples;
+    for size in [1, 73, 5113, 10_251, 9].into_iter().cycle() {
+        if rest.is_empty() {
+            break;
+        }
+        let (block, tail) = rest.split_at(size.min(rest.len()));
+        rows.extend(stream.push(block)?);
+        rest = tail;
+    }
+    rows.extend(stream.finish()?);
+    Ok(rows)
+}
+
+#[test]
+fn live_scores_and_patches_match_offline_across_odd_blocks() -> Result<()> {
+    let samples: Vec<_> = (0..19_553).map(|i| (i as f32 * 0.33).sin()).collect();
+    for task in [ModelTask::Classify, ModelTask::Tag, ModelTask::Embeddings] {
+        let model = predictor(task)?;
+        let options = WindowOptions {
+            batch: 3,
+            stride: Some(0.16),
+            top_k: Some(1),
+            patch_embeddings: task == ModelTask::Embeddings,
+            ..Default::default()
+        };
+        let expected = model.inference_with(AudioSource::mono(&samples, 16000), options)?;
+        let live = live_windows(&model, &samples, options)?;
+        assert_eq!(live.len(), expected.len());
+        for (i, row) in live.iter().enumerate() {
+            assert_eq!(row.start_sample, i * 2560);
+            assert_eq!(
+                row.valid_samples,
+                5120.min(samples.len() - row.start_sample)
+            );
+            let times = (row.start_time, row.end_time);
+            if let Some(embeddings) = expected.embeddings() {
+                let expected = &embeddings.windows[i];
+                let actual = row.prediction.embeddings().unwrap();
+                assert_eq!(times, (expected.start_time, expected.end_time));
+                let window = &actual.windows[0];
+                assert_eq!(times, (window.start_time, window.end_time));
+                features(&actual.audio_embedding, &expected.embedding);
+                features(&window.embedding, &expected.embedding);
+                features(
+                    &window.patch_embeddings.as_ref().unwrap().values,
+                    &expected.patch_embeddings.as_ref().unwrap().values,
+                );
+            } else {
+                let expected = &expected.classifications().unwrap()[i];
+                let actual = &row.prediction.classifications().unwrap()[0];
+                assert_eq!(times, (expected.start_time, expected.end_time));
+                assert_eq!(times, (actual.start_time, actual.end_time));
+                assert_eq!(actual.class_id, expected.class_id);
+                close(actual.confidence, expected.confidence);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_detections_are_capped_per_window_and_clipped_to_pcm() -> Result<()> {
+    let model = predictor(ModelTask::Detect)?;
+    let options = WindowOptions {
+        stride: Some(0.16),
+        max_detections: Some(2),
+        ..Default::default()
+    };
+    let samples: Vec<_> = (0..10_361).map(|i| (i as f32 * 0.33).sin()).collect();
+    let rows = live_windows(&model, &samples, options)?;
+    assert_eq!(rows.len(), 4);
+    for row in rows {
+        let pcm = &samples[row.start_sample..row.start_sample + row.valid_samples];
+        let Prediction::Detections(mut local) =
+            model.inference_with(AudioSource::mono(pcm, 16000), options)?
+        else {
+            unreachable!()
+        };
+        assert!(local.len() <= 2);
+        for event in &mut local {
+            event.start_time += row.start_time;
+            event.end_time += row.start_time;
+        }
+        let actual = row.prediction.detections().unwrap();
+        same_events(actual, &local);
+        for event in actual {
+            assert!(event.start_time >= row.start_time && event.end_time <= row.end_time);
+            assert!(event.end_time <= samples.len() as f32 / 16000.);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn live_emits_immediately_and_never_repeats_a_complete_tail() -> Result<()> {
+    let model = predictor(ModelTask::Tag)?.with_thresholds(PredictOptions {
+        confidence: 1.,
+        ..Default::default()
+    })?;
+    let options = WindowOptions {
+        batch: 8,
+        stride: Some(0.16),
+        ..Default::default()
+    };
+    assert!(model.stream(options)?.finish()?.is_none());
+    let mut stream = model.stream(options)?;
+    assert!(stream.push(&[])?.is_empty());
+    assert!(stream.push(&[0.; 5119])?.is_empty());
+    assert!(stream.push(&[0., f32::NAN]).is_err());
+    let rows = stream.push(&[0.])?;
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].prediction.is_empty());
+    assert_eq!(stream.push(&[0.; 2560])?.len(), 1);
+    assert!(stream.finish()?.is_none());
+    let mut short = model.stream(options)?;
+    assert!(short.push(&[0.])?.is_empty());
+    let tail = short.finish()?.unwrap();
+    assert_eq!((tail.start_sample, tail.valid_samples), (0, 1));
+    assert_eq!(tail.end_time, 1. / 16000.);
     Ok(())
 }

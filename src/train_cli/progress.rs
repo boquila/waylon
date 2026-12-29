@@ -47,7 +47,7 @@ impl Output {
     pub fn update(&mut self, event: TrainingEvent<'_>) -> Result<()> {
         use TrainingEvent::*;
         if self.json {
-            if !matches!(event, Step { .. }) {
+            if !matches!(event, Step { .. } | Cache { .. }) {
                 let mut out = io::stdout().lock();
                 serde_json::to_writer(&mut out, &event)?;
                 writeln!(out)?;
@@ -67,6 +67,10 @@ impl Output {
         }
         match event {
             Notice { message } => eprintln!("{message}"),
+            Cache { seen, windows } if seen == windows => {
+                eprintln!("Cached {windows} frozen encoder outputs");
+            }
+            Cache { seen: 0, windows } => eprintln!("Encoding {windows} fixed windows once…"),
             Start {
                 architecture,
                 task,
@@ -81,10 +85,7 @@ impl Output {
                     ModelTask::Tag => "mAP",
                     ModelTask::Embeddings => "retrieval top1",
                 };
-                let device = match self.device {
-                    DeviceSelection::Cpu => "CPU",
-                    DeviceSelection::Gpu => "WGPU",
-                };
+                let device = self.device.label();
                 eprintln!(
                     "{architecture}  {task}  {device}  {parameters} parameters  {windows} windows  batch {batch_size}"
                 );

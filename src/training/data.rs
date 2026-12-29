@@ -12,6 +12,8 @@ use rayon::prelude::*;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use tempfile::{NamedTempFile, TempPath};
 
+mod probe;
+
 /// The index stores offsets for dense tasks. Long recordings that exceed
 /// the RAM budget are decoded only once, then read by window.
 enum Storage {
@@ -30,6 +32,7 @@ pub(super) struct Loader<'a> {
     spec: &'a ModelSpec,
     records: &'a [Recording],
     storage: Vec<Storage>,
+    cached: Option<probe::Features>,
     entries: Vec<Index>,
     background: Option<Vec<f32>>,
     frontend: Frontend,
@@ -41,6 +44,8 @@ pub(super) struct Loader<'a> {
 
 pub(super) struct Batch<T = Tensor<4>> {
     pub input: T,
+    /// Input holds the frozen encoder output instead of a spectrogram.
+    pub encoded: bool,
     pub labels: Vec<f32>,
     pub sources: Vec<Vec<usize>>,
     pub events: Vec<Vec<Event>>,
@@ -51,6 +56,7 @@ impl Batch<TensorData> {
     pub fn into_device(self, device: &Device) -> Batch {
         Batch {
             input: Tensor::from_data(self.input, device),
+            encoded: self.encoded,
             labels: self.labels,
             sources: self.sources,
             events: self.events,
@@ -234,6 +240,7 @@ impl<'a> Loader<'a> {
             spec,
             records,
             storage,
+            cached: None,
             entries,
             background,
             frontend,
@@ -399,6 +406,9 @@ impl<'a> Loader<'a> {
     }
 
     pub fn prepare(&self, ids: &[usize], epoch: usize) -> Result<Batch<TensorData>> {
+        if let Some(cache) = &self.cached {
+            return Ok(cache.batch(self, ids));
+        }
         let mut rows = self.pool.install(|| {
             ids.par_iter()
                 .map(|&i| self.example(i, epoch))
@@ -442,6 +452,7 @@ impl<'a> Loader<'a> {
         Ok(Batch {
             sources,
             input,
+            encoded: false,
             labels,
             events,
         })

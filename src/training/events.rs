@@ -22,6 +22,8 @@ pub enum TrainingEvent<'a> {
         epochs: usize,
         run_dir: &'a Path,
     },
+    /// A fixed training set is being encoded for reuse across epochs.
+    Cache { seen: usize, windows: usize },
     /// One optimizer update, potentially covering several microbatches.
     Step {
         epoch: usize,

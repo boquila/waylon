@@ -230,22 +230,22 @@ impl TrainOptions {
 #[derive(Clone, Copy, Debug, Default, clap::Args)]
 pub struct RuntimeOverrides {
     /// Number of CPU preprocessing threads.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Data loading")]
     pub workers: Option<usize>,
     /// CPU batches to prepare ahead of training. Use 0 to disable (default 2).
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Data loading")]
     pub prefetch: Option<usize>,
-    /// Maximum mono PCM cache in MiB. Long overflow recordings use temporary storage.
-    #[arg(long)]
+    /// MiB for PCM or fixed frozen features. Set 0 to disable the memory cache.
+    #[arg(long, hide_short_help = true, help_heading = "Data loading")]
     pub cache_mb: Option<usize>,
     /// Skip validation and select by training loss.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Validation")]
     pub no_val: bool,
     /// Keep training checkpoints without deployment artifacts.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Reporting")]
     pub no_export: bool,
     /// Save a resumable checkpoint every N epochs, plus improvements and final.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Reporting")]
     pub save_period: Option<usize>,
 }
 

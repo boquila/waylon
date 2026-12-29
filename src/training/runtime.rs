@@ -266,6 +266,7 @@ fn initialize(
     let optimizer = checkpoint::optimizer(&options);
     // Probes never write checkpoint state. Keep them independent of the
     // full byte scans used to verify a resumable run or replay a report.
+    let probe = request.dry_run || benchmark;
     let state = State {
         source_classes: dataset.train.len(),
         pretrained: match &request.initialization {
@@ -273,7 +274,7 @@ fn initialize(
             _ => None,
         },
         spec,
-        dataset_fingerprint: if benchmark {
+        dataset_fingerprint: if probe {
             String::new()
         } else {
             checkpoint::fingerprint(&dataset)?
@@ -282,13 +283,13 @@ fn initialize(
         teacher_sha256: options
             .teacher
             .as_deref()
-            .filter(|_| !benchmark)
+            .filter(|_| !probe)
             .map(checkpoint::digest)
             .transpose()?,
         background_sha256: options
             .background
             .as_deref()
-            .filter(|_| !benchmark)
+            .filter(|_| !probe)
             .map(checkpoint::digest)
             .transpose()?,
         options,
@@ -418,7 +419,7 @@ fn train_inner(
             super::distill::Teacher::load(path, &state.spec, &device, options.teacher_temperature)
         })
         .transpose()?;
-    let loader = Loader::new(&dataset.train, &state.spec, options)?;
+    let mut loader = Loader::new(&dataset.train, &state.spec, options)?;
     let task = state.spec.task;
     let mut benchmark = step_limit.map(|_| {
         let cfg = &state.spec.audio;
@@ -448,6 +449,7 @@ fn train_inner(
         })?;
     }
     if !request.dry_run && benchmark.is_none() {
+        loader.cache_frozen(&model, &ad, options, notify)?;
         report::begin(&root, &state)?;
         if state.best_epoch > 0 && !root.join("checkpoints/best").exists() {
             if state.best_epoch != state.history.len() {
@@ -458,6 +460,7 @@ fn train_inner(
             }
             checkpoint::save(
                 &root.join("checkpoints/best"),
+                false,
                 &state,
                 &model,
                 ema.as_ref(),
@@ -607,27 +610,22 @@ fn train_inner(
             let checkpoints = root.join("checkpoints");
             checkpoint::save(
                 &checkpoints.join("last"),
+                improved,
                 &state,
                 &model,
                 ema.as_ref(),
                 &optimizer,
             )
-            .context("writing last checkpoint")?;
-            if improved {
-                checkpoint::save(
-                    &checkpoints.join("best"),
-                    &state,
-                    &model,
-                    ema.as_ref(),
-                    &optimizer,
-                )?;
-            }
+            .context("writing training checkpoint")?;
             if options.export_artifacts {
                 let exports = root.join("exports");
                 fs::create_dir_all(&exports)?;
-                artifact::save(&snapshot, &state.spec, &exports.join("last.bpk"), true)?;
+                let last = exports.join("last.bpk");
+                artifact::save(&snapshot, &state.spec, &last, true)?;
                 if improved {
-                    artifact::save(&snapshot, &state.spec, &exports.join("best.bpk"), true)?;
+                    let best = tempfile::NamedTempFile::new_in(&exports)?.into_temp_path();
+                    fs::copy(&last, &best)?;
+                    best.persist(exports.join("best.bpk"))?;
                 }
             }
         }

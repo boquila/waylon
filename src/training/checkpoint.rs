@@ -113,6 +113,7 @@ pub(super) fn optimizer(options: &TrainOptions) -> ModuleOptimizer {
 
 pub(super) fn save(
     root: &Path,
+    also_best: bool,
     state: &State,
     net: &AudioNet,
     ema: Option<&Ema>,
@@ -150,6 +151,30 @@ pub(super) fn save(
         stage.path().join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
+    // Both names refer to this same epoch. Serialize, download device tensors
+    // and hash each payload just once. Use independent files so a later edit
+    // to "last" can never corrupt the retained best checkpoint.
+    let best = if also_best {
+        let best = tempfile::Builder::new()
+            .prefix(".staging-")
+            .tempdir_in(dir)?;
+        for name in [MODEL, OPTIMIZER, "manifest.json", EMA] {
+            if name != EMA || ema.is_some() {
+                fs::copy(stage.path().join(name), best.path().join(name))?;
+            }
+        }
+        Some(best)
+    } else {
+        None
+    };
+    commit(root, stage)?;
+    if let Some(best) = best {
+        commit(&dir.join("best"), best)?;
+    }
+    Ok(())
+}
+
+fn commit(root: &Path, stage: tempfile::TempDir) -> Result<()> {
     // Stage every payload before moving a previous complete generation aside.
     let backup = stage.path().with_extension("previous");
     let had_previous = root.exists();

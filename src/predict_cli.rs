@@ -8,7 +8,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
-use waylon::{PredictOptions, Prediction, Predictor, Result, WindowOptions, audio::is_audio_path};
+use waylon::{PredictOptions, Prediction, Predictor, Result, WindowOptions, recording_paths};
 
 #[derive(Debug, Args)]
 pub struct PredictArgs {
@@ -24,25 +24,30 @@ pub struct PredictArgs {
     #[arg(long, default_value = "1")]
     batch: NonZeroUsize,
     /// Override the window stride in seconds.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Windowing")]
     stride: Option<f32>,
     /// Results per window. Defaults to five classes or all above-threshold tags.
     #[arg(long)]
     top_k: Option<NonZeroUsize>,
     /// Keep the strongest N detections across each recording after suppression.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Detections")]
     max_detections: Option<NonZeroUsize>,
     /// Minimum confidence for multi-label tags or detections.
     #[arg(long, default_value_t = 0.25)]
     confidence: f32,
     /// Class-aware detection suppression threshold in time × frequency.
-    #[arg(long, default_value_t = 0.45)]
+    #[arg(
+        long,
+        default_value_t = 0.45,
+        hide_short_help = true,
+        help_heading = "Detections"
+    )]
     iou: f32,
     /// Return window and recording embeddings instead of labels.
     #[arg(long)]
     embeddings: bool,
     /// Include spatial features and shape. Implies --embeddings.
-    #[arg(long)]
+    #[arg(long, hide_short_help = true, help_heading = "Embeddings")]
     patch_embeddings: bool,
     /// Write a new JSON file or a directory of per-source JSON files.
     #[arg(short, long)]
@@ -75,32 +80,7 @@ impl PredictArgs {
         if !folder && let (Some(json), Some(svg)) = (&self.output, &self.plot) {
             ensure!(json != svg, "--output and --plot need separate files");
         }
-        let paths = if folder {
-            let mut paths = Vec::new();
-            let mut pending = vec![self.source.clone()];
-            while let Some(dir) = pending.pop() {
-                for entry in
-                    fs::read_dir(&dir).with_context(|| format!("reading {}", dir.display()))?
-                {
-                    let entry = entry?;
-                    let kind = entry.file_type()?;
-                    if kind.is_dir() {
-                        pending.push(entry.path());
-                    } else if kind.is_file() && is_audio_path(entry.path()) {
-                        paths.push(entry.path());
-                    }
-                }
-            }
-            ensure!(
-                !paths.is_empty(),
-                "no supported audio files in {}",
-                self.source.display()
-            );
-            paths.sort();
-            paths
-        } else {
-            vec![self.source.clone()]
-        };
+        let paths = recording_paths(&self.source)?;
         for chunk in paths.chunks(windows.batch) {
             let results = predictor.inference_batch_with_info(chunk, windows)?;
             for (path, (prediction, info)) in chunk.iter().zip(results) {
