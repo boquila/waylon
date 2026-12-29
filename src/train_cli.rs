@@ -181,6 +181,9 @@ struct Settings {
     /// Confidence threshold for tags, active frames and detections.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     val_confidence: Option<f32>,
+    /// Smooth validation segment scores with an odd median width (1–255 frames).
+    #[arg(long, hide_short_help = true, help_heading = "Validation")]
+    median_frames: Option<usize>,
     /// Overlap threshold for suppressing duplicate detections.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     val_iou: Option<f32>,
@@ -259,6 +262,7 @@ impl Settings {
             teacher_temperature,
             patience,
             val_confidence,
+            median_frames,
             val_iou
         );
         Ok(())
@@ -338,9 +342,12 @@ pub struct ValArgs {
     /// Dataset split to evaluate.
     #[arg(long, value_enum, default_value = "val")]
     split: Split,
-    /// Tag or detection threshold for precision and recall. Defaults to the checkpoint or 0.25.
+    /// Tag or event threshold for precision and recall. Defaults to the checkpoint or 0.25.
     #[arg(long)]
     confidence: Option<f32>,
+    /// Smooth segmentation scores with an odd median width (1–255 frames).
+    #[arg(long, hide_short_help = true)]
+    median_frames: Option<usize>,
     /// Detection suppression IoU. Defaults to the checkpoint or 0.45.
     #[arg(long)]
     iou: Option<f32>,
@@ -395,6 +402,7 @@ impl ValArgs {
             self.device.resolve()?,
             ValidationOptions {
                 confidence: self.confidence.unwrap_or(defaults.confidence),
+                median_frames: self.median_frames.unwrap_or(defaults.median_frames),
                 iou: self.iou.unwrap_or(defaults.iou),
                 max_detections: self.max_detections.or(defaults.max_detections),
                 rolling_floor: self.rolling_floor,

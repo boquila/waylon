@@ -21,7 +21,10 @@ pub use distill::{DistillOptions, Method as DistillMethod, distill};
 pub use evaluate::{ValidationSummary, evaluate};
 pub use events::TrainingEvent;
 pub use input::AudioOverrides;
-pub use runtime::{export, train, train_on_device, train_with, validate, validate_with_options};
+pub use runtime::{
+    ValidationSource, checkpoint_validation_options, checkpoint_validation_settings, export, train,
+    train_on_device, train_with, validate, validate_with_options,
+};
 pub(crate) use transfer::linear as transfer_linear;
 
 use crate::{ModelId, ModelTask, Result, augmentation::AugmentConfig};
@@ -109,6 +112,8 @@ pub struct TrainOptions {
     pub self_distill_after: Option<usize>,
     pub validation_enabled: bool,
     pub val_confidence: f32,
+    /// Median width for validation of temporal segments. One disables smoothing.
+    pub median_frames: usize,
     pub val_iou: f32,
     pub max_detections: Option<usize>,
     /// Only score event centers in the nearest window during validation.
@@ -148,6 +153,7 @@ impl Default for TrainOptions {
             self_distill_after: None,
             validation_enabled: true,
             val_confidence: 0.25,
+            median_frames: 1,
             val_iou: 0.45,
             max_detections: None,
             trim_overlap: false,
@@ -214,6 +220,7 @@ impl TrainOptions {
             "teacher temperature must be finite and positive"
         );
         self.augment.validate(task)?;
+        crate::predictor::validate_median(task, self.median_frames)?;
         if let Some(after) = self.self_distill_after {
             ensure!(
                 after > 0,

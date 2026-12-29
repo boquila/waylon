@@ -1,8 +1,12 @@
-use super::{Metrics, Score};
+use super::{Counts, Metrics, Score};
 use crate::{ModelTask, Result, Segment, WindowScores, dataset::Interval};
 use anyhow::ensure;
 
 impl Metrics {
+    pub(crate) fn skip_segment_sweep(&mut self) {
+        self.segment_grid = None;
+    }
+
     /// Score one recording with segments decoded at the configured confidence
     /// and all its nonoverlapping frames in chronological order. Each frame
     /// supplies one probability per class in the evaluator's class order.
@@ -66,6 +70,9 @@ impl Metrics {
             let mut active = targets.as_slice();
             class.scores.reserve(frames.len());
             for frame in frames {
+                if let Some(grid) = &mut self.segment_grid {
+                    grid.push(id, frame);
+                }
                 while active
                     .first()
                     .is_some_and(|t| t.end_time <= frame.start_time)
@@ -80,9 +87,100 @@ impl Metrics {
                     hits: u16::from(hit),
                 });
             }
+            if let Some(grid) = &mut self.segment_grid {
+                grid.finish_class(id, &targets);
+            }
         }
         self.recordings += 1;
         Ok(())
+    }
+}
+
+// Changing a cutoff can split or join events. Re-decode the stitched frames
+// in one pass, recording only crossings of the sorted confidence thresholds.
+#[derive(Default)]
+pub(super) struct Grid {
+    trials: Vec<Trial>,
+    active: usize,
+    end: f32,
+}
+
+#[derive(Default)]
+struct Trial {
+    cutoff: f32,
+    counts: Counts,
+    start: f32,
+    // Scratch space for a single class in a single recording.
+    events: Vec<Interval>,
+}
+
+impl Grid {
+    pub(super) fn new(confidence: f32) -> Self {
+        let mut trials: Vec<_> = (1..=19)
+            .map(|step| step as f32 / 20.)
+            .chain([confidence])
+            .map(|cutoff| Trial {
+                cutoff,
+                ..Default::default()
+            })
+            .collect();
+        trials.sort_unstable_by(|a, b| a.cutoff.total_cmp(&b.cutoff));
+        trials.dedup_by(|a, b| a.cutoff == b.cutoff);
+        Self {
+            trials,
+            ..Default::default()
+        }
+    }
+
+    fn push(&mut self, id: usize, frame: &WindowScores) {
+        let score = frame.scores[id];
+        if self.active == 0 && score < self.trials[0].cutoff {
+            return;
+        }
+        if frame.start_time != self.end {
+            self.close(id, 0);
+        }
+        // The active trials are exactly the prefix at or below this score.
+        let next = self.trials.partition_point(|trial| trial.cutoff <= score);
+        if next < self.active {
+            self.close(id, next);
+        } else {
+            for trial in &mut self.trials[self.active..next] {
+                trial.start = frame.start_time;
+            }
+            self.active = next;
+        }
+        self.end = frame.end_time;
+    }
+
+    fn close(&mut self, id: usize, keep: usize) {
+        for trial in &mut self.trials[keep..self.active] {
+            trial.events.push(Interval {
+                class_id: id,
+                start_time: trial.start,
+                end_time: self.end,
+            });
+        }
+        self.active = keep;
+    }
+
+    fn finish_class(&mut self, id: usize, targets: &[Interval]) {
+        self.close(id, 0);
+        for trial in &mut self.trials {
+            trial.counts.positives += targets.len();
+            trial.counts.predicted += trial.events.len();
+            trial.counts.correct += matches(targets, &trial.events);
+            trial.events.clear();
+        }
+    }
+
+    pub(super) fn best(self) -> Option<(f64, f32)> {
+        // max_by retains the last (highest) cutoff on an exact tie.
+        self.trials
+            .into_iter()
+            .filter(|t| t.counts.correct > 0)
+            .map(|t| (t.counts.scores().2, t.cutoff))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
     }
 }
 
@@ -143,4 +241,81 @@ fn matches(targets: &[Interval], estimates: &[Interval]) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::predictor::Segments;
+
+    #[test]
+    fn crossings_match_independent_decodes_at_every_threshold() -> Result<()> {
+        let names = ["left", "right", "absent"].map(String::from).to_vec();
+        let interval = |class_id, start_time, end_time| Interval {
+            class_id,
+            start_time,
+            end_time,
+        };
+        let truth = [
+            interval(0, 0., 0.5),
+            interval(0, 0.4, 0.9),
+            interval(1, 0.3, 0.9),
+            interval(1, 1.5, 1.55),
+        ];
+        let frame = |start_time, end_time, scores: [f32; 3]| WindowScores {
+            start_time,
+            end_time,
+            scores: scores.to_vec(),
+        };
+        let frames = [
+            frame(0., 0.3, [0.8, 0., 0.1]),
+            frame(0.3, 0.5, [0.31, 0.95, 0.1]),
+            frame(0.5, 0.9, [0.8, 0.95, 0.3]),
+            // Same scores across a gap must start new events.
+            frame(1.2, 1.5, [0.8, 0.95, 0.3]),
+            frame(1.5, 1.55, [0., 1., 0.]),
+        ];
+        let decode = |cutoff| {
+            let mut output = Segments::default();
+            for f in &frames {
+                output.push(&names, cutoff, None, f.start_time, f.end_time, &f.scores);
+            }
+            output.events
+        };
+        for configured in [0., 0.33, 0.95, 1.] {
+            let recordings = [&truth[..], &[]];
+            let mut sweep = Metrics::new(ModelTask::Segment, names.clone(), configured)?;
+            for labels in recordings {
+                sweep.update_segments(labels, &decode(configured), &frames)?;
+            }
+            let trials = sweep.segment_grid.unwrap().trials;
+            assert_eq!(trials.len(), if configured == 0.95 { 19 } else { 20 });
+            for trial in trials {
+                let mut oracle = Metrics::new(ModelTask::Segment, names.clone(), trial.cutoff)?;
+                oracle.skip_segment_sweep();
+                for labels in recordings {
+                    oracle.update_segments(labels, &decode(trial.cutoff), &frames)?;
+                }
+                let report = oracle.finish()?;
+                let totals = report.classes.iter().fold([0; 3], |[n, p, tp], class| {
+                    [
+                        n + class.support,
+                        p + class.predictions,
+                        tp + class.true_positives,
+                    ]
+                });
+                assert_eq!(
+                    [
+                        trial.counts.positives,
+                        trial.counts.predicted,
+                        trial.counts.correct
+                    ],
+                    totals,
+                    "cutoff {}",
+                    trial.cutoff
+                );
+            }
+        }
+        Ok(())
+    }
 }

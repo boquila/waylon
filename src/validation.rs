@@ -64,6 +64,8 @@ pub struct ValidationOptions {
     pub batch: usize,
     /// Operating point for tagging and detection precision, recall and F1.
     pub confidence: f32,
+    /// Odd-width median over stitched frames before scoring temporal events.
+    pub median_frames: usize,
     /// IoU for class-aware suppression of overlapping detection candidates.
     pub iou: f32,
     /// Limit detections per recording after class-aware suppression.
@@ -81,6 +83,7 @@ impl Default for ValidationOptions {
         Self {
             batch: 1,
             confidence: options.confidence,
+            median_frames: 1,
             iou: options.iou,
             max_detections: None,
             rolling_floor: false,
@@ -121,6 +124,7 @@ pub(crate) fn validate_by(
     }
     .validate()?;
     let task = predictor.task();
+    crate::predictor::validate_median(task, options.median_frames)?;
     ensure!(
         options.max_detections.is_none() || task == ModelTask::Detect,
         "--max-detections requires detection output"
@@ -146,9 +150,13 @@ pub(crate) fn validate_by(
         &dataset.class_names
     };
     let mut metrics = Metrics::new(task, names.to_vec(), options.confidence)?;
+    if options.split == Split::Test {
+        metrics.skip_segment_sweep();
+    }
     let windows = WindowOptions {
         batch: options.batch,
         max_detections: options.max_detections,
+        median_frames: options.median_frames,
         rolling_floor: options.rolling_floor,
         trim_overlap: options.trim_overlap,
         ..Default::default()

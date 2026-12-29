@@ -160,8 +160,32 @@ fn all_scores_match_the_api_in_artifact_order_including_stitched_frames() -> Res
                     .windows(2)
                     .all(|p| p[0].end_time == p[1].start_time)
             );
+            let smooth: Scores =
+                serde_json::from_str(&p.run(&[&args[..], &["--median-frames", "3"]].concat()))?;
+            let mut reference = output.windows.clone();
+            for (i, row) in reference.iter_mut().enumerate() {
+                for (id, value) in row.scores.iter_mut().enumerate() {
+                    let mut three = [
+                        i.saturating_sub(1),
+                        i,
+                        (i + 1).min(output.windows.len() - 1),
+                    ]
+                    .map(|k| output.windows[k].scores[id]);
+                    three.sort_by(f32::total_cmp);
+                    *value = three[1];
+                }
+            }
+            assert_eq!(reference, smooth.windows);
+            for width in ["0", "4", "257"] {
+                let result = p.invoke(&[&args[..], &["--median-frames", width]].concat());
+                assert!(!result.status.success());
+                assert!(String::from_utf8_lossy(&result.stderr).contains("must be odd"));
+            }
         } else {
             assert!(output.windows[0].end_time > output.windows[1].start_time);
+            let result = p.invoke(&[&args[..], &["--median-frames", "3"]].concat());
+            assert!(!result.status.success());
+            assert!(String::from_utf8_lossy(&result.stderr).contains("requires time segmentation"));
         }
         assert_eq!(text, p.run(&args));
         if task == ModelTask::Tag {

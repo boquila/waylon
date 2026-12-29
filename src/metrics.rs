@@ -64,7 +64,8 @@ pub struct ValidationMetrics {
     pub recall: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub f1: Option<f64>,
-    /// Highest micro F1 among validation scores. Detection uses IoU 0.50.
+    /// Highest validation micro F1. Detection uses IoU 0.50. Segmentation
+    /// re-decodes events at 0.05, 0.10, …, 0.95 and the configured cutoff.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub best_f1: Option<f64>,
     /// Highest inclusive cutoff attaining `best_f1`. Omitted without a true positive.
@@ -96,17 +97,12 @@ impl fmt::Display for ValidationMetrics {
                 );
             }
             ModelTask::Tag => write!(out, "  mAP {}", score(self.map))?,
-            ModelTask::Segment => {
-                return write!(
-                    out,
-                    "  frame mAP {}  event F1 {}  macro F1 {}  precision {}  recall {}",
-                    score(self.map),
-                    score(self.f1),
-                    score(self.macro_f1),
-                    score(self.precision),
-                    score(self.recall)
-                );
-            }
+            ModelTask::Segment => write!(
+                out,
+                "  frame mAP {}  macro F1 {}",
+                score(self.map),
+                score(self.macro_f1)
+            )?,
             ModelTask::Detect => write!(
                 out,
                 "  mAP50 {}  mAP50-95 {}",
@@ -115,15 +111,20 @@ impl fmt::Display for ValidationMetrics {
             )?,
             ModelTask::Embeddings => return Ok(()),
         }
+        let segment = self.task == ModelTask::Segment;
+        let label = if segment { "event F1" } else { "F1" };
         write!(
             out,
-            "  precision {}  recall {}  F1 {}",
+            "  precision {}  recall {}  {label} {}",
             score(self.precision),
             score(self.recall),
             score(self.f1)
         )?;
         if let (Some(f1), Some(confidence)) = (self.best_f1, self.best_confidence) {
-            write!(out, "  best F1 {f1:.4} at --confidence {confidence}")?;
+            write!(out, "  best {label} {f1:.4} at --confidence {confidence}")?;
+            if segment {
+                write!(out, " (0.05 grid + configured cutoff)")?;
+            }
         }
         Ok(())
     }
@@ -227,6 +228,7 @@ pub struct Metrics {
     recordings: usize,
     top5: usize,
     classes: Vec<Class>,
+    segment_grid: Option<segment::Grid>,
 }
 
 impl Metrics {
@@ -250,6 +252,7 @@ impl Metrics {
         );
         Ok(Self {
             task,
+            segment_grid: (task == ModelTask::Segment).then(|| segment::Grid::new(confidence)),
             classes: class_names.iter().map(|_| Class::default()).collect(),
             class_names,
             confidence,
@@ -379,7 +382,8 @@ impl Metrics {
         self.finish_inner(false)
     }
 
-    /// Also find one shared tag or detection cutoff on validation data.
+    /// Find a shared validation cutoff for tags, detections or time segments.
+    /// Segment event F1 uses a 0.05 grid plus the configured confidence.
     /// Use [`Self::finish`] on test data to keep the operating point fixed.
     pub fn finish_validation(self) -> Result<ValidationMetrics> {
         self.finish_inner(true)
@@ -388,9 +392,7 @@ impl Metrics {
     fn finish_inner(mut self, tune: bool) -> Result<ValidationMetrics> {
         ensure!(self.recordings > 0, "cannot evaluate an empty split");
         let classify = self.task == ModelTask::Classify;
-        // Changing a frame threshold can split or merge events. Ranking the
-        // existing segments by peak confidence cannot reproduce this.
-        let tune = tune
+        let rank = tune
             && matches!(self.task, ModelTask::Tag | ModelTask::Detect)
             && self.classes.iter().any(|c| c.counts.positives != 0);
         let mut total = Counts::default();
@@ -399,11 +401,13 @@ impl Metrics {
             total.positives += state.counts.positives;
             total.predicted += state.counts.predicted;
             total.correct += state.counts.correct;
-            classes.push(state.finish(id, name, self.task, tune));
+            classes.push(state.finish(id, name, self.task, rank));
         }
         let (precision, recall, f1) = total.scores();
-        let best = if tune {
+        let best = if rank {
             best_f1(&self.classes, total.positives)
+        } else if tune {
+            self.segment_grid.and_then(|grid| grid.best())
         } else {
             None
         };

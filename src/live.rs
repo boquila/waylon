@@ -28,8 +28,8 @@ impl Predictor {
     /// Start a stream at the model's sample rate. Pass arbitrary PCM blocks to
     /// [`LiveStream::push`], then call [`LiveStream::finish`] once.
     ///
-    /// Detection suppression, detection limits and embedding means apply per
-    /// window. Overlaps can report the same event. A rolling floor, if enabled,
+    /// Detection suppression, detection limits, segment smoothing and embedding
+    /// means apply per window. Overlaps can repeat events. A rolling floor, if enabled,
     /// uses the stream's preceding audio across calls.
     pub fn stream(&self, options: WindowOptions) -> Result<LiveStream<'_>> {
         ensure!(!options.aggregate, "live streams emit individual windows");

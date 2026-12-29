@@ -20,8 +20,10 @@ use std::{
 };
 
 mod aggregate;
+mod median;
 mod segment;
 pub(crate) use aggregate::RecordingScores;
+pub(crate) use median::validate_median;
 pub(crate) use segment::{ScoreVisitor, Segments};
 
 #[cfg(feature = "training")]
@@ -69,6 +71,9 @@ pub struct WindowOptions {
     /// the predictor's confidence threshold for tags, events and segments.
     /// Does not filter raw probabilities returned by [`Predictor::visit_scores`].
     pub confidence: Option<f32>,
+    /// Smooth each class's stitched segmentation scores with an odd-width
+    /// median filter, including for raw score visitors. One disables it.
+    pub median_frames: usize,
     /// Rank once per recording. Average class scores by window duration or
     /// take the maximum tag scores before applying class and result limits.
     pub aggregate: bool,
@@ -92,6 +97,7 @@ impl Default for WindowOptions {
             stride: None,
             top_k: None,
             confidence: None,
+            median_frames: 1,
             aggregate: false,
             rolling_floor: false,
             max_detections: None,
@@ -942,6 +948,12 @@ impl Predictor {
     }
 
     pub(crate) fn window_stride(&self, options: WindowOptions) -> Result<usize> {
+        let task = if options.embeddings || options.patch_embeddings {
+            ModelTask::Embeddings
+        } else {
+            self.task()
+        };
+        validate_median(task, options.median_frames)?;
         ensure!(
             options
                 .confidence

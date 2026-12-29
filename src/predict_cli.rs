@@ -60,6 +60,14 @@ pub struct PredictArgs {
     /// Minimum probability to report. Defaults to 0 for classes and 0.25 for tags and events.
     #[arg(long)]
     confidence: Option<f32>,
+    /// Smooth stitched segmentation scores with an odd median width (1–255 frames).
+    #[arg(
+        long,
+        default_value_t = 1,
+        hide_short_help = true,
+        help_heading = "Windowing"
+    )]
+    median_frames: usize,
     /// Export all class probabilities per window or segment frame as JSON.
     #[arg(long, conflicts_with_all = [
         "class", "classes", "embeddings", "patch_embeddings", "top_k", "aggregate",
@@ -256,6 +264,7 @@ impl PredictArgs {
             stride: self.stride,
             top_k: self.top_k.map(NonZeroUsize::get),
             confidence: self.confidence,
+            median_frames: self.median_frames,
             aggregate: self.aggregate,
             rolling_floor: self.rolling_floor,
             max_detections: self.max_detections.map(NonZeroUsize::get),

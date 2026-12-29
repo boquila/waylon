@@ -1,7 +1,7 @@
 //! Stitch overlapping frame predictions before applying class thresholds.
 //! At most one window needs to wait for the following window's start time.
 
-use super::{Predictor, ReadMode, Span, values};
+use super::{Predictor, ReadMode, Span, median::Median, values};
 use crate::{
     AudioInfo, AudioSource, ModelTask, Prediction, Result, Segment, WindowOptions, models::Output,
 };
@@ -58,6 +58,7 @@ pub(super) struct ScoreStream<'a, 'b> {
     window: f64,
     classes: usize,
     visit: &'a mut ScoreVisitor<'b>,
+    median: Option<Median>,
     previous: Option<Span>,
     scores: Vec<f32>,
     left: f32,
@@ -87,6 +88,8 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
             window: cfg.window_samples() as f64 / f64::from(cfg.sample_rate),
             classes: predictor.class_names().len(),
             visit,
+            median: (options.median_frames > 1)
+                .then(|| Median::new(options.median_frames, predictor.class_names().len())),
             previous: None,
             scores: Vec::new(),
             left: 0.,
@@ -149,7 +152,11 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
                 (t as f32).min(right)
             };
             if end > left {
-                (self.visit)(span.recording, left, end, row)?;
+                if let Some(filter) = &mut self.median {
+                    filter.push(span.recording, left, end, row, self.visit)?;
+                } else {
+                    (self.visit)(span.recording, left, end, row)?;
+                }
                 left = end;
             }
         }
@@ -160,6 +167,9 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
         if let Some(prev) = self.previous.take() {
             let previous = std::mem::take(&mut self.scores);
             self.emit(prev, self.left, prev.end, &previous)?;
+        }
+        if let Some(filter) = &mut self.median {
+            filter.finish(self.visit)?;
         }
         Ok(())
     }

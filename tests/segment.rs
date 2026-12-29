@@ -30,6 +30,8 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
             "7",
             "--speed",
             "0.1",
+            "--median-frames",
+            "3",
             "--cache-mb",
             cache,
         ])
@@ -38,6 +40,25 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
     train("resume", "0", "1");
     let last = "runs/resume/checkpoints/last";
     p.run(&["train", "--resume", last, "--epochs", "2", "--workers", "1"]);
+    assert_eq!(
+        waylon::training::checkpoint_validation_options(p.path().join(last))?.median_frames,
+        3
+    );
+    assert_eq!(
+        p.run(&["val", "--checkpoint", last, "--json"]),
+        p.run(&[
+            "val",
+            "--model",
+            "runs/resume/exports/last.bpk",
+            "--data",
+            "demo",
+            "--median-frames",
+            "3",
+            "--batch",
+            "7",
+            "--json",
+        ])
+    );
     assert_eq!(
         fs::read(p.path().join("runs/full/results.csv"))?,
         fs::read(p.path().join("runs/resume/results.csv"))?,
@@ -58,6 +79,8 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
             "--train-backbone",
             "frozen",
             "--no-augment",
+            "--median-frames",
+            "3",
             "--cache-mb",
             budget,
         ]);

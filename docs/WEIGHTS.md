@@ -13,7 +13,7 @@ List downloads with `waylon models --pretrained`. For start and end times use [f
 
 ```console
 waylon pack-weights --architecture fmn04 --pretrained
-waylon predict --model fmn04.bpk --source recording.wav --confidence 0.5
+waylon predict --model fmn04.bpk --source recording.wav --confidence 0.5 --median-frames 9
 ```
 
 ## EfficientNet-B3

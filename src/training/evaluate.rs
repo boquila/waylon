@@ -97,6 +97,11 @@ pub(super) fn evaluate_with_cache(
     }
     ensure!(!options.trim_overlap, "trim-overlap requires a detector");
     ensure!(
+        options.max_detections.is_none(),
+        "max-detections requires a detector"
+    );
+    crate::predictor::validate_median(predictor.task(), options.median_frames)?;
+    ensure!(
         !options.rolling_floor,
         "embedding validation uses independent crops"
     );

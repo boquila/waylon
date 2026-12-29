@@ -146,6 +146,38 @@ fn segment_f1_counts_events_and_frame_ap_groups_ties_independently() -> Result<(
 }
 
 #[test]
+fn segment_validation_redecodes_events_and_includes_the_configured_cutoff() -> Result<()> {
+    let truth = [interval(0, 0., 0.3), interval(0, 0.6, 0.65)];
+    for (confidence, peak, expected) in [(0.25, 0.8, 0.8), (0.33, 0.33, 0.33)] {
+        let frames = [
+            frame(0., 0.3, &[0.9]),
+            frame(0.3, 0.6, &[0.31]),
+            frame(0.6, 0.65, &[peak]),
+        ];
+        let events = if confidence <= 0.31 {
+            vec![segment(interval(0, 0., 0.65))]
+        } else {
+            vec![segment(truth[0]), segment(truth[1])]
+        };
+        let evaluate = || -> Result<Metrics> {
+            let mut m = Metrics::new(ModelTask::Segment, vec!["a".into()], confidence)?;
+            m.update_segments(&truth, &events, &frames)?;
+            Ok(m)
+        };
+        let val = evaluate()?.finish_validation()?;
+        check(val.best_f1, 1.);
+        assert_eq!(val.best_confidence, Some(expected));
+        assert!(val.to_string().contains("best event F1"));
+        let test = evaluate()?.finish()?;
+        assert!(test.best_f1.is_none() && test.best_confidence.is_none());
+        assert_eq!(test.f1, val.f1);
+        assert_eq!(test.map, val.map);
+        assert_eq!(test.classes, val.classes);
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_segments_and_frames_do_not_mutate_the_report() -> Result<()> {
     let mut m = metrics(ModelTask::Segment, 1)?;
     let truth = interval(0, 0., 1.);
