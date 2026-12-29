@@ -14,8 +14,13 @@
 import ast
 import io
 import pickle
+import sys
+from pathlib import Path
 
 import numpy as np
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 

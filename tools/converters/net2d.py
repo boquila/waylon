@@ -10,12 +10,16 @@ the graph as data does not execute any ONNX kernels or checkpoint code.
 """
 
 import json
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
 import onnx
 from google.protobuf.message import DecodeError
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 

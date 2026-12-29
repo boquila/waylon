@@ -5,12 +5,16 @@
 """Translate a local Waylon tensor snapshot into a verified, standalone audio graph."""
 
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 from safetensors.numpy import load_file
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import deployment
 from compact import cnn6, compact, frame_logits

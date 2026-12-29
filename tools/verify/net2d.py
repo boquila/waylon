@@ -4,12 +4,16 @@
 # ///
 """Compare Net2d CPU inference with a local waveform ONNX graph."""
 
+import sys
 import tempfile
 from pathlib import Path
 
 import numpy as np
 import onnx
 import onnxruntime as rt
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import onnx_reference
 import parity

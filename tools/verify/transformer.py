@@ -12,8 +12,14 @@
 # ///
 """Compare native AST patches, pooled vectors and scores with a local HF release."""
 
+import sys
+from pathlib import Path
+
 import torch
 from transformers import ASTFeatureExtractor, ASTForAudioClassification
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import parity
 

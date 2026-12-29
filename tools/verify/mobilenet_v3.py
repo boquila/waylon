@@ -22,6 +22,9 @@ from pathlib import Path
 import numpy as np
 import torch
 
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 import parity
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "converters"))

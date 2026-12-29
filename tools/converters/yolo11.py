@@ -5,11 +5,16 @@
 """Import a fused Ultralytics YOLO11n/s ONNX detector for spectrograms."""
 
 import ast
+import sys
+from pathlib import Path
 
 import numpy as np
 import onnx
 from google.protobuf.message import DecodeError
 from onnx import TensorProto
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 

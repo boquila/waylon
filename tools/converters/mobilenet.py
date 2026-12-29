@@ -5,9 +5,14 @@
 """Convert MobileNet V1 audio weights from Keras HDF5 to Waylon."""
 
 import io
+import sys
+from pathlib import Path
 
 import h5py
 import numpy as np
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 

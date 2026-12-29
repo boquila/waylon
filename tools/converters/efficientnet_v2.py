@@ -8,9 +8,15 @@ Reads inline tensors without executing the graph. Use --task embeddings
 to retain the backbone and global GeM pool alone.
 """
 
+import sys
+from pathlib import Path
+
 import numpy as np
 import onnx
 from google.protobuf.message import DecodeError
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 

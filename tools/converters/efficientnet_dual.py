@@ -11,11 +11,16 @@ normalization into its convolution kernels. See https://zenodo.org/records/15050
 import io
 import json
 import struct
+import sys
 import zipfile
 from dataclasses import dataclass
+from pathlib import Path
 
 import h5py
 import numpy as np
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 from lite import Lite

@@ -17,6 +17,9 @@ import tempfile
 import time
 from pathlib import Path
 
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
 from backends import onnx, tensorflow, torch
 
 BACKENDS = {

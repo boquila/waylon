@@ -5,10 +5,15 @@
 """Convert local FP32 AST SafeTensors or the pinned MIT AudioSet release."""
 
 import json
+import sys
+from pathlib import Path
 
 import numpy as np
 from safetensors import SafetensorError
 from safetensors.numpy import load, load_file
+
+if getattr(sys.flags, "safe_path", sys.flags.isolated):
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 
