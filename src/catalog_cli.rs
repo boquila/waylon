@@ -118,18 +118,20 @@ pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: b
             )?;
         }
         if entries.iter().any(|e| e.pretrained) {
-            if downloads {
-                let flag = task.map(|t| format!(" --task {t}")).unwrap_or_default();
-                writeln!(
+            match (downloads, task) {
+                (true, None) => writeln!(
                     out,
-                    "\n* Download with 'waylon pack-weights --architecture <name> --pretrained{flag}'"
-                )?;
-            } else {
-                writeln!(
+                    "\n* Try 'waylon predict --pretrained <name> --source recording.wav'"
+                ),
+                (true, Some(task)) => writeln!(
+                    out,
+                    "\n* Download with 'waylon pack-weights --architecture <name> --pretrained --task {task}'"
+                ),
+                (false, _) => writeln!(
                     out,
                     "\n* See 'waylon models --pretrained' for downloadable tasks."
-                )?;
-            }
+                ),
+            }?;
         }
         Ok(())
     })?;

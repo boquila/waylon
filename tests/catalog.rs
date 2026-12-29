@@ -3,12 +3,16 @@ use serde_json::Value;
 use std::process::{Command, Output};
 use waylon::{ModelId, ModelTask};
 
-fn cli(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_waylon"))
+fn command(args: &[&str]) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_waylon"));
+    command
         .args(args)
-        .env("WAYLON_PYTHON", "nonexistent-interpreter")
-        .output()
-        .unwrap()
+        .env("WAYLON_PYTHON", "nonexistent-interpreter");
+    command
+}
+
+fn cli(args: &[&str]) -> Output {
+    command(args).output().unwrap()
 }
 
 fn models(args: &[&str]) -> Vec<Value> {
@@ -111,6 +115,60 @@ fn download_tasks_follow_converter_defaults_and_options() {
     }
     let tags = models(&["--pretrained", "--task", "tag"]);
     assert!(tags.iter().any(|e| e["architecture"] == "cnn6"));
+    let list = cli(&["models", "--pretrained"]);
+    assert!(
+        String::from_utf8_lossy(&list.stdout)
+            .contains("waylon predict --pretrained <name> --source recording.wav")
+    );
+    let list = cli(&["models", "--pretrained", "--task", "tag"]);
+    assert!(
+        String::from_utf8_lossy(&list.stdout)
+            .contains("waylon pack-weights --architecture <name> --pretrained --task tag")
+    );
+}
+
+#[test]
+fn missing_local_inputs_are_reported_before_any_download() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = dir.path().join("cache");
+    std::fs::write(dir.path().join("query.wav"), b"preflight only").unwrap();
+    let run = |args: &[&str]| {
+        command(args)
+            .current_dir(dir.path())
+            .env("WAYLON_CACHE", &cache)
+            .args(["--pretrained", "mobilenet-v1"])
+            .output()
+            .unwrap()
+    };
+    let mut cases = vec![
+        vec!["predict", "--source", "absent"],
+        vec!["index", "-o", "new.wli", "--source", ".", "absent"],
+        vec!["search", "--query", "absent", "--source", "."],
+        vec!["search", "--query", "query.wav", "--source", ".", "absent"],
+        vec!["search", "--query", "query.wav", "--index", "absent"],
+        vec!["bench", "--source", "absent"],
+        vec!["bench", "--model", "absent"],
+    ];
+    if cfg!(feature = "training") {
+        cases.extend([
+            vec!["train", "--data", "absent"],
+            vec!["pretrain", "--data", "absent"],
+            vec!["val", "--data", "absent"],
+            vec!["bench", "train", "--data", "absent"],
+        ]);
+    }
+    for args in cases {
+        let output = run(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains("absent"), "{args:?}: {error}");
+        assert!(!cache.exists(), "{args:?}");
+    }
+    // With no missing inputs, the unavailable interpreter should explain
+    // how to configure Python for commands without a --python option.
+    let output = run(&["info"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("WAYLON_PYTHON"));
 }
 
 #[test]

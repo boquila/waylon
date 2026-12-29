@@ -18,7 +18,14 @@ struct EmbeddingArgs {
 }
 
 impl EmbeddingArgs {
-    fn load(self, progress: bool) -> Result<(waylon::Predictor, SearchOptions)> {
+    fn load(
+        self,
+        sources: &[PathBuf],
+        progress: bool,
+    ) -> Result<(waylon::Predictor, SearchOptions)> {
+        for path in sources {
+            crate::require_input(path, "recording or folder")?;
+        }
         let model = self
             .compute
             .load(self.weights.resolve(progress)?, Default::default(), true)?;
@@ -47,7 +54,7 @@ pub struct IndexArgs {
 
 impl IndexArgs {
     pub fn run(self) -> Result<()> {
-        let (model, options) = self.embed.load(!self.json)?;
+        let (model, options) = self.embed.load(&self.source, !self.json)?;
         let windows = model.index(self.source, &self.output, options)?;
         crate::stdout(|out| {
             if self.json {
@@ -92,7 +99,11 @@ pub struct SearchArgs {
 
 impl SearchArgs {
     pub fn run(self) -> Result<()> {
-        let (model, mut options) = self.embed.load(!self.json)?;
+        crate::require_input(&self.query, "query recording")?;
+        if let Some(path) = &self.index {
+            crate::require_input(path, "search index")?;
+        }
+        let (model, mut options) = self.embed.load(&self.source, !self.json)?;
         options.top_k = self.top_k.get();
         let matches = match self.index {
             Some(path) => model.open_index(path)?.search(self.query, options)?,

@@ -300,6 +300,9 @@ impl Settings {
 
 impl TrainArgs {
     pub fn run(self, pretrain: bool) -> Result<()> {
+        if let Some(data) = &self.data {
+            crate::require_input(data, "dataset")?;
+        }
         let mut request = if let Some(path) = self.resume {
             let mut request = TrainingRequest::resume(path);
             request.resume_in_place = self.project.is_none() && self.name.is_none();
@@ -415,6 +418,8 @@ impl ValArgs {
             let (task, defaults) = runtime::checkpoint_validation_settings(&path)?;
             (ValidationSource::Checkpoint(path), task, defaults)
         } else {
+            let data = self.data.context("missing --data")?;
+            crate::require_input(&data, "dataset")?;
             let model = crate::Weights {
                 model: self.model,
                 pretrained: self.pretrained,
@@ -422,10 +427,7 @@ impl ValArgs {
             .resolve(!self.json)?;
             let task = ModelSpec::from_burnpack(&model)?.task;
             (
-                ValidationSource::Model {
-                    model,
-                    data: self.data.unwrap(),
-                },
+                ValidationSource::Model { model, data },
                 task,
                 ValidationOptions {
                     batch: 8,

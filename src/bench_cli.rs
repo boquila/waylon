@@ -238,6 +238,17 @@ impl BenchArgs {
             };
             models.push((id, None, self.task.unwrap_or(default)));
         }
+        if !self.pretrained.is_empty() {
+            if let Some(path) = &self.data {
+                crate::require_input(path, "dataset")?;
+            }
+            if let Some(path) = &self.source {
+                crate::require_input(path, "recording")?;
+            }
+            for path in &self.model {
+                crate::require_input(path, "model or folder")?;
+            }
+        }
         let downloads = self
             .pretrained
             .iter()

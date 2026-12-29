@@ -30,9 +30,9 @@ pub(crate) fn script(python: Option<&Path>, script: &Path) -> Result<Command> {
 }
 
 pub(crate) fn run(mut command: Command, operation: &str) -> Result<()> {
-    let result = command
-        .output()
-        .with_context(|| format!("starting {operation} (install uv or pass --python PATH)"))?;
+    let result = command.output().with_context(|| {
+        format!("starting {operation} (install uv or set WAYLON_PYTHON to a Python executable)")
+    })?;
     ensure!(
         result.status.success(),
         "{operation} failed ({}):\n{}{}",

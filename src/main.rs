@@ -1,7 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::{
     io::{self, IsTerminal, Write},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
 };
 use waylon::{ModelSpec, ModelTask, Result};
@@ -55,6 +55,16 @@ impl Weights {
         }
         id.pretrained_weights()
     }
+}
+
+// Check local inputs before starting a potentially large model download.
+fn require_input(path: &Path, description: &str) -> Result<()> {
+    anyhow::ensure!(
+        path.try_exists()?,
+        "missing {description} {}",
+        path.display()
+    );
+    Ok(())
 }
 
 #[derive(Debug, clap::Args)]

@@ -206,11 +206,7 @@ impl PredictArgs {
             }
             None => self.class,
         };
-        ensure!(
-            self.source.try_exists()?,
-            "missing recording or folder {}",
-            self.source.display()
-        );
+        crate::require_input(&self.source, "recording or folder")?;
         let embeddings = self.embeddings || self.patch_embeddings;
         let mut predictor = self.compute.load(
             self.weights.resolve(!self.quiet && !self.json)?,
