@@ -466,11 +466,7 @@ impl ValArgs {
         };
         let (id, task, defaults) = source.settings(self.best_f1)?;
         ensure!(
-            self.confidence.is_none()
-                || matches!(
-                    task,
-                    ModelTask::Tag | ModelTask::Detect | ModelTask::Segment
-                ),
+            self.confidence.is_none() || task.supports_threshold_tuning(),
             "--confidence requires a tagger or detector, or a time segmentation model"
         );
         ensure!(

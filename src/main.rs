@@ -23,6 +23,7 @@ mod distill_cli;
 #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
 mod gpu_cache;
 mod pack_cli;
+mod paths;
 mod predict_cli;
 mod search_cli;
 mod stream_cli;
@@ -147,19 +148,30 @@ impl InferenceDevice {
         device.resolve()
     }
 
+    // With FP16, the loaded head can differ from the requested output.
     fn load(
         self,
         path: PathBuf,
-        options: waylon::PredictOptions,
+        iou: Option<f32>,
         embeddings: bool,
         auto_threads: bool,
-    ) -> Result<waylon::Predictor> {
+    ) -> Result<(waylon::Predictor, ModelTask)> {
         if auto_threads {
             let model = waylon::ModelId::from_burnpack(&path)?;
             set_threads(inference_threads(model, self.selected()))?;
         }
         let device = self.prepare()?;
-        self.load_prepared(path, device, options, embeddings)
+        let mut options = waylon::PredictOptions::default();
+        if let Some(iou) = iou {
+            options.iou = iou;
+        }
+        let model = self.load_prepared(path, device, options, embeddings)?;
+        let task = if embeddings {
+            ModelTask::Embeddings
+        } else {
+            model.task()
+        };
+        Ok((model, task))
     }
 
     fn load_prepared(

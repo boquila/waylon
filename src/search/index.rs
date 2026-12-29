@@ -8,11 +8,10 @@ use anyhow::{Context, ensure};
 use burn_store::ModuleSnapshot;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, File},
+    fs::File,
     io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
-use tempfile::NamedTempFile;
 
 const MAGIC: &[u8; 8] = b"WAYLONI\x01";
 const HEADER: u64 = 8 + 32 + 4 + 8;
@@ -140,12 +139,7 @@ impl Predictor {
         let stride = self.window_stride(options.windows())?;
         let output = output.as_ref();
         ensure!(!output.try_exists()?, "{} already exists", output.display());
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
-        let mut file = NamedTempFile::new_in(parent)?;
+        let mut file = crate::paths::stage_file(output)?;
         let windows;
         {
             let mut writer = BufWriter::new(&mut file);

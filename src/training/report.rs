@@ -14,7 +14,7 @@ use std::{
 
 /// Replace a report on the same filesystem after writing all rows successfully.
 fn replace(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Result<()> {
-    let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap())?;
+    let mut temp = crate::paths::stage_file(path)?;
     write(temp.as_file_mut())?;
     temp.persist(path)?;
     Ok(())

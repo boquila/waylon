@@ -39,12 +39,9 @@ impl EmbeddingArgs {
                 crate::require_input(path, "recording, folder or CSV/TSV table")?;
             }
         }
-        let model = self.compute.load(
-            self.weights.resolve(progress)?,
-            Default::default(),
-            true,
-            auto_threads,
-        )?;
+        let (model, _) =
+            self.compute
+                .load(self.weights.resolve(progress)?, None, true, auto_threads)?;
         let options = SearchOptions {
             batch: self.batch.get(),
             stride: self.stride,

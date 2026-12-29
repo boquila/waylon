@@ -5,7 +5,7 @@ use std::{
     io::{self, IsTerminal, Read},
     num::{NonZeroU32, NonZeroUsize},
 };
-use waylon::{LiveStream, ModelTask, PredictOptions, Result, WindowOptions, WindowPrediction};
+use waylon::{LiveStream, ModelTask, Result, WindowOptions, WindowPrediction};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Format {
@@ -76,27 +76,18 @@ impl StreamArgs {
             "pipe raw mono PCM to stdin. See 'waylon stream --help'"
         );
         let embeddings = self.embeddings || self.patch_embeddings;
-        let mut options = PredictOptions::default();
-        if let Some(iou) = self.iou {
-            options.iou = iou;
-        }
-        let mut model = self.compute.load(
+        let (mut model, task) = self.compute.load(
             self.weights.resolve(false)?,
-            options,
+            self.iou,
             embeddings,
             auto_threads,
         )?;
-        let task = if embeddings {
-            ModelTask::Embeddings
-        } else {
-            model.task()
-        };
         ensure!(
             self.iou.is_none() && self.max_detections.is_none() || task == ModelTask::Detect,
             "--iou and --max-detections require detection output"
         );
         ensure!(
-            self.top_k.is_none() || matches!(task, ModelTask::Classify | ModelTask::Tag),
+            self.top_k.is_none() || task.is_clip_classifier(),
             "--top-k requires classification or tagging"
         );
         ensure!(

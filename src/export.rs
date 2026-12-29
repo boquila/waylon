@@ -301,11 +301,7 @@ pub fn export_onnx(
         );
     }
     let predictor = Predictor::for_export(model.as_ref())?;
-    let parent = output
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    let parent = crate::paths::create_parent(output)?;
     let mut staging = tempfile::Builder::new()
         .prefix(".waylon-export-")
         .tempdir_in(parent)?;

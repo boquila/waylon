@@ -416,11 +416,7 @@ pub(crate) fn save(net: &AudioNet, spec: &ModelSpec, path: &Path, replace: bool)
     if !replace {
         ensure!(!path.try_exists()?, "{} already exists", path.display());
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    crate::paths::create_parent(path)?;
     // Optimizer identities are random and only belong in resumable checkpoints.
     // Omitting them makes identical inference snapshots byte-for-byte identical
     // and lets two independent fine-tunes allocate fresh parameter identities.

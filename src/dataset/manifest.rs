@@ -359,19 +359,7 @@ impl Index {
     // Writing under a scanned source would change the next dataset load.
     // Resolve the closest existing ancestor to account for symlinks.
     pub fn check_destination(&self, output: &Path) -> Result<()> {
-        let output = std::path::absolute(output)?;
-        let parent = output
-            .ancestors()
-            .find(|p| p.exists())
-            .context("missing output root")?;
-        let mut destination = fs::canonicalize(parent)?;
-        for component in output.strip_prefix(parent)?.components() {
-            if component == std::path::Component::ParentDir {
-                destination.pop();
-            } else {
-                destination.push(component);
-            }
-        }
+        let destination = crate::paths::resolve_output(output)?;
         for directory in &self.directories {
             ensure!(
                 !destination.starts_with(directory),

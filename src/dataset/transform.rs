@@ -354,11 +354,7 @@ pub(super) fn write_output(
     write: impl FnOnce(&Path) -> Result<()>,
 ) -> Result<PathBuf> {
     check_new_directory(out_dir)?;
-    let parent = out_dir
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
+    let parent = crate::paths::create_parent(out_dir)?;
     let stage = tempfile::Builder::new()
         .prefix(".waylon-")
         .tempdir_in(parent)?;
@@ -371,20 +367,8 @@ pub(super) fn write_output(
 }
 
 fn relative_path(directory: &Path, file: &Path) -> Result<String> {
-    let shared = directory
-        .components()
-        .zip(file.components())
-        .take_while(|(a, b)| a == b)
-        .count();
-    ensure!(
-        shared > 0,
-        "use --copy when writing a split on another drive"
-    );
-    let mut relative = PathBuf::new();
-    for _ in directory.components().skip(shared) {
-        relative.push("..");
-    }
-    relative.extend(file.components().skip(shared));
+    let relative = crate::paths::relative_to(directory, file)
+        .context("use --copy when writing a split on another drive")?;
     let path = relative
         .to_str()
         .context("CSV references need UTF-8 filenames. Use --copy")?;

@@ -1,24 +1,20 @@
-use crate::InferenceDevice;
+use crate::{InferenceDevice, paths::stage_file as stage};
 use anyhow::{Context, ensure};
 use clap::Args;
 use serde::Serialize;
 use std::{
-    collections::HashSet,
     fs,
     io::{self, Write},
     num::NonZeroUsize,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 use waylon::{
-    AudioInfo, ModelTask, PredictOptions, Prediction, Result, WindowOptions,
-    dataset::is_recording_table,
-    recording_paths,
-    tables::{PredictionCsv, RAVEN_SUFFIX},
+    AudioInfo, ModelTask, Prediction, Result, WindowOptions, recording_paths, tables::PredictionCsv,
 };
 
 mod output;
 mod windows;
-use output::JsonOutput;
+use output::{Console, Destination, JsonOutput, Source};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, clap::ValueEnum)]
 enum Format {
@@ -106,6 +102,25 @@ pub struct PredictArgs {
     /// Include spatial features and shape. Implies --embeddings.
     #[arg(long, hide_short_help = true, help_heading = "Embeddings")]
     patch_embeddings: bool,
+    #[command(flatten)]
+    files: FileArgs,
+    /// Skip files already written under --output or --plot, by name only.
+    #[arg(long, hide_short_help = true, help_heading = "Folders")]
+    skip_existing: bool,
+    /// Warn on unreadable recordings and continue with the rest of the folder or table.
+    #[arg(long, hide_short_help = true, help_heading = "Folders")]
+    skip_errors: bool,
+    /// Write results or plots without printing each prediction.
+    #[arg(long, hide_short_help = true, conflicts_with = "json")]
+    quiet: bool,
+    /// Print JSON. Folders and tables produce one line per recording in source order.
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Args)]
+#[group(skip)]
+struct FileArgs {
     /// Save a report (.json, .jsonl, .csv), a plot (.svg) or a Raven table (.selections.txt).
     /// For a folder or table, use a report or a directory of per-recording files.
     #[arg(short, long)]
@@ -122,18 +137,6 @@ pub struct PredictArgs {
     /// Save an annotated spectrogram as SVG. For a folder or table, supply a directory.
     #[arg(long)]
     plot: Option<PathBuf>,
-    /// Skip files already written under --output or --plot, by name only.
-    #[arg(long, hide_short_help = true, help_heading = "Folders")]
-    skip_existing: bool,
-    /// Warn on unreadable recordings and continue with the rest of the folder or table.
-    #[arg(long, hide_short_help = true, help_heading = "Folders")]
-    skip_errors: bool,
-    /// Write results or plots without printing each prediction.
-    #[arg(long, hide_short_help = true, conflicts_with = "json")]
-    quiet: bool,
-    /// Print JSON. Folders and tables produce one line per recording in source order.
-    #[arg(long)]
-    json: bool,
 }
 
 struct Job {
@@ -196,15 +199,10 @@ impl Job {
 }
 
 impl PredictArgs {
-    pub fn run(mut self, auto_threads: bool) -> Result<()> {
-        let folder = self.source.is_dir();
-        let table = !folder && is_recording_table(&self.source);
-        let collection = folder || table;
-        let report = self.destinations(collection)?;
-        let mut options = PredictOptions::default();
-        if let Some(iou) = self.iou {
-            options.iou = iou;
-        }
+    pub fn run(self, auto_threads: bool) -> Result<()> {
+        let source = Source::from_path(&self.source);
+        let collection = source.is_collection();
+        let (destination, plot) = self.files.resolve(collection, self.skip_existing)?;
         let names = match self.classes {
             Some(path) => {
                 let text = fs::read_to_string(&path)
@@ -226,18 +224,12 @@ impl PredictArgs {
         };
         crate::require_input(&self.source, "recording, folder or CSV/TSV table")?;
         let paths = recording_paths(&self.source)?;
-        let embeddings = self.embeddings || self.patch_embeddings;
-        let mut predictor = self.compute.load(
+        let (mut predictor, task) = self.compute.load(
             self.weights.resolve(!self.quiet && !self.json)?,
-            options,
-            embeddings,
+            self.iou,
+            self.embeddings || self.patch_embeddings,
             auto_threads,
         )?;
-        let task = if embeddings {
-            ModelTask::Embeddings
-        } else {
-            predictor.task()
-        };
         ensure!(
             !self.trim_overlap || task == ModelTask::Detect,
             "--trim-overlap requires detection output"
@@ -273,25 +265,22 @@ impl PredictArgs {
                 "selecting classes (list names with waylon info --model <MODEL> --classes)",
             )?;
         }
-        let format = self.format.unwrap_or_default();
+        let format = destination.format();
         if self.scores {
             ensure!(
-                matches!(
-                    task,
-                    ModelTask::Classify | ModelTask::Tag | ModelTask::Segment
-                ),
+                task.is_clip_classifier() || task == ModelTask::Segment,
                 "--scores requires a classification, tagging or segmentation model"
             );
             ensure!(
-                format == Format::Json && self.plot.is_none() && self.csv.is_none(),
+                format == Format::Json && plot.is_none(),
                 "--scores requires JSON output"
             );
         }
         ensure!(
-            !self.include_empty || self.csv.is_some() || format == Format::Csv,
+            !self.files.include_empty || format == Format::Csv,
             "--include-empty requires CSV output"
         );
-        if self.csv.is_some() || format != Format::Json {
+        if format != Format::Json {
             ensure!(task != ModelTask::Embeddings, "use JSON for embeddings");
             ensure!(
                 format != Format::Raven || task == ModelTask::Detect,
@@ -326,79 +315,20 @@ impl PredictArgs {
             collection || !(self.skip_errors || self.skip_existing),
             "--skip-errors and --skip-existing require a source folder or table"
         );
+        let writes_files = !matches!(destination, Destination::None) || plot.is_some();
         ensure!(
-            !(self.skip_existing || self.quiet)
-                || self.output.is_some()
-                || self.plot.is_some()
-                || self.csv.is_some()
-                || report.is_some(),
+            writes_files || !(self.skip_existing || self.quiet),
             "--skip-existing and --quiet require file output"
         );
-        let extension = match format {
-            Format::Json => ".json",
-            Format::Csv => ".csv",
-            Format::Raven => RAVEN_SUFFIX,
-        };
-        let single = if collection {
-            self.csv.as_deref().or(report.as_deref())
+        let jobs = source.jobs(paths, destination, plot, self.skip_existing)?;
+        let console = if self.quiet {
+            Console::Quiet
+        } else if self.json || (!writes_files && (self.scores || task == ModelTask::Embeddings)) {
+            Console::Json
         } else {
-            self.csv.as_deref().or(self.output.as_deref())
+            Console::Text
         };
-        let result_key = single
-            .filter(|_| self.plot.is_some())
-            .map(output_key)
-            .transpose()?;
-        let mut jobs = Vec::new();
-        let mut targets = HashSet::new();
-        for path in paths {
-            let mut target = |dest: Option<&Path>, suffix: &str| -> Result<Option<PathBuf>> {
-                let Some(dest) = dest else { return Ok(None) };
-                let target = if collection {
-                    let mut name = if table {
-                        table_output_name(&self.source, &path)?.into_os_string()
-                    } else {
-                        path.strip_prefix(&self.source)?.as_os_str().to_owned()
-                    };
-                    name.push(suffix);
-                    dest.join(name)
-                } else {
-                    dest.to_owned()
-                };
-                if table {
-                    let key = output_key(&target)?;
-                    ensure!(
-                        key.starts_with(output_key(dest)?),
-                        "output {} escapes {}",
-                        target.display(),
-                        dest.display()
-                    );
-                    ensure!(targets.insert(key), "duplicate output {}", target.display());
-                }
-                if self.skip_existing && target.is_file() {
-                    return Ok(None);
-                }
-                require_new(&target)?;
-                Ok(Some(target))
-            };
-            let output = target(self.output.as_deref(), extension)?;
-            let plot = target(self.plot.as_deref(), ".svg")?;
-            if let (Some(result), Some(svg)) = (&result_key, &plot) {
-                let plot_key = output_key(svg)?;
-                ensure!(
-                    !result.starts_with(&plot_key) && !plot_key.starts_with(result),
-                    "results and --plot need separate files"
-                );
-            }
-            if !self.skip_existing || output.is_some() || plot.is_some() {
-                jobs.push(Job { path, output, plot });
-            }
-        }
-        let stdout = self.json
-            || ((self.scores || task == ModelTask::Embeddings)
-                && self.output.is_none()
-                && self.plot.is_none()
-                && report.is_none());
-        let mut json = JsonOutput::new(collection, stdout, self.quiet, report)?;
+        let mut json = JsonOutput::new(collection, console, destination)?;
         if self.scores {
             windows::scores(&predictor, windows, &jobs, self.skip_errors, &mut json)?;
             return json.finish();
@@ -410,7 +340,7 @@ impl PredictArgs {
         let files = FileOptions {
             format,
             aggregate: windows.aggregate,
-            include_empty: self.include_empty,
+            include_empty: self.files.include_empty,
         };
         let mut run = |writer: Option<&mut dyn Write>| -> Result<()> {
             let mut table = writer.map(|w| files.csv(w));
@@ -454,9 +384,9 @@ impl PredictArgs {
             }
             Ok(())
         };
-        match self.csv {
-            Some(path) => save(&path, |writer| run(Some(writer))),
-            None => run(None),
+        match destination {
+            Destination::CsvReport(path) => save(path, |writer| run(Some(writer))),
+            _ => run(None),
         }?;
         json.finish()
     }
@@ -493,55 +423,6 @@ fn visit_predictions<T>(
     Ok(())
 }
 
-fn require_new(target: &Path) -> Result<()> {
-    ensure!(
-        !target.try_exists()?,
-        "creating new file {} failed, path already exists",
-        target.display()
-    );
-    Ok(())
-}
-
-// Mirror recordings under the table directory. Other directories get a
-// stable identifier so equal basenames stay distinct without copying "..".
-fn table_output_name(table: &Path, path: &Path) -> Result<PathBuf> {
-    use sha2::{Digest, Sha256};
-    let root = std::path::absolute(table)?;
-    let path = std::path::absolute(path)?;
-    if let Ok(relative) = path.strip_prefix(root.parent().context("missing table directory")?)
-        && relative
-            .components()
-            .all(|c| matches!(c, Component::Normal(_)))
-    {
-        return Ok(relative.to_owned());
-    }
-    let parent = path.parent().context("missing recording directory")?;
-    let hash = Sha256::digest(parent.as_os_str().as_encoded_bytes());
-    Ok(Path::new("_external")
-        .join(&format!("{hash:x}")[..16])
-        .join(path.file_name().context("missing recording name")?))
-}
-
-// Resolve existing symlinks before comparing output files that do not yet exist.
-fn output_key(path: &Path) -> Result<PathBuf> {
-    let path = std::path::absolute(path)?;
-    let parent = path
-        .ancestors()
-        .find(|p| p.exists())
-        .context("missing output root")?;
-    let mut key = parent.canonicalize()?;
-    for part in path.strip_prefix(parent)?.components() {
-        if part == std::path::Component::ParentDir {
-            key.pop();
-        } else {
-            key.push(part);
-        }
-    }
-    #[cfg(windows)]
-    key.as_mut_os_string().make_ascii_lowercase();
-    Ok(key)
-}
-
 // Keep the CLI's untagged JSON while allowing large spatial embeddings to
 // stream directly to the sink without a second heap tree or f64 conversion.
 struct Payload<'a>(&'a Prediction);
@@ -557,15 +438,6 @@ impl Serialize for Payload<'_> {
             Prediction::Embeddings(e) => e.serialize(serializer),
         }
     }
-}
-
-fn stage(path: &Path) -> Result<tempfile::NamedTempFile> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    Ok(tempfile::NamedTempFile::new_in(parent)?)
 }
 
 fn persist(file: tempfile::NamedTempFile, path: &Path) -> Result<fs::File> {
@@ -597,29 +469,22 @@ fn show(out: &mut dyn Write, path: &Path, prediction: &Prediction) -> io::Result
     if prediction.is_empty() {
         writeln!(out, "  No results")?;
     }
+    let mut timed = |start: f32, end: f32, confidence: f32, name: &str| {
+        writeln!(
+            out,
+            "  {start:8.3}–{end:.3} s  {:6.2}%  {name}",
+            100. * confidence
+        )
+    };
     match prediction {
         Prediction::Classifications(items) | Prediction::Tags(items) => {
             for p in items {
-                writeln!(
-                    out,
-                    "  {:8.3}–{:.3} s  {:6.2}%  {}",
-                    p.start_time,
-                    p.end_time,
-                    100. * p.confidence,
-                    p.class_name
-                )?;
+                timed(p.start_time, p.end_time, p.confidence, &p.class_name)?;
             }
         }
         Prediction::Segments(items) => {
             for p in items {
-                writeln!(
-                    out,
-                    "  {:8.3}–{:.3} s  {:6.2}%  {}",
-                    p.start_time,
-                    p.end_time,
-                    100. * p.confidence,
-                    p.class_name
-                )?;
+                timed(p.start_time, p.end_time, p.confidence, &p.class_name)?;
             }
         }
         Prediction::Detections(items) => {

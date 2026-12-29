@@ -30,6 +30,7 @@ pub mod models;
 pub use features::{AudioConfig, Frontend};
 mod artifact;
 mod import;
+mod paths;
 mod python;
 pub use artifact::{ModelSpec, PackedWeights, pack_weights, pack_weights_to};
 pub use import::{ImportOptions, WeightSource, import_weights};

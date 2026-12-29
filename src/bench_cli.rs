@@ -605,11 +605,7 @@ impl Report {
     }
 
     fn save(&mut self, path: &Path) -> Result<()> {
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
+        let parent = crate::paths::create_parent(path)?;
         let directory = parent.canonicalize()?;
         for input in self.inputs() {
             *input = relative_input(&directory, input)?;
@@ -624,26 +620,17 @@ fn relative_input(directory: &Path, input: &Path) -> Result<PathBuf> {
     let absolute = input
         .canonicalize()
         .or_else(|_| std::path::absolute(input))?;
-    let mut relative = PathBuf::new();
-    for ancestor in directory.ancestors() {
-        if let Ok(rest) = absolute.strip_prefix(ancestor) {
-            relative.push(rest);
-            if relative.as_os_str().is_empty() {
-                return Ok(PathBuf::from("."));
-            }
-            #[cfg(windows)]
-            let relative = PathBuf::from(
-                relative
-                    .to_str()
-                    .context("benchmark paths must be UTF-8")?
-                    .replace('\\', "/"),
-            );
-            return Ok(relative);
-        }
-        relative.push("..");
-    }
-    // Windows paths on different drives have no common ancestor.
-    Ok(absolute)
+    let Some(relative) = crate::paths::relative_to(directory, &absolute) else {
+        return Ok(absolute);
+    };
+    #[cfg(windows)]
+    let relative = PathBuf::from(
+        relative
+            .to_str()
+            .context("benchmark paths must be UTF-8")?
+            .replace('\\', "/"),
+    );
+    Ok(relative)
 }
 
 #[cfg(feature = "training")]
