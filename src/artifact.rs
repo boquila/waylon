@@ -190,24 +190,40 @@ pub(crate) fn load_for(
     device: &Device,
     expected: Option<ModelId>,
 ) -> Result<(ModelSpec, AudioNet)> {
-    // A live file-backed tensor on Windows blocks replacing last.bpk while
-    // a predictor is using the previous epoch. Keep an owned snapshot there.
-    #[cfg(windows)]
-    let reader = Reader::from_bytes(Bytes::from_bytes_vec(
-        fs::read(path).with_context(|| format!("reading {}", path.display()))?,
-    ))?;
-    #[cfg(not(windows))]
     let reader =
         Reader::from_file_exact(path).with_context(|| format!("opening {}", path.display()))?;
     load_reader(reader, device, expected)
 }
 
 pub(crate) fn load_bytes(data: &[u8], device: &Device) -> Result<(ModelSpec, AudioNet)> {
-    load_reader(
-        Reader::from_bytes(Bytes::from_bytes_vec(data.to_vec()))?,
-        device,
-        None,
-    )
+    let bytes = read_aligned(data, data.len())?;
+    load_reader(Reader::from_bytes(bytes)?, device, None)
+}
+
+// Read directly into Burn's tensor storage. Bytes::from_bytes_vec would
+// allocate a second copy of the entire payload to align it.
+pub(crate) fn read_aligned(mut source: impl std::io::Read, len: usize) -> Result<Bytes> {
+    let mut bytes = Bytes::zeroed_aligned(len, burn_pack::TENSOR_ALIGNMENT as usize)
+        .map_err(|_| anyhow::anyhow!("could not allocate {len} bytes for Burnpack"))?;
+    source.read_exact(&mut bytes)?;
+    Ok(bytes.into_shared())
+}
+
+// Live file-backed tensors block replacement of last.bpk on Windows.
+// Read only validated tensor ranges from the original open file.
+#[cfg(windows)]
+fn detach_tensor(tensor: burn_pack::Tensor) -> Result<burn_pack::Tensor> {
+    use std::io::{Seek, SeekFrom};
+
+    let (name, dtype, shape, param_id, bytes) = tensor.into_parts()?;
+    let bytes = if let Some(window) = bytes.file_window() {
+        let (mut file, offset, len) = window?;
+        file.seek(SeekFrom::Start(offset))?;
+        read_aligned(file, usize::try_from(len)?)?
+    } else {
+        bytes
+    };
+    Ok(burn_pack::Tensor::new(name, dtype, shape, param_id, bytes))
 }
 
 fn load_reader(
@@ -226,7 +242,13 @@ fn load_reader(
         );
     }
     let mut net = spec.init(device)?.for_inference();
-    check_applied(net.apply(reader.into_tensors()?, None, None, false))?;
+    let tensors = reader.into_tensors()?;
+    #[cfg(windows)]
+    let tensors = tensors
+        .into_iter()
+        .map(detach_tensor)
+        .collect::<Result<Vec<_>>>()?;
+    check_applied(net.apply(tensors, None, None, false))?;
     Ok((spec, net))
 }
 
@@ -323,4 +345,44 @@ pub fn pack_weights_to(
         task: spec.task,
         tensors,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn aligned_reads_share_storage_and_reject_invalid_lengths() -> Result<()> {
+        let data = b"abc";
+        let bytes = read_aligned(&data[..], data.len())?;
+        assert_eq!(&bytes[..], data);
+        assert!(bytes.align() >= burn_pack::TENSOR_ALIGNMENT as usize);
+        assert_eq!(bytes.as_ptr(), bytes.clone().as_ptr());
+        assert!(read_aligned(std::io::empty(), 0)?.is_empty());
+        assert!(read_aligned(&data[..], data.len() + 1).is_err());
+        assert!(read_aligned(std::io::empty(), usize::MAX).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_model_survives_atomic_replacement() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("last.bpk");
+        let device = Device::flex();
+        let mut spec = ModelSpec::new(
+            ModelId::TinyCnn,
+            ModelTask::Classify,
+            vec!["a".into(), "b".into()],
+        );
+        save(&spec.init(&device)?.for_inference(), &spec, &path, false)?;
+        let original = digest(&path)?;
+        let (old_spec, old_net) = load(&path, &device)?;
+        spec.class_names.push("c".into());
+        save(&spec.init(&device)?.for_inference(), &spec, &path, true)?;
+        assert_eq!(ModelSpec::from_burnpack(&path)?, spec);
+        let snapshot = dir.path().join("old.bpk");
+        save(&old_net, &old_spec, &snapshot, false)?;
+        assert_eq!(digest(&snapshot)?, original);
+        Ok(())
+    }
 }

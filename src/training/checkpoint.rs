@@ -298,12 +298,19 @@ pub(super) fn read_validation(path: &Path) -> Result<(crate::ModelTask, TrainOpt
 fn read_payload(path: &Path, expected: &str, name: &str) -> Result<burn_pack::Bytes> {
     // Keep file mappings out of the training graph. A Windows process cannot
     // reliably rename a checkpoint directory containing live mapped weights.
-    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let len = file.metadata()?.len();
     ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == expected,
+        len <= burn_pack::MAX_FILE_SIZE,
+        "{name} exceeds the Burnpack size limit"
+    );
+    let bytes = artifact::read_aligned(file, usize::try_from(len)?)
+        .with_context(|| format!("reading {}", path.display()))?;
+    ensure!(
+        format!("{:x}", Sha256::digest(&bytes[..])) == expected,
         "{name} checksum mismatch"
     );
-    Ok(burn_pack::Bytes::from_bytes_vec(bytes))
+    Ok(bytes)
 }
 
 fn load_raw(path: &Path, device: &Device, manifest: &Manifest) -> Result<AudioNet> {
@@ -375,4 +382,26 @@ pub(super) fn load_for_inference(path: &Path, device: &Device) -> Result<(State,
         load_raw(path, device, &manifest)?
     };
     Ok((manifest.state, model.inference_snapshot()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verified_payload_survives_checkpoint_rotation() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let last = dir.path().join("last");
+        fs::create_dir(&last)?;
+        let path = last.join(OPTIMIZER);
+        fs::write(&path, b"old")?;
+        let hash = artifact::digest(&path)?;
+        let bytes = read_payload(&path, &hash, "optimizer")?;
+        fs::rename(&last, dir.path().join("previous"))?;
+        fs::create_dir(&last)?;
+        fs::write(&path, b"new")?;
+        assert_eq!(&bytes[..], b"old");
+        assert!(read_payload(&path, &hash, "optimizer").is_err());
+        Ok(())
+    }
 }
