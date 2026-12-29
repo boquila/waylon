@@ -66,7 +66,7 @@ impl Span {
         overlap: Overlap,
     ) -> Self {
         let start = window.start_sample;
-        let end = start + window.samples.len();
+        let end = start + window.valid_samples;
         let overlap_bounds = overlap.bounds(start..end, window.is_last, cfg.sample_rate);
         let nyquist = window.source_rate as f32 * 0.5;
         let partial = window.is_last
@@ -321,6 +321,24 @@ mod tests {
         let after = overlap.bounds(start..start + 5120, true, 16_000).unwrap();
         assert_eq!(before[1], end as f32 / 16_000.);
         assert_eq!(before[1], after[0]);
+    }
+
+    #[test]
+    fn padded_tail_fits_at_the_sample_limit() {
+        let cfg = AudioConfig::net2d();
+        let samples = vec![0.; cfg.window_samples()];
+        let valid = usize::MAX % samples.len();
+        let start = usize::MAX - valid;
+        let window = StreamWindow {
+            samples: &samples,
+            start_sample: start,
+            valid_samples: valid,
+            is_last: true,
+            start_time: start as f32 / cfg.sample_rate as f32,
+            end_time: usize::MAX as f32 / cfg.sample_rate as f32,
+            source_rate: cfg.sample_rate,
+        };
+        assert!(Span::new(0, window, &cfg, Overlap::Keep).restricted);
     }
 
     #[test]
