@@ -72,11 +72,14 @@ fn raven_counts_one_event_per_selection_across_views() -> Result<()> {
         "2\tSpectrogram 1\t1\t0.21\t0.4\t400\t1500\tcall\n",
         "1\tSpectrogram 1\t1\t0.01\t0.2\t400\t1500\tcall\n",
     );
-    fs::write(root.join("review.txt"), table)?;
-    let dataset = Dataset::load(root)?;
-    let events = &dataset.train[0].events;
-    assert_eq!(events.len(), 2);
-    assert_eq!([events[0].start_time, events[1].start_time], [0.01, 0.21]);
+    for column in ["Annotation", "Species"] {
+        fs::write(root.join("review.txt"), table.replace("Annotation", column))?;
+        let dataset = Dataset::load(root)?;
+        assert_eq!(dataset.class_names, ["call"]);
+        let events = &dataset.train[0].events;
+        assert_eq!(events.len(), 2);
+        assert_eq!([events[0].start_time, events[1].start_time], [0.01, 0.21]);
+    }
     fs::write(root.join("review.txt"), table.replace("1500", "NaN"))?;
     assert!(Dataset::load(root).is_err());
     Ok(())

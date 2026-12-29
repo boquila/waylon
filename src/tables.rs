@@ -131,11 +131,10 @@ pub(crate) fn read_raven(
         field(RAVEN[5])?,
         field(RAVEN[6])?,
     ];
-    let label = headers
-        .iter()
-        .position(|h| h == "Label")
-        .or_else(|| headers.iter().position(|h| h == "Annotation"))
-        .with_context(|| format!("missing Label or Annotation column in {}", path.display()))?;
+    let label = ["Label", "Annotation", "Species"]
+        .into_iter()
+        .find_map(|name| headers.iter().position(|h| h == name))
+        .with_context(|| format!("missing Label, Annotation or Species in {}", path.display()))?;
     for row in reader.records() {
         let row = row.with_context(|| format!("reading {}", path.display()))?;
         let line = row.position().map_or(0, |p| p.line());
