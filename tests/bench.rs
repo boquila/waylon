@@ -191,6 +191,63 @@ fn recording_benchmarks_resample_once_and_reject_changed_pcm() -> Result<()> {
 }
 
 #[test]
+fn report_inputs_follow_the_report_across_working_directories() -> Result<()> {
+    let p = with_weights()?;
+    p.run(&[
+        "bench",
+        "--model",
+        "model.bpk",
+        "--source",
+        "demo/val/low/000.wav",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+        "--save",
+        "reports/base.json",
+    ]);
+    let base = report(&p, "reports/base.json");
+    let case = &base["rows"][0]["case"];
+    assert_eq!(case["weights"], "../model.bpk");
+    assert_eq!(case["source"], "../demo/val/low/000.wav");
+
+    // Both the invoking directory and the destination change.
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
+        .current_dir(p.path().join("demo"))
+        .args([
+            "bench",
+            "--compare",
+            "../reports/base.json",
+            "--save",
+            "../reports/replayed/after.json",
+        ])
+        .output()?;
+    assert!(result.status.success(), "{result:?}");
+    let after = report(&p, "reports/replayed/after.json");
+    assert_eq!(after["rows"][0]["case"]["weights"], "../../model.bpk");
+    assert_eq!(
+        after["rows"][0]["weights_sha256"],
+        base["rows"][0]["weights_sha256"]
+    );
+    p.run(&["bench", "--compare", "reports/replayed/after.json"]);
+
+    // Existing reports resolve relative paths from the original invocation.
+    let mut legacy = base;
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("paths_relative_to_report");
+    legacy["rows"][0]["case"]["weights"] = "model.bpk".into();
+    legacy["rows"][0]["case"]["source"] = "demo/val/low/000.wav".into();
+    fs::write(
+        p.path().join("reports/legacy.json"),
+        serde_json::to_vec(&legacy)?,
+    )?;
+    p.run(&["bench", "--compare", "reports/legacy.json"]);
+    Ok(())
+}
+
+#[test]
 fn replay_rejects_legacy_silence_and_changed_fixture_versions() -> Result<()> {
     let p = with_weights()?;
     p.run(&[
@@ -271,10 +328,11 @@ fn training_runs_real_updates_and_compares_training_data_only() -> Result<()> {
         "--batch",
         "4",
         "--save",
-        "train.json",
+        "reports/train.json",
     ]);
-    let base = report(&p, "train.json");
+    let base = report(&p, "reports/train.json");
     let row = &base["rows"][0];
+    assert_eq!(row["case"]["data"], "../demo/data.yaml");
     assert_eq!(row["case"]["prefetch"], 3);
     let timing = &row["measurement"]["train"];
     assert_eq!(timing["windows_per_epoch"], 4);
@@ -296,7 +354,7 @@ fn training_runs_real_updates_and_compares_training_data_only() -> Result<()> {
         let mut bytes = fs::read(&path)?;
         *bytes.last_mut().unwrap() ^= 1;
         fs::write(path, bytes)?;
-        let output = p.invoke(&["bench", "--compare", "train.json"]);
+        let output = p.invoke(&["bench", "--compare", "reports/train.json"]);
         assert_eq!(output.status.success(), split == "val", "{output:?}");
     }
     assert!(!p.path().join("runs").exists());

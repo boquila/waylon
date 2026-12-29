@@ -50,7 +50,7 @@ pub struct BenchArgs {
     /// Train from scratch. See 'waylon models'. Defaults to tiny-cnn.
     #[arg(long, value_delimiter = ',', hide_possible_values = true)]
     architecture: Vec<ModelId>,
-    /// Sweep the three compact encoders and all four training tasks.
+    /// Sweep the three compact encoders and all training tasks.
     #[arg(long, conflicts_with_all = ["model", "architecture", "data", "task"])]
     suite: bool,
     #[command(flatten)]
@@ -83,7 +83,7 @@ pub struct BenchArgs {
     /// Print machine-readable results to stdout.
     #[arg(long)]
     json: bool,
-    /// Write a replayable report to a new file.
+    /// Write a replayable report with input paths relative to the new file.
     #[arg(long, value_name = "FILE")]
     save: Option<PathBuf>,
     /// Replay the workloads saved in FILE and compare throughput.
@@ -540,9 +540,64 @@ struct Report {
     release: bool,
     version: String,
     platform: String,
+    // Older reports and unsaved stdout use the caller's working directory.
+    #[serde(default)]
+    paths_relative_to_report: bool,
     rows: Vec<Row>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     failures: Vec<Failure>,
+}
+
+impl Report {
+    fn inputs(&mut self) -> impl Iterator<Item = &mut PathBuf> {
+        self.rows
+            .iter_mut()
+            .map(|r| &mut r.case)
+            .chain(self.failures.iter_mut().map(|f| &mut f.case))
+            .flat_map(|case| [&mut case.weights, &mut case.source, &mut case.data])
+            .flatten()
+    }
+
+    fn save(&mut self, path: &Path) -> Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let directory = parent.canonicalize()?;
+        for input in self.inputs() {
+            *input = relative_input(&directory, input)?;
+        }
+        self.paths_relative_to_report = true;
+        save_json(path, self)
+    }
+}
+
+fn relative_input(directory: &Path, input: &Path) -> Result<PathBuf> {
+    // Failed cases may name missing inputs. Keep those paths in the report too.
+    let absolute = input
+        .canonicalize()
+        .or_else(|_| std::path::absolute(input))?;
+    let mut relative = PathBuf::new();
+    for ancestor in directory.ancestors() {
+        if let Ok(rest) = absolute.strip_prefix(ancestor) {
+            relative.push(rest);
+            if relative.as_os_str().is_empty() {
+                return Ok(PathBuf::from("."));
+            }
+            #[cfg(windows)]
+            let relative = PathBuf::from(
+                relative
+                    .to_str()
+                    .context("benchmark paths must be UTF-8")?
+                    .replace('\\', "/"),
+            );
+            return Ok(relative);
+        }
+        relative.push("..");
+    }
+    // Windows paths on different drives have no common ancestor.
+    Ok(absolute)
 }
 
 #[cfg(feature = "training")]
@@ -740,11 +795,12 @@ impl BenchArgs {
             release: !cfg!(debug_assertions),
             version: env!("CARGO_PKG_VERSION").into(),
             platform: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
+            paths_relative_to_report: false,
             rows: Vec::new(),
             failures: Vec::new(),
         };
         let baseline = if let Some(path) = &self.compare {
-            let old: Report = serde_json::from_slice(&fs::read(path)?)
+            let mut old: Report = serde_json::from_slice(&fs::read(path)?)
                 .context("reading a saved Waylon benchmark")?;
             ensure!(
                 old.failures.is_empty(),
@@ -763,6 +819,14 @@ impl BenchArgs {
                 )),
                 "legacy prediction baseline has no audio fingerprint. Save a new baseline with --save"
             );
+            if old.paths_relative_to_report {
+                let directory = path
+                    .parent()
+                    .context("missing benchmark report directory")?;
+                for input in old.inputs() {
+                    *input = directory.join(&*input);
+                }
+            }
             Some(old)
         } else {
             None
@@ -824,7 +888,7 @@ impl BenchArgs {
             }
         }
         if let Some(path) = self.save {
-            save_json(&path, &report)?;
+            report.save(&path)?;
         }
         if self.json {
             println!("{}", serde_json::to_string_pretty(&report)?);
