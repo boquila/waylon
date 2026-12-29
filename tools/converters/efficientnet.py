@@ -8,7 +8,6 @@ Accepts PyTorch SafeTensors or a time-first ONNX graph with expanded batch
 normalization. Inputs are read as data. No model code is imported or executed.
 """
 
-import sys
 import tempfile
 from itertools import pairwise
 from pathlib import Path
@@ -16,9 +15,6 @@ from pathlib import Path
 import numpy as np
 from google.protobuf.message import DecodeError
 from safetensors import SafetensorError, safe_open
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 

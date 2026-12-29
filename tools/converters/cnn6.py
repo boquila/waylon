@@ -13,13 +13,8 @@
 
 import io
 import pickle
-import sys
-from pathlib import Path
 
 import torch
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 
@@ -87,12 +82,11 @@ def main():
     parser = weights.ImportParser(
         __doc__,
         "local CNN6 PyTorch state dictionary",
-        official="download and verify the AudioSet weights and labels",
-        output="cnn6.safetensors",
+        pretrained="download and verify the AudioSet weights and labels",
     )
     args, labels = parser.parse_import(require_labels=True)
     checkpoint = args.source
-    if args.official:
+    if args.pretrained:
         labels = weights.parse_labels(weights.fetch(*LABELS), ".csv")
         checkpoint = io.BytesIO(weights.fetch(*WEIGHTS))
     tensors = convert(checkpoint, len(labels))

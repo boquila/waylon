@@ -31,6 +31,7 @@ For benchmarks, read `.waylon-local/HANDOFF.md` if present.
 ## Editing
 
 - Trace callers. Fix shared behavior once. Use enums for mutually exclusive states.
+- Breaking changes are fine during development. Update callers and docs together and skip compatibility shims.
 - Keep graphs in Rust/Burn. For new models, verify features, shapes and outputs against upstream weights. Test training, resume and export.
 - Preserve catalog names, class order and frontend settings. Burn field names are tensor paths.
 - Use mono PCM and float32 `[batch, 1, frequency, time]`. Bound events by real duration and source Nyquist.

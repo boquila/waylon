@@ -17,9 +17,6 @@ import tempfile
 import time
 from pathlib import Path
 
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 from backends import onnx, tensorflow, torch
 
 BACKENDS = {
@@ -71,7 +68,7 @@ def native(args, batch, path):
     if args.fp16:
         command.append("--fp16")
     report = json.loads(subprocess.check_output(command))
-    if report.get("precision", "fp32") != ("fp16" if args.fp16 else "fp32"):
+    if report["precision"] != ("fp16" if args.fp16 else "fp32"):
         raise ValueError("precision mismatch in the native benchmark")
     samples = np.fromfile(path, dtype="<f4").reshape(batch, report["samples"])
     return report, samples

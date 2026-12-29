@@ -21,14 +21,14 @@ def clips(table):
     with table.open(encoding="utf-8", newline="") as file:
         for row in csv.DictReader(file):
             tags = labels.setdefault(table.parent / row["path"], set())
-            if row["label"]:
-                tags.add(row["label"])
+            if row["tag"]:
+                tags.add(row["tag"])
     return labels
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("data", type=Path, help="tag directory from prepare.py --tags")
+    parser.add_argument("data", type=Path, help="tag directory from waylon data convert")
     parser.add_argument("--waylon", default="waylon", help="Waylon executable")
     weights = parser.add_mutually_exclusive_group()
     weights.add_argument("--pretrained", default="efficientnet-b3", help="Defaults to %(default)s")
@@ -48,7 +48,7 @@ def main():
     pools = {s: paths for s, paths in pools.items() if len(paths) >= 4}
     empty = [p for p, labels in train.items() if not labels]
     if train.keys() & val.keys() or len(pools) != 9 or len(empty) < 4:
-        parser.error("Expected the Powdermill tag splits from prepare.py --tags")
+        parser.error("Expected the Powdermill three-second tag splits")
 
     def run(command, *options):
         cmd = [*cli, command, *model, "--batch", "16", "--json", *options]

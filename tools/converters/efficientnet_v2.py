@@ -8,15 +8,9 @@ Reads inline tensors without executing the graph. Use --task embeddings
 to retain the backbone and global GeM pool alone.
 """
 
-import sys
-from pathlib import Path
-
 import numpy as np
 import onnx
 from google.protobuf.message import DecodeError
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 
@@ -240,9 +234,9 @@ def main():
     args, labels = weights.encoder_args(
         __doc__,
         "local FP32 ONNX graph",
-        official_help="download the verified FP32 release",
+        pretrained="download the verified FP32 release",
     )
-    if args.official:
+    if args.pretrained:
         raw, labels = published(args.task)
     else:
         if args.source.suffix.lower() != ".onnx":

@@ -87,7 +87,7 @@ def _dual_power(g, x, config, info):
 def _ast_fbank(g, x, config, info):
     """Kaldi log filterbanks for the Audio Spectrogram Transformer."""
     length, hop = config["win_length"], config["hop_length"]
-    count = 1 + (info["samples"] - length) // hop
+    count = info["spectral_frames"]
     frames = _frames(g, x, count, length, hop)
     centered = g.op("Sub", frames, g.op("ReduceMean", frames, axes=[2], keepdims=1))
     previous = g.op("Gather", centered, g.i64(np.maximum(np.arange(length) - 1, 0)), axis=2)

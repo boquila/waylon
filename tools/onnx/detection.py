@@ -2,6 +2,9 @@
 
 import numpy as np
 
+BOUNDS = ("start_time", "end_time", "low_freq", "high_freq")
+DETECTION_FIELDS = ("scores", "class_id", *BOUNDS)
+
 
 def _frequency_edges(g, cells, height, config):
     """Convert vertical cell edges to Hz like AudioConfig.unit_to_hz."""
@@ -35,7 +38,7 @@ def _frequency_edges(g, cells, height, config):
     return g.op("Clip", hz, g.f32(low), g.f32(high))
 
 
-def _yolo11(g, dense, spec, info):
+def _yolo11(g, dense, spec, info, count):
     """Decode 16-bin distance distributions around the three anchor grids."""
     config = spec["audio"]
     classes = len(spec["class_names"])
@@ -48,7 +51,6 @@ def _yolo11(g, dense, spec, info):
         y, x = np.indices((side, side), dtype=np.float32).reshape(2, -1)
         grids.append(np.stack((x + 0.5, y + 0.5, np.full_like(x, stride)), axis=1))
     anchors = np.concatenate(grids)
-    count = min(300, len(anchors) * classes)
     boxes, logits = g.op("Split", dense, g.i64([64, classes]), axis=1, outputs=2)
     values = g.op("Flatten", g.op("Sigmoid", logits), axis=1)
     scores, ids = g.op("TopK", values, g.i64([count]), axis=1, outputs=2)
@@ -74,18 +76,16 @@ def _yolo11(g, dense, spec, info):
     end = g.op("Mul", edge(x, 2), g.f32(duration / 256))
     low = _frequency_edges(g, g.op("Sub", g.f32(256), edge(y, 3)), 256, config)
     high = _frequency_edges(g, g.op("Sub", g.f32(256), edge(y, 1)), 256, config)
-    return count, scores, labels, start, end, low, high
+    return scores, labels, start, end, low, high
 
 
-def _peaks(g, dense, spec, info):
+def _peaks(g, dense, spec, info, count):
     config = spec["audio"]
     onset = spec["architecture"] == "net2d"
     classes = len(spec["class_names"])
     duration = info["samples"] / config["sample_rate"]
-    stride = 1 if onset else 2
-    h, w = config["n_bins"] // stride, info["frames"] // stride
+    _, h, w = info["shapes"]["dense"]
     plane = h * w
-    count = min(50, plane) if onset else min(300, plane * classes)
 
     logits = g.slice(dense, 0, classes, axis=1)
     if onset:
@@ -146,25 +146,20 @@ def _peaks(g, dense, spec, info):
         low = _frequency_edges(g, g.op("Sub", y, df), h, config)
         high = _frequency_edges(g, g.op("Add", y, df), h, config)
 
-    return count, scores, labels, start, end, low, high
+    return scores, labels, start, end, low, high
 
 
 def detections(g, dense, spec, info):
     """Return fixed-size [N, K] outputs in score order. Ignore zero-score slots."""
     decode = _yolo11 if spec["architecture"] in ("yolo11n", "yolo11s") else _peaks
-    count, scores, labels, start, end, low, high = decode(g, dense, spec, info)
+    (count,) = info["shapes"]["scores"]
+    scores, labels, start, end, low, high = decode(g, dense, spec, info, count)
 
     # Apply the window limit before rejecting empty boxes, as in native inference.
     valid = g.op("And", g.op("Less", start, end), g.op("Less", low, high))
     scores = g.op("Where", valid, scores, g.f32(0))
     scores, order = g.op("TopK", scores, g.i64([count]), axis=1, outputs=2)
     outputs = {"scores": scores}
-    for name, value in (
-        ("class_id", labels),
-        ("start_time", start),
-        ("end_time", end),
-        ("low_freq", low),
-        ("high_freq", high),
-    ):
+    for name, value in zip(DETECTION_FIELDS[1:], (labels, start, end, low, high), strict=True):
         outputs[name] = g.op("GatherElements", value, order, axis=1)
     return outputs

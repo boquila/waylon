@@ -14,13 +14,8 @@
 import ast
 import io
 import pickle
-import sys
-from pathlib import Path
 
 import numpy as np
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 
@@ -190,25 +185,10 @@ def convert(state, architecture, labels, task=None):
         linear("classifier.5", head, hidden, classes)
     if state:
         raise ValueError(f"unexpected tensor {next(iter(state))}")
-    rate = 16000 if framewise else 32000
     return out, {
         "architecture": architecture,
         "task": task,
         "class_names": labels if supervised else [],
-        "audio": {
-            "sample_rate": rate,
-            "window_size": 10.0,
-            "stride": 10.0,
-            "n_fft": 512 if framewise else 1024,
-            "win_length": rate // 40,
-            "hop_length": rate // 100,
-            "n_bins": 128,
-            "f_min": 0.0,
-            "f_max": rate / 2 - 1000.0,
-            "scale": "mel",
-            "compression": "frame-mel" if framewise else "efficient-mel",
-            "framing": "reflect",
-        },
     }
 
 
@@ -216,8 +196,7 @@ def main():
     parser = weights.ImportParser(
         __doc__,
         "local .pt state dictionary",
-        official="download the verified checkpoint and labels",
-        pretrained="alias for --official",
+        pretrained="download the verified checkpoint and labels",
     )
     parser.add_argument("--architecture", choices=CHECKPOINTS, required=True)
     parser.add_argument(
@@ -228,7 +207,7 @@ def main():
     args, labels = parser.parse_import(require_labels=True)
     task = resolve_task(args.architecture, args.task)
     source = args.source
-    if source is None:
+    if args.pretrained:
         if args.architecture.startswith("fmn"):
             labels = strong_labels(weights.fetch(*STRONG_LABELS, limit=100_000))
         else:

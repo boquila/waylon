@@ -78,6 +78,7 @@ jobs:
         with:
           cache-dependency-glob: |
             tools/uv.lock
+            tools/converters/mobilenet.py
             tools/onnx/convert.py
       - name: Check Python tools
         run: |

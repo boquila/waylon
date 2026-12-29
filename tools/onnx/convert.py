@@ -5,7 +5,6 @@
 """Translate a local Waylon tensor snapshot into a verified, standalone audio graph."""
 
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -13,12 +12,9 @@ import onnx
 from onnx import TensorProto, helper, numpy_helper
 from safetensors.numpy import load_file
 
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import deployment
 from compact import cnn6, compact, frame_logits
-from detection import detections
+from detection import BOUNDS, DETECTION_FIELDS, detections
 from efficientnet import efficientnet, efficientnet_v2
 from efficientnet_dual import efficientnet_dual
 from frontend import frontend
@@ -31,7 +27,7 @@ from yolo11 import yolo11
 class Graph:
     """Build ONNX nodes and track every parameter consumed by the encoder."""
 
-    def __init__(self, parameters, opset=17):
+    def __init__(self, parameters, opset):
         self.opset = opset
         self.nodes = []
         self.initializers = []
@@ -110,7 +106,7 @@ def _model(graph, info):
         graph,
         producer_name="waylon",
         producer_version=info["version"],
-        opset_imports=[helper.make_opsetid("", info.get("opset", 17))],
+        opset_imports=[helper.make_opsetid("", info["opset"])],
         ir_version=9,
     )
 
@@ -147,7 +143,7 @@ def build(info):
     waveform = helper.make_tensor_value_info(
         "waveform", TensorProto.FLOAT, [batch, info["samples"]]
     )
-    g = Graph(load_file("weights.safetensors"), info.get("opset", 17))
+    g = Graph(load_file("weights.safetensors"), info["opset"])
     x = frontend(g, "waveform", spec, info)
     spatial, embedding, raw = encode(g, x, info)
     outputs = []
@@ -268,7 +264,7 @@ def _stage_detections(name, info, dense, outputs):
         for j in np.flatnonzero(row > 0):
             label = int(outputs["class_id"][i, j])
             event = {"class_id": label, "class_name": labels[label], "confidence": float(row[j])}
-            for key in ["start_time", "end_time", "low_freq", "high_freq"]:
+            for key in BOUNDS:
                 event[key] = float(outputs[key][i, j])
             events.append(event)
         windows.append(events)
@@ -278,6 +274,7 @@ def _stage_detections(name, info, dense, outputs):
 
 def verify(info, waveform):
     model = deployment.session()
+    detect = info["model"]["task"] == "detect"
     errors = {}
     outputs = deployment.run(model, waveform=waveform)
     for name, actual in outputs.items():
@@ -285,14 +282,14 @@ def verify(info, waveform):
         shape = (len(waveform), *info["shapes"][name])
         if actual.dtype != dtype or actual.shape != shape or not np.isfinite(actual).all():
             raise ValueError(f"unexpected {name} type, shape or non-finite output")
-        path = Path(name + ".f32")
-        if not path.exists():
+        # Rust checks decoded events against the same dense maps after export.
+        if detect and name in DETECTION_FIELDS:
             continue
-        expected = np.fromfile(path, "<f4").reshape(actual.shape)
+        expected = np.fromfile(name + ".f32", "<f4").reshape(actual.shape)
         errors[name] = float(np.max(np.abs(actual - expected)))
         # Allow FFT accumulation differences in dB and small propagation errors.
         deployment.check_values(name, actual, expected, info["precision"])
-    if info["model"]["task"] == "detect":
+    if detect:
         _stage_detections("observed", info, outputs["dense"], outputs)
         fixture = _peak_fixture(info)
         probe = deployment.run(deployment.session("decoder.onnx"), dense=fixture)
@@ -303,16 +300,9 @@ def verify(info, waveform):
             previous = outputs[name]
             if actual.shape != (len(test), *previous.shape[1:]) or not np.isfinite(actual).all():
                 raise ValueError(f"dynamic batch test failed for {name}")
-            # Decoded coordinates are matched independently above. Peak order
-            # can change for exact ties when an execution kernel changes.
-            if name in (
-                "spectrogram",
-                "embedding",
-                "spatial_embedding",
-                "dense",
-                "label",
-                "scores",
-            ):
+            # Compare all native reference tensors and the sorted detection
+            # scores. Tied peaks can swap labels and coordinates.
+            if name in errors or name == "scores":
                 expected = np.repeat(previous[:1], len(test), axis=0)
                 deployment.check_values(name, actual, expected)
     Path("errors.json").write_text(json.dumps(errors), encoding="utf-8")
@@ -321,7 +311,7 @@ def verify(info, waveform):
 
 def export(info):
     build(info)
-    if info.get("simplify"):
+    if info["simplify"]:
         deployment.simplify()
 
 
@@ -331,7 +321,7 @@ if __name__ == "__main__":
     export(settings)
     expected = verify(settings, waveform)
     layout = deployment.deploy(settings, waveform, expected)
-    if settings.get("reproducible"):
+    if settings["reproducible"]:
         first = deployment.sha256("model.onnx")
         export(settings)
         repeated = deployment.deploy(settings, waveform, expected)

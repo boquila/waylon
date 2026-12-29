@@ -15,12 +15,6 @@ The test exercises decoding, the frontend, the complete encoder, pooling, the
 optional classifier and the JSON interface. It never fetches model weights.
 """
 
-import sys
-from pathlib import Path
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import parity
 
 

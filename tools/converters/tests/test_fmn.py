@@ -60,10 +60,9 @@ class Conversion(unittest.TestCase):
         state["net.weak_head.weight"][1, 3] = -9
         out, meta = convert(state, "fmn04", ["rain", "traffic"])
         self.assertEqual(len(out), 264)
-        self.assertEqual(meta["class_names"], ["rain", "traffic"])
-        self.assertEqual(meta["task"], "segment")
-        self.assertEqual(meta["audio"]["compression"], "frame-mel")
-        self.assertEqual(meta["audio"]["sample_rate"], 16_000)
+        self.assertEqual(
+            meta, {"architecture": "fmn04", "task": "segment", "class_names": ["rain", "traffic"]}
+        )
         self.assertEqual(out["classifier.weight"][3, 1], 9)
         self.assertEqual(out["encoder.fmn.blocks.11.se.reduce.weight"][260, 70], 4)
         encoder, meta = convert(state, "fmn04", [], "embeddings")
@@ -76,11 +75,7 @@ class Conversion(unittest.TestCase):
         state["classifier.5.weight"][1, 511] = -9
         labels = ["rain", "traffic"]
         out, meta = convert(state, "mn04", labels)
-        self.assertEqual(meta["task"], "tag")
-        self.assertEqual(meta["class_names"], labels)
-        self.assertEqual(meta["audio"]["compression"], "efficient-mel")
-        self.assertEqual(meta["audio"]["sample_rate"], 32_000)
-        self.assertEqual(meta["audio"]["f_max"], 15_000)
+        self.assertEqual(meta, {"architecture": "mn04", "task": "tag", "class_names": labels})
         self.assertEqual(out["classifier_hidden.weight"][20, 511], 4)
         self.assertEqual(out["classifier.weight"][511, 1], -9)
         classified, meta = convert(state, "mn04", labels, "classify")

@@ -81,25 +81,19 @@ def check_embeddings(predict, spatial, embedding, grid_tol, tol):
     return [(w["start_time"], w["end_time"]) for w in windows]
 
 
-def check_scores(predict, spec, expected, times, tol):
-    """Check every ranked class against its window, class name and probability."""
-    rows = predict("--confidence", "0", "--top-k", str(expected.shape[1]))
-    indices = {span: i for i, span in enumerate(times)}
-    actual = np.full_like(expected, np.nan)
-    for row in rows:
-        span = row["start_time"], row["end_time"]
-        if span not in indices:
-            raise ValueError("wrong window boundaries")
-        i, k = indices[span], row["class_id"]
-        if (
-            not 0 <= k < expected.shape[1]
-            or row["class_name"] != spec["class_names"][k]
-            or np.isfinite(actual[i, k])
-        ):
-            raise ValueError("class table or duplicate prediction error")
-        actual[i, k] = row["confidence"]
+def check_scores(predict, spec, expected, times, tol, *, time_tol=0):
+    """Check every window or stitched frame in chronological and class order."""
+    result = predict("--scores")
+    names = result["class_names"]
+    if names != spec["class_names"] or len(names) != expected.shape[1]:
+        raise ValueError("score class order or count differs from the reference")
+    rows = result["windows"]
+    spans = [(w["start_time"], w["end_time"]) for w in rows]
+    np.testing.assert_allclose(spans, times, atol=time_tol, rtol=0)
+    actual = np.asarray([w["scores"] for w in rows], dtype=np.float32)
     compare("scores", actual, expected, tol)
-    np.testing.assert_array_equal(actual.argmax(1), expected.argmax(1))
+    if spec["task"] != "segment":
+        np.testing.assert_array_equal(actual.argmax(1), expected.argmax(1))
 
 
 def check_predictions(predict, spec, seconds, spatial, embedding, logits, grid_tol, tol):

@@ -1,10 +1,18 @@
 # [Powdermill](https://doi.org/10.1002/ecy.3329)
 
 ```console
-uv run tools/powdermill/prepare.py --out-dir .waylon-local/field --tags --segments
+uv run tools/powdermill/prepare.py --out-dir .waylon-local/field
 ```
 
 77 recordings, four days, 1.4 GB download (CC0). Train on days 1 and 3, validate on day 2, test on day 4. Tags and intervals use the 27 training species. Detection counts all calls.
+
+## Make clips for search and tagging
+
+The three-second WAVs use 4.1 GB.
+
+```console
+waylon data convert --path .waylon-local/field/segment --to tag --window-size 3 --out-dir .waylon-local/field/tag
+```
 
 ## Find similar calls
 

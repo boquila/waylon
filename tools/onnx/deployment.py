@@ -8,6 +8,8 @@ import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
 
+from detection import DETECTION_FIELDS
+
 
 def session(path="model.onnx", *, optimize_to=None):
     options = ort.SessionOptions()
@@ -147,9 +149,7 @@ def deploy(info, waveform, expected):
     if profile == "embeddings" or (profile == "compact" and task == "embeddings"):
         outputs = ["embedding"]
     elif profile == "compact":
-        outputs = ["scores"]
-        if task == "detect":
-            outputs.extend(["class_id", "start_time", "end_time", "low_freq", "high_freq"])
+        outputs = list(DETECTION_FIELDS) if task == "detect" else ["scores"]
     if policy == "never" and profile == "portable":
         return {"outputs": outputs, "data_sha256": None}
     model = onnx.load("model.onnx")

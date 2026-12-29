@@ -5,14 +5,9 @@
 """Convert MobileNet V1 audio weights from Keras HDF5 to Waylon."""
 
 import io
-import sys
-from pathlib import Path
 
 import h5py
 import numpy as np
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 
@@ -77,14 +72,13 @@ def main():
     args, labels = weights.encoder_args(
         __doc__,
         "local Keras HDF5 weights",
-        default_output="mobilenet-v1.safetensors",
-        official_help="download and verify the AudioSet weights and labels",
+        pretrained="download and verify the AudioSet weights and labels",
     )
     if args.labels and args.task == "embeddings":
         raise ValueError("--labels cannot be used with --task embeddings")
-    if args.official and args.task != "embeddings":
+    if args.pretrained and args.task != "embeddings":
         labels = weights.parse_labels(weights.fetch(*LABELS), ".csv")
-    path = io.BytesIO(weights.fetch(*WEIGHTS)) if args.official else args.source
+    path = io.BytesIO(weights.fetch(*WEIGHTS)) if args.pretrained else args.source
     with h5py.File(path, "r") as state:
         tensors = convert(state, len(labels))
     spec = {"architecture": "mobilenet-v1", "task": args.task, "class_names": labels}

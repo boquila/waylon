@@ -22,9 +22,6 @@ from pathlib import Path
 import numpy as np
 import torch
 
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-
 import parity
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "converters"))
@@ -107,15 +104,12 @@ def check(args, path, spec, predict):
     if spec["task"] == "embeddings":
         return
 
-    result = predict("--scores")
     names = strong_labels((args.reference / "data_util/audioset_classes.py").read_bytes())
-    if result["class_names"] != names or spec["class_names"] != names:
+    if spec["class_names"] != names:
         raise ValueError("AudioSet Strong class order differs from reference")
-    rows = result["windows"]
-    parity.compare("scores", [w["scores"] for w in rows], scores, 3e-5)
-    times = np.arange(len(scores) + 1, dtype=np.float64) * 0.04
-    parity.compare("start_time", [w["start_time"] for w in rows], times[:-1], 5e-6)
-    parity.compare("end_time", [w["end_time"] for w in rows], times[1:], 5e-6)
+    edges = np.arange(len(scores) + 1) * 0.04
+    times = np.column_stack((edges[:-1], edges[1:]))
+    parity.check_scores(predict, spec, scores, times, 3e-5, time_tol=5e-6)
 
 
 if __name__ == "__main__":

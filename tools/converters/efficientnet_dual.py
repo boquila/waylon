@@ -11,16 +11,11 @@ normalization into its convolution kernels. See https://zenodo.org/records/15050
 import io
 import json
 import struct
-import sys
 import zipfile
 from dataclasses import dataclass
-from pathlib import Path
 
 import h5py
 import numpy as np
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 from lite import Lite
@@ -184,9 +179,9 @@ def main():
     args, labels = weights.encoder_args(
         __doc__,
         "local .h5 or .tflite",
-        official_help="download the verified Keras release",
+        pretrained="download the verified Keras release",
     )
-    if args.official:
+    if args.pretrained:
         source, labels = published(args.task)
         suffix = ".h5"
     else:

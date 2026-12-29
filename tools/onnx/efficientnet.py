@@ -42,7 +42,7 @@ def efficientnet(g, x, spec):
 
     spatial = _conv_norm(g, x, root + "top")
     embedding = g.spatial_mean(spatial)
-    logits = _prototype_logits(g, spatial) if spec.get("prototypes") else None
+    logits = _prototype_logits(g, spatial) if spec["prototypes"] else None
     return spatial, embedding, logits
 
 

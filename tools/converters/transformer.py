@@ -5,15 +5,10 @@
 """Convert local FP32 AST SafeTensors or the pinned MIT AudioSet release."""
 
 import json
-import sys
-from pathlib import Path
 
 import numpy as np
 from safetensors import SafetensorError
 from safetensors.numpy import load, load_file
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 
@@ -91,10 +86,9 @@ def main():
     args, labels = weights.encoder_args(
         __doc__,
         "local Hugging Face model.safetensors",
-        default_output="ast-base.safetensors",
-        official_help="download and verify the MIT AudioSet checkpoint and labels",
+        pretrained="download and verify the MIT AudioSet checkpoint and labels",
     )
-    if args.official:
+    if args.pretrained:
         table = json.loads(weights.fetch(RELEASE + "config.json", CONFIG))["id2label"]
         labels = [table[str(i)] for i in range(len(table))]
         source = load(weights.fetch(RELEASE + "model.safetensors", WEIGHTS, limit=350_000_000))

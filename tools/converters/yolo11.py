@@ -5,16 +5,11 @@
 """Import a fused Ultralytics YOLO11n/s ONNX detector for spectrograms."""
 
 import ast
-import sys
-from pathlib import Path
 
 import numpy as np
 import onnx
 from google.protobuf.message import DecodeError
 from onnx import TensorProto
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import weights
 
@@ -308,7 +303,6 @@ def main():
         "fused YOLO11n/s .onnx detector",
         pretrained="download the verified YOLO11s detector",
     )
-    parser.add_argument("--task", choices=("detect",))
     args, labels = parser.parse_import()
     data = weights.fetch(URL, SHA256, 20_000_000) if args.pretrained else args.source.read_bytes()
     weights.save_import(args.output, *convert(onnx.load_model_from_string(data), labels))

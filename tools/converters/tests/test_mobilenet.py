@@ -3,7 +3,6 @@
 import json
 import os
 import subprocess
-import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -75,10 +74,7 @@ class Conversion(unittest.TestCase):
             (root / "classes.csv").write_text("id,name\n0,one\n1,two\n", encoding="utf-8")
 
             def run(*args):
-                env = dict(os.environ, PYTHONSAFEPATH="1")
-                return json.loads(
-                    subprocess.check_output([executable, *args, "--json"], cwd=root, env=env)
-                )
+                return json.loads(subprocess.check_output([executable, *args, "--json"], cwd=root))
 
             report = run(
                 "pack-weights",
@@ -92,8 +88,6 @@ class Conversion(unittest.TestCase):
                 "id",
                 "--label-column",
                 "name",
-                "--python",
-                sys.executable,
             )
             self.assertEqual(report["tensors"], 137)
             self.assertEqual(report["output"], "mobilenet-v1.bpk")

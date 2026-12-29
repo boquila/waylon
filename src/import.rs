@@ -132,11 +132,7 @@ pub fn import_weights(
                 options.labels.is_none(),
                 "pretrained downloads supply their own labels"
             );
-            command.arg(if architecture.has_official_weights() {
-                "--official"
-            } else {
-                "--pretrained"
-            });
+            command.arg("--pretrained");
         }
         WeightSource::File(path) => {
             ensure!(path.is_file(), "missing source file {}", path.display());

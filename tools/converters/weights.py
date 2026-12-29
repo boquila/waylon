@@ -5,7 +5,6 @@ import csv
 import hashlib
 import io
 import json
-import string
 from pathlib import Path
 from urllib.request import urlopen
 
@@ -35,20 +34,6 @@ def fetch(url, digest, limit=25_000_000):
     output = io.BytesIO()
     download(url, digest, output, limit)
     return output.getvalue()
-
-
-def verify(path, expected):
-    """Verify an optional SHA-256 digest before parsing model inputs."""
-    if expected is None:
-        return
-    if len(expected) != 64 or not all(c in string.hexdigits for c in expected):
-        raise ValueError("expected a SHA-256 digest of 64 hexadecimal characters")
-    digest = hashlib.sha256()
-    with path.open("rb") as stream:
-        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-            digest.update(chunk)
-    if digest.hexdigest() != expected.lower():
-        raise ValueError(f"SHA-256 mismatch for {path}")
 
 
 def checked_labels(labels):
@@ -104,25 +89,16 @@ def labels_from_file(path, *, label_column=None, index_column="index"):
 class ImportParser(argparse.ArgumentParser):
     """Local or pinned input, optional class table and a new pair of output files."""
 
-    def __init__(self, description, source_help, *, official=None, pretrained=None, output=None):
+    def __init__(self, description, source_help, *, pretrained):
         super().__init__(description=description)
         source = self.add_mutually_exclusive_group(required=True)
         source.add_argument("--source", type=Path, help=source_help)
-        if official:
-            source.add_argument("--official", action="store_true", help=official)
-        if pretrained:
-            source.add_argument("--pretrained", action="store_true", help=pretrained)
-        self.add_argument("--sha256", help="expected SHA-256 of source")
+        source.add_argument("--pretrained", action="store_true", help=pretrained)
         self.add_argument("--labels", type=Path, help="ordered classes in CSV, JSON or text")
-        self.add_argument("--labels-sha256", help="expected SHA-256 of labels")
         self.add_argument("--label-column", help="CSV column for class names")
         self.add_argument("--index-column", default="index", help="zero-based CSV index column")
         self.add_argument(
-            "--output",
-            type=Path,
-            required=output is None,
-            default=output,
-            help="new .safetensors file and sibling .json",
+            "--output", type=Path, required=True, help="new .safetensors file and sibling .json"
         )
 
     def parse_import(self, *, require_labels=False):
@@ -132,30 +108,23 @@ class ImportParser(argparse.ArgumentParser):
         metadata = args.output.with_suffix(".json")
         if args.output.exists() or metadata.exists():
             self.error(f"choose new output files, {args.output} or {metadata} already exists")
-        if not args.labels and (
-            args.labels_sha256 or args.label_column or args.index_column != "index"
-        ):
-            self.error("label options require --labels")
-        if args.source is None:
-            if args.labels or args.sha256:
-                self.error("downloads supply their own labels and checksum")
-            return args, []
-        if require_labels and not args.labels and getattr(args, "task", None) != "embeddings":
-            self.error("provide --labels for supervised imports")
-        verify(args.source, args.sha256)
-        labels = []
         if args.labels:
-            verify(args.labels, args.labels_sha256)
-            labels = labels_from_file(
+            if args.pretrained:
+                self.error("downloads supply their own labels")
+            return args, labels_from_file(
                 args.labels,
                 label_column=args.label_column,
                 index_column=args.index_column,
             )
-        return args, labels
+        if args.label_column or args.index_column != "index":
+            self.error("label options require --labels")
+        if require_labels and not args.pretrained and getattr(args, "task", None) != "embeddings":
+            self.error("provide --labels for supervised imports")
+        return args, []
 
 
-def encoder_args(description, source_help, *, official_help, default_output=None):
-    parser = ImportParser(description, source_help, official=official_help, output=default_output)
+def encoder_args(description, source_help, *, pretrained):
+    parser = ImportParser(description, source_help, pretrained=pretrained)
     parser.add_argument("--task", choices=("tag", "classify", "embeddings"), default="tag")
     return parser.parse_import(require_labels=True)
 

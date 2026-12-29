@@ -4,14 +4,8 @@
 # ///
 """Compare native embeddings and scores with a local FP32 TFLite release."""
 
-import sys
-from pathlib import Path
-
 import numpy as np
 from ai_edge_litert.interpreter import Interpreter, OpResolverType
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import parity
 

@@ -9,7 +9,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from net2d import URL, pretrained
-from weights import fetch, parse_labels, read_bq, verify
+from weights import fetch, parse_labels, read_bq
 
 
 def bq(*classes):
@@ -44,15 +44,11 @@ class Inputs(unittest.TestCase):
 
     def test_bq_integrity(self):
         raw = bq("a", "b")
-        digest = hashlib.sha256(raw).hexdigest()
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "source.bq"
             path.write_bytes(raw)
-            verify(path, digest)
             self.assertEqual(read_bq(path), (["a", "b"], b"graph"))
             path.write_bytes(raw[:-1])
-            with self.assertRaisesRegex(ValueError, "mismatch"):
-                verify(path, digest)
             with self.assertRaisesRegex(ValueError, "truncated"):
                 read_bq(path)
 

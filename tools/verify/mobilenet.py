@@ -5,12 +5,8 @@
 """Compare a packed MobileNet V1 against the upstream Keras waveform model."""
 
 import sys
-from pathlib import Path
 
 import numpy as np
-
-if getattr(sys.flags, "safe_path", sys.flags.isolated):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import parity
 
