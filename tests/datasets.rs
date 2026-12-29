@@ -318,6 +318,124 @@ fn data_help_only_lists_supported_flags_and_both_path_positions_work() -> Result
 }
 
 #[test]
+fn inspect_standalone_timed_tables_keeps_their_split_and_groups() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("a.wav"))?;
+    wav(&root.join("b.wav"))?;
+    let csv = root.join("val.csv");
+    fs::write(
+        &csv,
+        "file,class_name,start,end,low_hz,high_hz,group_id\n\
+         a.wav,click,0,0.2,200,500,north\n\
+         ./a.wav,click,0,0.2,200,500,north\n\
+         a.wav,click,0.4,0.6,400,700,north\n\
+         b.wav,,,,,,south\n",
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
+        .args(["data", "inspect", "--path"])
+        .arg(&csv)
+        .args(["--check", "--json"])
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let report = inspect(&csv, false, 1)?;
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&output.stdout)?,
+        serde_json::to_value(&report)?
+    );
+    assert_eq!(report.task, ModelTask::Detect);
+    assert_eq!(report.splits.len(), 1);
+    let split = &report.splits["val"];
+    assert_eq!(
+        (split.recordings, split.labels, split.background_recordings),
+        (2, 2, 1)
+    );
+    assert_eq!(split.classes[0].name, "click");
+    assert_eq!(Dataset::for_validation(&csv, report.task)?.val.len(), 2);
+
+    let tsv = root.join("test.tsv");
+    fs::write(
+        &tsv,
+        "filename\tonset\toffset\tevent_label\na.wav\t0\t1.5\tclick\nb.wav\n",
+    )?;
+    let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
+        .args(["data", "inspect", "--path"])
+        .arg(&tsv)
+        .args(["--check", "--verify-audio", "--json"])
+        .output()?;
+    assert!(!output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["task"], "segment");
+    assert_eq!(report["splits"]["test"]["background_recordings"], 1);
+    assert_eq!(report["invalid_audio"], 1);
+    assert!(
+        report["issues"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("duration")
+    );
+
+    fs::write(&csv, "path,label,group\na.wav,a,north\n./a.wav,b,south\n")?;
+    let err = inspect(csv, false, 1).unwrap_err();
+    assert!(format!("{err:#}").contains("conflicting groups"));
+    Ok(())
+}
+
+#[test]
+fn inspect_infers_clip_tasks_and_accepts_explicit_tags() -> Result<()> {
+    let tmp = tempdir()?;
+    let csv = tmp.path().join("train.csv");
+    wav(&tmp.path().join("a.wav"))?;
+    fs::write(&csv, "path,label\na.wav,click\na.wav,click\n")?;
+    assert_eq!(inspect(&csv, false, 1)?.task, ModelTask::Classify);
+    let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
+        .args(["data", "inspect", "--task", "tag", "--json", "--path"])
+        .arg(&csv)
+        .output()?;
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(report["task"], "tag");
+    assert_eq!(report["splits"]["train"]["labels"], 1);
+
+    fs::write(&csv, "path,label\na.wav,click\n./a.wav,sweep\n")?;
+    let report = inspect(&csv, false, 1)?;
+    assert_eq!(report.task, ModelTask::Tag);
+    assert_eq!((report.totals.recordings, report.totals.labels), (1, 2));
+    let options = InspectOptions {
+        task: Some(ModelTask::Classify),
+        ..Default::default()
+    };
+    assert!(inspect_with_options(&csv, options).is_err());
+    fs::write(&csv, "path,labels\na.wav,click\n")?;
+    assert_eq!(inspect(&csv, false, 1)?.task, ModelTask::Tag);
+    Ok(())
+}
+
+#[test]
+fn dataset_loaders_never_quote_split_rows_as_yaml_errors() -> Result<()> {
+    let tmp = tempdir()?;
+    for (ext, sep) in [("csv", ","), ("tsv", "\t")] {
+        let table = tmp.path().join(format!("train.{ext}"));
+        fs::write(
+            &table,
+            format!("path{sep}label\nprivate_recording.wav{sep}click\n"),
+        )?;
+        for error in [
+            Dataset::load(&table).unwrap_err(),
+            Dataset::for_validation(&table, ModelTask::Classify).unwrap_err(),
+            #[cfg(feature = "training")]
+            Dataset::for_training(&table, false).unwrap_err(),
+        ] {
+            let message = format!("{error:#}");
+            assert!(message.contains("data.yaml"), "{message}");
+            assert!(!message.contains("private_recording.wav"), "{message}");
+            assert!(!message.contains("invalid dataset YAML"), "{message}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn invalid_annotations_have_actionable_context() -> Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path();

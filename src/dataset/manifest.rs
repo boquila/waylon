@@ -149,47 +149,48 @@ pub(super) fn directory_manifest(path: &Path) -> Option<PathBuf> {
 #[derive(Clone, Copy)]
 pub(super) enum Mode {
     Train { pretrain: bool },
-    Inspect,
+    Inspect(Option<ModelTask>),
     Validate(ModelTask),
 }
 
-fn read(path: &Path, mode: Mode) -> Result<(PathBuf, Manifest)> {
-    let path = fs::canonicalize(path)
-        .with_context(|| format!("cannot open dataset {}", path.display()))?;
-    // A named held-out split can stand on its own. Never reinterpret an
-    // arbitrary training directory as validation or tune on a test split.
-    if let Mode::Validate(task) = mode {
-        let name = if path.is_dir() {
-            path.file_name()
-                .filter(|_| directory_manifest(&path).is_none() && !path.join("train").is_dir())
-        } else if path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("csv") || ext.eq_ignore_ascii_case("tsv"))
-        {
-            path.file_stem()
-        } else {
-            None
-        };
-        if let Some(name @ ("val" | "test")) = name.and_then(|n| n.to_str()) {
-            let manifest = Manifest {
-                task,
-                path: ".".into(),
-                train: None,
-                val: (name == "val").then(|| Sources::One(path.clone())),
-                test: (name == "test").then(|| Sources::One(path.clone())),
-                names: None,
-                nc: None,
-                audio: None,
-            };
-            return Ok((
-                path.parent().context("missing split directory")?.into(),
-                manifest,
-            ));
-        }
+fn delimiter(path: &Path) -> Option<u8> {
+    let ext = path.extension()?;
+    if ext.eq_ignore_ascii_case("csv") {
+        Some(b',')
+    } else if ext.eq_ignore_ascii_case("tsv") {
+        Some(b'\t')
+    } else {
+        None
     }
+}
+
+fn standalone(path: &Path, name: &str, task: ModelTask) -> Result<(PathBuf, Manifest)> {
+    let source = || Sources::One(path.to_owned());
+    let manifest = Manifest {
+        task,
+        path: ".".into(),
+        train: (!matches!(name, "val" | "test")).then(source),
+        val: (name == "val").then(source),
+        test: (name == "test").then(source),
+        names: None,
+        nc: None,
+        audio: None,
+    };
+    Ok((
+        path.parent().context("missing split directory")?.into(),
+        manifest,
+    ))
+}
+
+fn read(path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifest)> {
     let path = if path.is_dir() {
         if let Some(yaml) = directory_manifest(&path) {
             yaml
+        } else if let Mode::Validate(task) = mode
+            && !path.join("train").is_dir()
+            && let Some(name @ ("val" | "test")) = path.file_name().and_then(|n| n.to_str())
+        {
+            return standalone(&path, name, task);
         } else {
             let source = |name: &str| path.join(name).is_dir().then(|| Sources::One(name.into()));
             let organized = path.join("train").is_dir();
@@ -274,7 +275,52 @@ pub(super) fn load(path: &Path) -> Result<Index> {
 }
 
 pub(super) fn load_with_mode(path: &Path, mode: Mode) -> Result<Index> {
-    let (root, manifest) = read(path, mode)?;
+    let path = fs::canonicalize(path)
+        .with_context(|| format!("cannot open dataset {}", path.display()))?;
+    if !path.is_file() || delimiter(&path).is_none() {
+        ensure!(
+            !matches!(mode, Mode::Inspect(Some(_))),
+            "--task applies only to a standalone CSV or TSV"
+        );
+        let (root, manifest) = read(path, mode)?;
+        return index(root, manifest, mode);
+    }
+
+    // Never pass split rows to the YAML parser or treat training data as held out.
+    let name = path
+        .file_stem()
+        .and_then(|n| n.to_str())
+        .unwrap_or_default();
+    let task = match mode {
+        Mode::Inspect(None) => infer_task(table_reader(&path, true)?.headers()?),
+        Mode::Inspect(Some(task)) => Some(task),
+        Mode::Validate(task) if matches!(name, "val" | "test") => Some(task),
+        Mode::Validate(_) => bail!(
+            "for validation pass data.yaml or a split named val.csv, test.csv, val.tsv or test.tsv"
+        ),
+        Mode::Train { .. } => bail!(
+            "pass data.yaml for a full dataset or run waylon data inspect --path \"{}\"",
+            path.display()
+        ),
+    };
+    // A singular label column can describe either task. Parse as tags so the
+    // normal loader can group repeated rows before counting distinct labels.
+    let (root, manifest) = standalone(&path, name, task.unwrap_or(ModelTask::Tag))?;
+    let mut index = index(root, manifest, mode)?;
+    if task.is_none()
+        && index
+            .dataset
+            .splits()
+            .into_iter()
+            .flat_map(|(_, records)| records)
+            .all(|record| record.labels.len() == 1)
+    {
+        index.dataset.task = ModelTask::Classify;
+    }
+    Ok(index)
+}
+
+fn index(root: PathBuf, manifest: Manifest, mode: Mode) -> Result<Index> {
     let task = manifest.task;
     if let Some(audio) = &manifest.audio {
         audio.validate()?;
@@ -290,7 +336,7 @@ pub(super) fn load_with_mode(path: &Path, mode: Mode) -> Result<Index> {
         split
     } else {
         ensure!(
-            matches!(mode, Mode::Validate(_) | Mode::Inspect),
+            matches!(mode, Mode::Validate(_) | Mode::Inspect(_)),
             "dataset needs a train split"
         );
         RawSplit::default()
@@ -406,6 +452,44 @@ struct Row {
     high_freq: Option<f32>,
 }
 
+const LABELS: [&str; 6] = [
+    "label",
+    "class",
+    "class_name",
+    "event_label",
+    "labels",
+    "class_id",
+];
+const TIMES: [[&str; 3]; 2] = [
+    ["start_time", "start", "onset"],
+    ["end_time", "end", "offset"],
+];
+const BANDS: [[&str; 2]; 2] = [["low_freq", "low_hz"], ["high_freq", "high_hz"]];
+
+fn infer_task(headers: &csv::StringRecord) -> Option<ModelTask> {
+    let has = |names: &[&str]| headers.iter().any(|name| names.contains(&name));
+    if BANDS.iter().any(|names| has(names)) {
+        Some(ModelTask::Detect)
+    } else if TIMES.iter().any(|names| has(names)) {
+        Some(ModelTask::Segment)
+    } else if has(&["labels"]) {
+        Some(ModelTask::Tag)
+    } else if has(&LABELS) {
+        None
+    } else {
+        Some(ModelTask::Embeddings)
+    }
+}
+
+fn table_reader(file: &Path, flexible: bool) -> Result<csv::Reader<fs::File>> {
+    csv::ReaderBuilder::new()
+        .delimiter(delimiter(file).context("expected a CSV or TSV split")?)
+        .flexible(flexible)
+        .trim(csv::Trim::All)
+        .from_path(file)
+        .with_context(|| format!("cannot open split table {}", file.display()))
+}
+
 impl RawSplit {
     fn read(
         root: &Path,
@@ -454,10 +538,7 @@ impl RawSplit {
                 );
                 split.directories.push(fs::canonicalize(&path)?);
                 split.directory(&path, task, None)?;
-            } else if path
-                .extension()
-                .is_some_and(|s| s.eq_ignore_ascii_case("csv") || s.eq_ignore_ascii_case("tsv"))
-            {
+            } else if delimiter(&path).is_some() {
                 split.csv(&path, task, names)?;
             } else if task == ModelTask::Embeddings && is_audio_path(&path) {
                 split.add(
@@ -552,25 +633,9 @@ impl RawSplit {
     }
 
     fn csv(&mut self, file: &Path, task: ModelTask, names: Option<&[String]>) -> Result<()> {
-        let tsv = file
-            .extension()
-            .is_some_and(|s| s.eq_ignore_ascii_case("tsv"));
-        let mut reader = csv::ReaderBuilder::new()
-            .delimiter(if tsv { b'\t' } else { b',' })
-            .flexible(task == ModelTask::Segment)
-            .trim(csv::Trim::All)
-            .from_path(file)
-            .with_context(|| format!("cannot open split CSV {}", file.display()))?;
+        let mut reader = table_reader(file, task == ModelTask::Segment)?;
         let headers = reader.headers()?.clone();
-        let labels = headers
-            .iter()
-            .filter(|h| {
-                matches!(
-                    *h,
-                    "label" | "class" | "class_name" | "event_label" | "labels" | "class_id"
-                )
-            })
-            .count();
+        let labels = headers.iter().filter(|h| LABELS.contains(h)).count();
         ensure!(
             labels == usize::from(task != ModelTask::Embeddings),
             "{} must have exactly {} label column(s) for this task",
@@ -580,15 +645,12 @@ impl RawSplit {
         if headers.iter().any(|h| h == "class_id") {
             ensure!(
                 names.is_some(),
-                "{} uses class_id, which requires an explicit names table",
+                "{} uses class_id, which requires an explicit names table in data.yaml",
                 file.display()
             );
         }
         if matches!(task, ModelTask::Segment | ModelTask::Detect) {
-            for aliases in [
-                ["start_time", "start", "onset"],
-                ["end_time", "end", "offset"],
-            ] {
+            for aliases in TIMES {
                 ensure!(
                     headers.iter().any(|h| aliases.contains(&h)),
                     "missing {} column in {}",
@@ -596,7 +658,7 @@ impl RawSplit {
                     file.display()
                 );
             }
-            for (field, alias) in [("low_freq", "low_hz"), ("high_freq", "high_hz")] {
+            for [field, alias] in BANDS {
                 let present = headers.iter().any(|h| h == field || h == alias);
                 ensure!(
                     present == (task == ModelTask::Detect),

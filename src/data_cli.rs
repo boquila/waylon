@@ -9,6 +9,7 @@ use waylon::{ModelId, ModelTask, Result, dataset};
   waylon data demo --out-dir demo
   waylon data --path demo/data.yaml
   waylon data inspect --path sounds/data.yaml --verify-audio --check
+  waylon data inspect --path events/val.csv --check
   waylon data split --path clips --val 0.2 --test 0.1 --out-dir splits
   waylon data convert --path events/data.yaml --to classify --out-dir clips
   waylon data convert --path events --to segment --out-dir intervals
@@ -29,13 +30,16 @@ pub struct DataArgs {
 
 #[derive(Debug, Args, Default)]
 struct Source {
-    /// Dataset YAML or a directory with class folders.
+    /// Dataset YAML or directory. Inspection also accepts a CSV or TSV.
     #[arg(long, visible_alias = "data", value_name = "DATASET")]
     path: Option<PathBuf>,
 }
 
 #[derive(Debug, Args, Default)]
 struct Inspection {
+    /// Override the inferred task for a standalone CSV or TSV.
+    #[arg(long, value_enum, help_heading = "Inspection options")]
+    task: Option<ModelTask>,
     /// Decode sources, check event bounds, and report duration and sample rates.
     #[arg(long, help_heading = "Inspection options")]
     verify_audio: bool,
@@ -150,17 +154,23 @@ pub fn run(args: DataArgs) -> Result<()> {
     let base = args.inspection;
     ensure!(
         matches!(command, DataCommand::Inspect { .. })
-            || (!base.verify_audio
+            || (base.task.is_none()
+                && !base.verify_audio
                 && !base.check_duplicates
                 && !base.check
                 && base.workers.is_none()),
-        "--verify-audio, --check-duplicates, --check and --workers apply to inspection only"
+        "use inspection options with waylon data inspect"
     );
     match command {
         DataCommand::Inspect { source, inspection } => {
+            ensure!(
+                base.task.is_none() || inspection.task.is_none(),
+                "specify --task only once"
+            );
             let report = dataset::inspect_with_options(
                 path(source)?,
                 dataset::InspectOptions {
+                    task: inspection.task.or(base.task),
                     verify_audio: base.verify_audio || inspection.verify_audio,
                     check_duplicates: base.check_duplicates || inspection.check_duplicates,
                     workers: inspection

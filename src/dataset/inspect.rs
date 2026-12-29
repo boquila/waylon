@@ -19,6 +19,8 @@ pub fn default_workers() -> usize {
 /// Controls the checks performed by [`inspect_with_options`].
 #[derive(Clone, Copy, Debug)]
 pub struct InspectOptions {
+    /// Interpret a standalone CSV or TSV as this task. Defaults to inference from its columns.
+    pub task: Option<ModelTask>,
     /// Decode each recording and validate annotations against its bounds.
     pub verify_audio: bool,
     /// Also find identical mono audio across splits. Implies audio verification.
@@ -30,6 +32,7 @@ pub struct InspectOptions {
 impl Default for InspectOptions {
     fn default() -> Self {
         Self {
+            task: None,
             verify_audio: false,
             check_duplicates: false,
             workers: default_workers(),
@@ -193,9 +196,9 @@ impl DatasetReport {
     }
 }
 
-/// Resolve the same labels as [`Dataset::load`]. Report leakage so users can
-/// identify all affected files. Verification additionally decodes the audio,
-/// checks event bounds and computes a sample-rate histogram and total duration.
+/// Inspect a dataset or one split table. Standalone `val` and `test` CSVs and
+/// TSVs keep their split. Other table names count as training data.
+/// Verification decodes the audio and checks event bounds.
 pub fn inspect(
     path: impl AsRef<Path>,
     verify_audio: bool,
@@ -204,6 +207,7 @@ pub fn inspect(
     inspect_with_options(
         path,
         InspectOptions {
+            task: None,
             verify_audio,
             check_duplicates: false,
             workers,
@@ -248,7 +252,7 @@ pub fn inspect_with_options(
     let path = path.as_ref();
     let manifest::Index {
         dataset, overlaps, ..
-    } = manifest::load_with_mode(path, manifest::Mode::Inspect)?;
+    } = manifest::load_with_mode(path, manifest::Mode::Inspect(options.task))?;
     let pool = rayon::ThreadPoolBuilder::new()
         .num_threads(workers)
         .build()?;
