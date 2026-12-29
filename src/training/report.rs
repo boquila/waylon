@@ -140,11 +140,8 @@ fn backend(device: &Device) -> &'static str {
         return "burn-flex";
     }
     #[cfg(feature = "gpu")]
-    if matches!(
-        device.as_dispatch(),
-        burn::backend::DispatchDevice::Cube(burn::backend::CubeDevice::Wgpu(_))
-    ) {
-        return "burn-wgpu";
+    if let Some(name) = crate::gpu::backend(device) {
+        return name;
     }
     "burn"
 }

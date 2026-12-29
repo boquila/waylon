@@ -148,7 +148,7 @@ impl Case {
         ensure!(
             !self.fp16
                 || (self.mode == Mode::Predict
-                    && self.device == DeviceSelection::Gpu
+                    && self.device.is_gpu()
                     && self.model.supports_fp16()),
             "--fp16 requires GPU prediction with a supported model"
         );
@@ -164,10 +164,7 @@ impl Case {
                 && self.warmup.checked_add(self.runs).is_some(),
             "batch, runs, steps and workers must be positive and the run count must fit"
         );
-        ensure!(
-            self.device != DeviceSelection::Gpu || cfg!(feature = "gpu"),
-            "GPU benchmarks require --features gpu"
-        );
+        self.device.check_build()?;
         match self.mode {
             Mode::Predict => ensure!(
                 self.weights.is_some() && self.data.is_none() && self.generated_task.is_none(),

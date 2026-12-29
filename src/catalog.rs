@@ -142,7 +142,7 @@ impl ModelId {
         matches!(self, Self::Yolo11n | Self::Yolo11s)
     }
 
-    /// Architectures with mixed-precision WGPU inference. EfficientNet
+    /// Architectures with mixed-precision GPU inference. EfficientNet
     /// requires a prototype or multi-head classifier in the loaded model.
     pub const fn supports_fp16(self) -> bool {
         matches!(

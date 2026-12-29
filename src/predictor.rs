@@ -396,7 +396,7 @@ impl Predictor {
     /// Use FP16 for AST-Base attention and projections, or the large
     /// EfficientNet prototype and multi-head classifiers. Convolutions,
     /// normalization, residuals and public outputs stay in FP32.
-    /// Requires WGPU with FP16 arithmetic. The Burnpack is unchanged.
+    /// Requires WGPU or CUDA with FP16 arithmetic. The Burnpack is unchanged.
     pub fn with_fp16(self) -> Result<Self> {
         ensure!(
             self.model_id().supports_fp16(),

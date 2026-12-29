@@ -36,6 +36,14 @@ cargo run --release --example search
 
 Use `Model::pretrained(ModelId::MobileNetV1)?` or `Model::new("best.bpk")?`. Pass mono PCM with `model.inference((samples, 16_000))?`. For live input, use `waylon stream --help` or [feed microphone buffers](../examples/live.rs).
 
+## GPU
+
+Install with `--features gpu` for `--device gpu` (WGPU). For NVIDIA on Linux or Windows, use `--features cuda`, the CUDA toolkit and `--device cuda`. The first run compiles kernels.
+
+```console
+waylon check-gpu --device cuda
+```
+
 ## ONNX
 
 ```console

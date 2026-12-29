@@ -5,6 +5,17 @@ use std::{fmt, sync::OnceLock};
 #[cfg(not(any(target_os = "macos", target_family = "wasm")))]
 pub(crate) mod graph;
 
+/// GPU backends supported by Waylon's mixed-precision and patch operations.
+pub(crate) fn backend(device: &Device) -> Option<&'static str> {
+    use burn::backend::{CubeDevice, DispatchDevice};
+    match device.as_dispatch() {
+        DispatchDevice::Cube(CubeDevice::Wgpu(_)) => Some("burn-wgpu"),
+        #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+        DispatchDevice::Cube(CubeDevice::Cuda(_)) => Some("burn-cuda"),
+        _ => None,
+    }
+}
+
 struct Adapter {
     device: Device,
     info: GpuInfo,
@@ -25,7 +36,7 @@ fn setup() -> Result<burn::tensor::wgpu::WgpuSetup> {
     Ok(adapter()?.setup.clone())
 }
 
-/// Description from the active WGPU adapter.
+/// Description from the active GPU adapter.
 #[derive(Clone, Debug, Serialize)]
 pub struct GpuInfo {
     pub name: String,
@@ -87,6 +98,57 @@ fn open() -> Result<Adapter, String> {
             software: false,
         },
     })
+}
+
+/// Initialize the first visible NVIDIA GPU. Use `CUDA_VISIBLE_DEVICES` to
+/// select another device. Requires the `cuda` feature and the CUDA toolkit.
+pub fn try_cuda_device() -> Result<(Device, GpuInfo)> {
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    {
+        use anyhow::Context;
+
+        // description() checks the driver and ordinal without creating a
+        // compute server. CubeCL assumes a working driver once a kernel runs.
+        let device = Device::cuda(0);
+        let info = device
+            .description()
+            .context("no CUDA device found. Check the NVIDIA driver and CUDA_VISIBLE_DEVICES")?;
+        check_libdevice(std::env::var("CUDA_PATH").ok().as_deref())?;
+        device
+            .sync()
+            .map_err(|e| anyhow::anyhow!("could not initialize CUDA ({e:?})"))?;
+        Ok((
+            device,
+            GpuInfo {
+                name: info.name,
+                backend: "CUDA".into(),
+                device_type: format!("{:?}", info.kind),
+                driver: info.driver_version.unwrap_or_default(),
+                software: false,
+            },
+        ))
+    }
+    #[cfg(not(all(feature = "cuda", any(target_os = "linux", target_os = "windows"))))]
+    anyhow::bail!("CUDA requires a Linux or Windows build with --features cuda")
+}
+
+// Mirror the NVPTX math linker in cubecl-llvm 0.12.0-pre.4. Check before
+// starting expensive autotuning or asking a model to run its first kernel.
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+fn check_libdevice(path: Option<&str>) -> Result<()> {
+    use std::path::Path;
+    let roots = ["/usr/local/cuda", "/opt/cuda", "/usr/lib/cuda", "/usr"];
+    let root = path.map(Path::new).or_else(|| {
+        roots
+            .iter()
+            .map(Path::new)
+            .find(|p| p.join("nvvm/libdevice").is_dir())
+    });
+    anyhow::ensure!(
+        root.is_some_and(|p| p.join("nvvm/libdevice/libdevice.10.bc").is_file()),
+        "CUDA math library missing. Set CUDA_PATH to the toolkit containing nvvm/libdevice/libdevice.10.bc"
+    );
+    Ok(())
 }
 
 /// Open the default WGPU device explicitly. CPU constructors always select Flex.

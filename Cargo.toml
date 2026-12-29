@@ -13,6 +13,7 @@ include = ["/src/**", "/tests/**", "/examples/**", "/docs/**", "/tools/**/*.py",
 default = ["training", "onnx"]
 training = ["burn/optim", "burn/autodiff"]
 gpu = ["burn/wgpu", "burn/webgpu", "burn/wgpu-msl", "dep:burn-wgpu", "dep:burn-fusion", "dep:cubecl"]
+cuda = ["gpu", "dep:burn-core", "dep:llvm-sys"]
 onnx = []
 
 [dependencies]
@@ -24,6 +25,7 @@ burn-store = { version = "=0.23.0-pre.4", default-features = false, features = [
 burn-pack = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
 bytemuck = "1"
 clap = { version = "4", features = ["derive"] }
+cubecl = { version = "=0.12.0-pre.4", default-features = false, optional = true }
 csv = "1"
 png = "0.18"
 rand = "0.9"
@@ -50,7 +52,12 @@ burn-flex = { version = "=0.23.0-pre.4", features = ["x86-v4"] }
 [target.'cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
 burn-fusion = { version = "=0.23.0-pre.4", default-features = false, optional = true }
 burn-wgpu = { version = "=0.23.0-pre.4", optional = true, features = ["vulkan"] }
-cubecl = { version = "=0.12.0-pre.4", default-features = false, optional = true }
+
+# Enabling Burn's CUDA runtime here keeps --all-features portable on macOS.
+[target.'cfg(any(target_os = "linux", target_os = "windows"))'.dependencies]
+burn-core = { version = "=0.23.0-pre.4", default-features = false, features = ["cuda"], optional = true }
+# pliron-llvm 0.20 still imports target wrappers hidden by newer 231.x bindings.
+llvm-sys = { version = "=231.0.3", default-features = false, features = ["no-llvm-linking"], optional = true }
 
 [dev-dependencies]
 hound = "3.5"

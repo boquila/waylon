@@ -114,6 +114,10 @@ cargo test --locked --release --features gpu --test workflows wgpu_ -- --ignored
 cargo test --locked --release --features gpu --lib wgpu_ -- --ignored --test-threads 1
 ```
 
+On NVIDIA hardware with the CUDA toolkit, also run
+`cargo test --locked --release --features cuda --test workflows cuda_ -- --ignored --test-threads 1`.
+CUDA can use TF32 for FP32 matrix products. Compare changing windows before timing graph replay.
+
 Real training, hardware smoke tests and latency measurements use `--release`. Single-recording
 latency tests use `--test-threads 1` to avoid CPU contention. When touching a runtime/backend
 boundary, compare CPU and GPU predictions on the same mono samples.

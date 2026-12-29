@@ -149,13 +149,9 @@ pub struct Ast {
 
 impl Ast {
     #[cfg(feature = "gpu")]
-    fn wgpu_base(&self, device: &Device) -> bool {
-        use burn::backend::{CubeDevice, DispatchDevice};
+    fn gpu_base(&self, device: &Device) -> bool {
         self.patch.weight.dims()[0] == Variant::Base.channels()
-            && matches!(
-                device.as_dispatch(),
-                DispatchDevice::Cube(CubeDevice::Wgpu(_))
-            )
+            && crate::gpu::backend(device).is_some()
     }
 
     #[cfg(feature = "gpu")]
@@ -210,7 +206,7 @@ impl Ast {
         super::tuning::freeze_first(&mut self.blocks, count);
     }
 
-    // On WGPU the one-channel 16×16 convolution is faster as a matrix
+    // On GPU the one-channel 16×16 convolution is faster as a matrix
     // product. The two views preserve frequency-major patch and kernel order.
     #[cfg(any(feature = "gpu", test))]
     fn project_patches(&self, x: Tensor<4>) -> Tensor<3> {
@@ -228,7 +224,7 @@ impl Ast {
 
     fn patches(&self, x: Tensor<4>) -> Tensor<3> {
         #[cfg(feature = "gpu")]
-        if self.prepared && self.wgpu_base(&x.device()) {
+        if self.prepared && self.gpu_base(&x.device()) {
             return self.project_patches(x);
         }
         self.patch.forward(x).flatten(2, 3).transpose()

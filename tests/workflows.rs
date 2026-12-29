@@ -1413,14 +1413,27 @@ fn wgpu_byol_targets_can_resume_on_cpu() -> Result<()> {
 #[test]
 #[ignore = "uses WGPU and a Vulkan or Metal device"]
 fn wgpu_training_and_inference_match_cpu() -> Result<()> {
+    gpu_training_and_inference("gpu", waylon::try_wgpu_device()?.0, 1e-4)
+}
+
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+#[test]
+#[ignore = "uses the NVIDIA driver and CUDA toolkit"]
+fn cuda_training_and_inference_match_cpu() -> Result<()> {
+    // CUDA can use TF32 tensor cores on FP32 inputs.
+    gpu_training_and_inference("cuda", waylon::try_cuda_device()?.0, 2e-3)
+}
+
+#[cfg(feature = "gpu")]
+fn gpu_training_and_inference(backend: &str, device: waylon::Device, tolerance: f64) -> Result<()> {
     let p = Project::demo("classify");
-    p.run(&["check-gpu"]);
+    p.run(&["check-gpu", "--device", backend]);
     p.run(&[
         "train",
         "--architecture",
         "tiny-cnn",
         "--device",
-        "gpu",
+        backend,
         "--data",
         DATA,
         "--epochs",
@@ -1437,9 +1450,8 @@ fn wgpu_training_and_inference_match_cpu() -> Result<()> {
         ]))
     };
     let cpu = predict("cpu");
-    let gpu = predict("gpu");
+    let gpu = predict(backend);
     let path = p.path().join(MODEL);
-    let device = waylon::try_wgpu_device()?.0;
     let options = PredictOptions::default();
     let file =
         Predictor::from_checkpoint_on_device(ModelId::TinyCnn, &path, device.clone(), options)?;
@@ -1456,7 +1468,7 @@ fn wgpu_training_and_inference_match_cpu() -> Result<()> {
             .unwrap();
         assert!(
             (other["confidence"].as_f64().unwrap() - item["confidence"].as_f64().unwrap()).abs()
-                < 1e-4
+                < tolerance
         );
     }
     Ok(())

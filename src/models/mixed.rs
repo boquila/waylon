@@ -5,7 +5,6 @@ use super::AudioNet;
 use crate::Result;
 use anyhow::ensure;
 use burn::{
-    backend::{CubeDevice, DispatchDevice},
     module::{Module, ModuleMapper, Param},
     tensor::{DType, Device, Tensor},
 };
@@ -23,15 +22,12 @@ pub(super) fn half<M: Module>(module: &mut M) {
 impl AudioNet {
     pub(crate) fn prepare_fp16(&mut self, device: &Device) -> Result<()> {
         ensure!(
-            matches!(
-                device.as_dispatch(),
-                DispatchDevice::Cube(CubeDevice::Wgpu(_))
-            ),
-            "FP16 inference requires WGPU"
+            crate::gpu::backend(device).is_some(),
+            "FP16 inference requires WGPU or CUDA"
         );
         ensure!(
             device.supports_dtype(DType::F16),
-            "this WGPU device does not support FP16 arithmetic"
+            "this GPU does not support FP16 arithmetic"
         );
         if let Some(ast) = &mut self.encoder.ast {
             return ast.prepare_fp16();

@@ -3813,9 +3813,9 @@ checksum = "02b614978e47ce529faee66579f2b2fe19c94aa96d910a6a9a8043b2b02d8175"
 
 [[package]]
 name = "llvm-sys"
-version = "231.0.6"
+version = "231.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3e7ca9f3fd66ce943f9a2563eb03fcf246f0ac4f4260d8d48326b8009d4938f3"
+checksum = "051fee12a4388020fba8c64970b0939eb3a2e7fce87aa161f6c6ec4c8f204105"
 dependencies = [
  "anyhow",
  "cc",
@@ -6755,6 +6755,7 @@ dependencies = [
  "anyhow",
  "base64",
  "burn",
+ "burn-core",
  "burn-flex",
  "burn-fusion",
  "burn-pack",
@@ -6765,6 +6766,7 @@ dependencies = [
  "csv",
  "cubecl",
  "hound",
+ "llvm-sys",
  "mimalloc",
  "png",
  "rand 0.9.5",

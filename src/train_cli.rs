@@ -54,7 +54,7 @@ pub struct TrainArgs {
     /// Print only the best model path, or the run directory with --no-export.
     #[arg(short, long, hide_short_help = true, help_heading = "Reporting")]
     quiet: bool,
-    #[arg(long, value_enum, default_value = "cpu")]
+    #[arg(long, value_parser = DeviceSelection::parser(), default_value = "cpu")]
     device: DeviceSelection,
     /// Parent of the run directory. Defaults to runs.
     #[arg(long, hide_short_help = true, help_heading = "Reporting")]

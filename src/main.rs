@@ -20,6 +20,8 @@ mod catalog_cli;
 mod data_cli;
 #[cfg(feature = "training")]
 mod distill_cli;
+#[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+mod gpu_cache;
 mod pack_cli;
 mod predict_cli;
 mod search_cli;
@@ -34,6 +36,7 @@ mod train_cli;
 enum DeviceSelection {
     Cpu,
     Gpu,
+    Cuda,
     Auto,
 }
 
@@ -77,8 +80,8 @@ fn require_input(path: &Path, description: &str) -> Result<()> {
 
 #[derive(Debug, clap::Args)]
 struct InferenceDevice {
-    /// Defaults to CPU. Use auto to select an available hardware GPU.
-    #[arg(long, value_enum)]
+    /// Defaults to CPU. Use gpu for WGPU or cuda for NVIDIA. Auto tries hardware WGPU.
+    #[arg(long, value_parser = DeviceSelection::parser())]
     device: Option<DeviceSelection>,
     /// Use FP16 on GPU for AST Base or an EfficientNet prototype or multi-head classifier.
     #[arg(long, alias = "half", hide_short_help = true)]
@@ -126,7 +129,7 @@ impl InferenceDevice {
     fn prepare(&self) -> Result<waylon::Device> {
         let device = self.selected();
         anyhow::ensure!(
-            !self.fp16 || device == DeviceSelection::Gpu,
+            !self.fp16 || device.is_gpu(),
             "--fp16 requires a GPU. Use --device gpu"
         );
         if self.graph {
@@ -185,7 +188,36 @@ impl InferenceDevice {
 }
 
 impl DeviceSelection {
+    // Reject a missing backend before resolving a potentially large preset.
+    fn parser() -> impl clap::builder::TypedValueParser<Value = Self> {
+        use clap::builder::{EnumValueParser, TypedValueParser};
+        EnumValueParser::<Self>::new().try_map(Self::check_build)
+    }
+
+    fn check_build(self) -> Result<Self> {
+        match self {
+            Self::Gpu if !cfg!(feature = "gpu") => anyhow::bail!(
+                "GPU support requires --features gpu. From a checkout run 'cargo install --path . --locked --features gpu'"
+            ),
+            Self::Cuda
+                if !cfg!(all(
+                    feature = "cuda",
+                    any(target_os = "linux", target_os = "windows")
+                )) =>
+            {
+                anyhow::bail!(
+                    "CUDA requires Linux or Windows and --features cuda. From a checkout run 'cargo install --path . --locked --features cuda'"
+                )
+            }
+            _ => Ok(self),
+        }
+    }
+
     fn selected(self) -> Self {
+        #[cfg(all(feature = "gpu", not(target_family = "wasm")))]
+        if self != Self::Cpu {
+            gpu_cache::configure();
+        }
         if self != Self::Auto {
             return self;
         }
@@ -202,20 +234,32 @@ impl DeviceSelection {
         match self {
             Self::Cpu => "CPU",
             Self::Gpu => "WGPU",
+            Self::Cuda => "CUDA",
             Self::Auto => "auto",
         }
     }
 
+    fn is_gpu(self) -> bool {
+        matches!(self, Self::Gpu | Self::Cuda)
+    }
+
+    #[cfg(feature = "gpu")]
+    fn adapter(self) -> Result<(waylon::Device, waylon::GpuInfo)> {
+        match self {
+            Self::Gpu => waylon::try_wgpu_device(),
+            Self::Cuda => waylon::try_cuda_device(),
+            _ => anyhow::bail!("choose --device gpu or --device cuda"),
+        }
+    }
+
     fn resolve(self) -> Result<waylon::Device> {
-        match self.selected() {
+        match self.selected().check_build()? {
             Self::Cpu => Ok(waylon::Device::flex()),
             Self::Auto => unreachable!(),
             #[cfg(feature = "gpu")]
-            Self::Gpu => Ok(waylon::try_wgpu_device()?.0),
+            device @ (Self::Gpu | Self::Cuda) => Ok(device.adapter()?.0),
             #[cfg(not(feature = "gpu"))]
-            Self::Gpu => anyhow::bail!(
-                "GPU support requires --features gpu. From a checkout run 'cargo install --path . --locked --features gpu'"
-            ),
+            Self::Gpu | Self::Cuda => unreachable!("checked GPU build"),
         }
     }
 }
@@ -325,8 +369,11 @@ enum Command {
     Search(search_cli::SearchArgs),
     /// Measure inference or training speed and compare with a saved run.
     Bench(bench_cli::BenchArgs),
-    /// Test WGPU computation and identify the selected adapter.
+    /// Test GPU computation and identify the selected adapter.
     CheckGpu {
+        /// Check WGPU (gpu) or NVIDIA CUDA (cuda).
+        #[arg(long, value_parser = DeviceSelection::parser(), default_value = "gpu", hide_possible_values = true)]
+        device: DeviceSelection,
         #[arg(long)]
         json: bool,
     },
@@ -437,7 +484,7 @@ fn run(Args { command, threads }: Args) -> Result<()> {
         Command::Index(args) => args.run(auto_threads)?,
         Command::Search(args) => args.run(auto_threads)?,
         Command::Bench(args) => args.run(threads)?,
-        Command::CheckGpu { json } => catalog_cli::check_gpu(json)?,
+        Command::CheckGpu { device, json } => catalog_cli::check_gpu(device.selected(), json)?,
         Command::Data(args) => data_cli::run(args)?,
         Command::PackWeights(args) => args.run()?,
         Command::Info {

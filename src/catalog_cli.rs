@@ -139,22 +139,27 @@ pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: b
 }
 
 #[cfg(feature = "gpu")]
-pub fn check_gpu(json: bool) -> Result<()> {
+pub fn check_gpu(selection: crate::DeviceSelection, json: bool) -> Result<()> {
     use burn::tensor::Tensor;
-    let (device, info) = waylon::try_wgpu_device()?;
+    let (device, info) = selection.adapter()?;
     let result = Tensor::<1>::from_floats([2., -3.], &device)
         .square()
         .try_into_vec_as::<f32>()?;
-    anyhow::ensure!(result == [4., 9.], "incorrect WGPU computation");
+    anyhow::ensure!(
+        result == [4., 9.],
+        "incorrect {} computation",
+        selection.label()
+    );
     if json {
         crate::print_pretty_json(&info)?;
     } else {
-        crate::stdout(|out| writeln!(out, "WGPU ready · {info}"))?;
+        crate::stdout(|out| writeln!(out, "{} ready · {info}", selection.label()))?;
     }
     Ok(())
 }
 
 #[cfg(not(feature = "gpu"))]
-pub fn check_gpu(_: bool) -> Result<()> {
-    crate::DeviceSelection::Gpu.resolve().map(|_| ())
+pub fn check_gpu(selection: crate::DeviceSelection, _: bool) -> Result<()> {
+    anyhow::ensure!(selection.is_gpu(), "choose --device gpu or --device cuda");
+    selection.resolve().map(|_| ())
 }

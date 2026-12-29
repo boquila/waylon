@@ -17,7 +17,7 @@ pub struct DistillArgs {
     /// New Burnpack. Defaults to <student>.bpk.
     #[arg(long)]
     output: Option<PathBuf>,
-    #[arg(long, value_enum, default_value = "cpu")]
+    #[arg(long, value_parser = DeviceSelection::parser(), default_value = "cpu")]
     device: DeviceSelection,
     #[command(flatten)]
     options: DistillOptions,

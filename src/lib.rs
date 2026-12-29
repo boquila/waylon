@@ -67,4 +67,4 @@ pub use search::{SearchIndex, SearchMatch, SearchOptions, SearchQuery, recording
 #[cfg(feature = "gpu")]
 mod gpu;
 #[cfg(feature = "gpu")]
-pub use gpu::{GpuInfo, default_wgpu_device, try_wgpu_device};
+pub use gpu::{GpuInfo, default_wgpu_device, try_cuda_device, try_wgpu_device};

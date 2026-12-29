@@ -26,6 +26,37 @@ fn models(args: &[&str]) -> Vec<Value> {
 }
 
 #[test]
+fn gpu_checks_are_explicit_and_never_download_on_missing_backends() {
+    assert!(!cli(&["check-gpu", "--device", "cpu"]).status.success());
+    for (backend, enabled) in [
+        ("gpu", cfg!(feature = "gpu")),
+        (
+            "cuda",
+            cfg!(all(
+                feature = "cuda",
+                any(target_os = "linux", target_os = "windows")
+            )),
+        ),
+    ] {
+        if enabled {
+            continue;
+        }
+        let output = cli(&[
+            "predict",
+            "--pretrained",
+            "mn04",
+            "--device",
+            backend,
+            "--source",
+            "missing.wav",
+        ]);
+        assert!(!output.status.success());
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains(&format!("--features {backend}")), "{err}");
+    }
+}
+
+#[test]
 fn filters_use_the_same_catalog_as_the_model_loader() {
     let all = models(&[]);
     assert_eq!(all.len(), ModelId::value_variants().len());
