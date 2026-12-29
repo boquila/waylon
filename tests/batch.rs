@@ -1,8 +1,8 @@
 use burn_store::{ModuleSnapshot, SafetensorsStore};
 use std::fs;
 use waylon::{
-    Audio, AudioSource, Device, ModelId, ModelSpec, ModelTask, PredictOptions, Predictor, Result,
-    WindowOptions, pack_weights_to,
+    Audio, AudioSource, Detection, Device, ModelId, ModelSpec, ModelTask, PredictOptions,
+    Prediction, Predictor, Result, WindowOptions, pack_weights_to,
 };
 
 fn predictor(task: ModelTask) -> Result<Predictor> {
@@ -16,7 +16,9 @@ fn predictor(task: ModelTask) -> Result<Predictor> {
     spec.audio.stride = 0.32;
     spec.audio.n_bins = 32;
     fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    spec.init(&Device::flex())?
+    let device = Device::flex();
+    device.seed(42);
+    spec.init(&device)?
         .save_into(&mut SafetensorsStore::from_file(&weights))?;
     pack_weights_to(id, weights, manifest, &pack)?;
     Predictor::with_options_from_bytes(
@@ -26,6 +28,60 @@ fn predictor(task: ModelTask) -> Result<Predictor> {
             ..Default::default()
         },
     )
+}
+
+// Changing the batch shape can change the reduction order of a matrix
+// multiply. Keep source coordinates, class IDs and tensor shapes exact.
+fn close(a: f32, b: f32) {
+    let tolerance = 2e-6 * a.abs().max(b.abs()).max(1.);
+    assert!((a - b).abs() <= tolerance, "{a} differs from {b}");
+}
+
+fn features(a: &[f32], b: &[f32]) {
+    assert_eq!(a.len(), b.len());
+    for (&x, &y) in a.iter().zip(b) {
+        close(x, y);
+    }
+}
+
+fn same_output(a: &Prediction, b: &Prediction) {
+    assert_eq!(a.len(), b.len());
+    match (a, b) {
+        (Prediction::Tags(a), Prediction::Tags(b))
+        | (Prediction::Classifications(a), Prediction::Classifications(b)) => {
+            for (x, y) in a.iter().zip(b) {
+                assert_eq!((x.start_time, x.end_time), (y.start_time, y.end_time));
+                assert_eq!(x.class_id, y.class_id);
+                assert_eq!(x.class_name, y.class_name);
+                close(x.confidence, y.confidence);
+            }
+        }
+        (Prediction::Embeddings(a), Prediction::Embeddings(b)) => {
+            features(&a.audio_embedding, &b.audio_embedding);
+            for (x, y) in a.windows.iter().zip(&b.windows) {
+                assert_eq!((x.start_time, x.end_time), (y.start_time, y.end_time));
+                let px = x.patch_embeddings.as_ref().unwrap();
+                let py = y.patch_embeddings.as_ref().unwrap();
+                assert_eq!(px.shape, py.shape);
+                features(&px.values, &py.values);
+                features(&x.embedding, &y.embedding);
+            }
+        }
+        _ => panic!("expected matching score or embedding outputs"),
+    }
+}
+
+fn same_events(a: &[Detection], b: &[Detection]) {
+    assert_eq!(a.len(), b.len());
+    for (x, y) in a.iter().zip(b) {
+        assert_eq!(x.class_id, y.class_id);
+        assert_eq!(x.class_name, y.class_name);
+        close(x.confidence, y.confidence);
+        close(x.start_time, y.start_time);
+        close(x.end_time, y.end_time);
+        close(x.low_freq, y.low_freq);
+        close(x.high_freq, y.high_freq);
+    }
 }
 
 fn clips() -> Result<Vec<Audio>> {
@@ -63,7 +119,8 @@ fn mixed_inputs_keep_source_times_scores_and_embedding_means() -> Result<()> {
             ];
             let predictions = model.inference_batch_with_info(sources, options)?;
             assert_eq!(predictions.len(), 4);
-            assert_eq!(predictions[1], predictions[3]);
+            assert_eq!(predictions[1].1, predictions[3].1);
+            same_output(&predictions[1].0, &predictions[3].0);
             for (recording, (prediction, info)) in clips.iter().zip(&predictions) {
                 assert_eq!(info.source_samples, recording.samples.len());
                 assert_eq!(info.source_rate, recording.sample_rate);
@@ -74,7 +131,7 @@ fn mixed_inputs_keep_source_times_scores_and_embedding_means() -> Result<()> {
                         ..options
                     },
                 )?;
-                assert_eq!(prediction, &expected);
+                same_output(prediction, &expected);
             }
         }
     }
@@ -89,9 +146,9 @@ fn nms_and_frequency_clipping_are_per_recording() -> Result<()> {
     let detections = model.predict_batch(&clips)?;
     assert_eq!(detections.len(), clips.len());
     assert!(!detections[0].is_empty());
-    assert_eq!(detections[0], detections[3]);
+    same_events(&detections[0], &detections[3]);
     for (recording, events) in clips.iter().zip(&detections) {
-        assert_eq!(events, &model.predict(recording)?);
+        same_events(events, &model.predict(recording)?);
         for event in events {
             assert!(event.start_time >= 0. && event.end_time <= recording.duration() as f32);
             assert!(event.high_freq <= recording.sample_rate as f32 / 2.);
@@ -104,7 +161,11 @@ fn nms_and_frequency_clipping_are_per_recording() -> Result<()> {
     };
     let overlapping = model.inference_batch(&clips, options)?;
     for (recording, prediction) in clips.iter().zip(overlapping) {
-        assert_eq!(prediction, model.inference_with(recording, options)?);
+        let expected = model.inference_with(recording, options)?;
+        same_events(
+            prediction.detections().unwrap(),
+            expected.detections().unwrap(),
+        );
     }
     Ok(())
 }
