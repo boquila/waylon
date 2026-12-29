@@ -6,6 +6,12 @@ use std::{
 };
 use waylon::{ModelSpec, ModelTask, Result};
 
+// Keep the Windows CLI's allocation-heavy Flex convolutions off the process heap.
+// Library users retain the allocator selected by their application.
+#[cfg(windows)]
+#[global_allocator]
+static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(feature = "training")]
 mod autobatch;
 mod bench_cli;

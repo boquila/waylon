@@ -40,6 +40,7 @@ tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1"
+mimalloc = { version = "0.1.52", default-features = false }
 
 # Enable AVX-512 in Flex's matrix multiplications. gemm detects support at
 # runtime and keeps its FMA and scalar paths for older CPUs.
