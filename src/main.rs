@@ -1,13 +1,15 @@
 use clap::{Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode};
-use waylon::{ModelId, ModelSpec, Result};
+use waylon::{ModelSpec, ModelTask, Result};
 
 #[cfg(feature = "training")]
 mod autobatch;
 mod bench_cli;
+mod catalog_cli;
 mod data_cli;
 #[cfg(feature = "training")]
 mod distill_cli;
+mod pack_cli;
 mod predict_cli;
 #[cfg(feature = "training")]
 mod train_cli;
@@ -26,9 +28,11 @@ impl DeviceSelection {
         match self {
             Self::Cpu => Ok(waylon::Device::flex()),
             #[cfg(feature = "gpu")]
-            Self::Gpu => Ok(waylon::default_wgpu_device().0),
+            Self::Gpu => Ok(waylon::try_wgpu_device()?.0),
             #[cfg(not(feature = "gpu"))]
-            Self::Gpu => anyhow::bail!("GPU support requires --features gpu"),
+            Self::Gpu => anyhow::bail!(
+                "GPU support requires --features gpu. From a checkout run 'cargo install --path . --locked --features gpu'"
+            ),
         }
     }
 }
@@ -37,7 +41,12 @@ impl DeviceSelection {
 #[command(
     name = "waylon",
     version,
-    about = "Audio inference and training in Rust with Burn"
+    about = "Audio inference and training in Rust with Burn",
+    after_help = "Try Waylon:
+  waylon models
+  waylon data demo --out-dir sounds
+  waylon train --architecture tiny-cnn --data sounds --epochs 10
+  waylon predict --model runs/train/exports/best.bpk --source sounds/val"
 )]
 struct Args {
     #[command(subcommand)]
@@ -46,6 +55,17 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// List architectures, input sizes and supported tasks.
+    Models {
+        /// Only architectures trainable on this task.
+        #[arg(long)]
+        task: Option<ModelTask>,
+        /// Only models with a built-in pretrained download.
+        #[arg(long)]
+        official: bool,
+        #[arg(long)]
+        json: bool,
+    },
     #[cfg(feature = "training")]
     #[command(name = "__batch-probe", hide = true)]
     BatchProbe,
@@ -88,26 +108,16 @@ enum Command {
     Predict(predict_cli::PredictArgs),
     /// Measure inference or training speed and compare with a saved run.
     Bench(bench_cli::BenchArgs),
-    /// Test the configured WGPU backend.
-    CheckGpu,
-    /// Inspect, create or convert an audio dataset.
-    Data(data_cli::DataArgs),
-    /// Import a tensor-only SafeTensors state into a native Burnpack.
-    PackWeights {
-        #[arg(long)]
-        architecture: ModelId,
-        #[arg(long)]
-        state: PathBuf,
-        /// Defaults to the state file with a .json extension.
-        #[arg(long)]
-        metadata: Option<PathBuf>,
-        /// Defaults to <architecture>.bpk. Never replaces existing weights.
-        #[arg(long)]
-        output: Option<PathBuf>,
-        /// Print the artifact path, size and digest as JSON.
+    /// Test WGPU computation and identify the selected adapter.
+    CheckGpu {
         #[arg(long)]
         json: bool,
     },
+    /// Inspect, create or convert an audio dataset.
+    Data(data_cli::DataArgs),
+    /// Convert a checkpoint or fetch pretrained weights into one Burnpack.
+    #[command(visible_alias = "import")]
+    PackWeights(pack_cli::PackArgs),
     /// Read the model's task, frontend and class table without running inference.
     Info {
         #[arg(long)]
@@ -119,6 +129,11 @@ enum Command {
 
 fn run(cmd: Command) -> Result<()> {
     match cmd {
+        Command::Models {
+            task,
+            official,
+            json,
+        } => catalog_cli::models(task, official, json)?,
         #[cfg(feature = "training")]
         Command::BatchProbe => autobatch::run_probe()?,
         #[cfg(feature = "training")]
@@ -159,38 +174,9 @@ fn run(cmd: Command) -> Result<()> {
         }
         Command::Predict(args) => args.run()?,
         Command::Bench(args) => args.run()?,
-        Command::CheckGpu => {
-            let device = DeviceSelection::Gpu.resolve()?;
-            let x: f32 = burn::tensor::Tensor::<1>::ones([16], &device)
-                .sum()
-                .into_scalar();
-            anyhow::ensure!(x == 16.0, "GPU test reduction failed");
-            println!("{device:?} passed");
-        }
+        Command::CheckGpu { json } => catalog_cli::check_gpu(json)?,
         Command::Data(args) => data_cli::run(args)?,
-        Command::PackWeights {
-            architecture,
-            state,
-            metadata,
-            output,
-            json,
-        } => {
-            let metadata = metadata.unwrap_or_else(|| state.with_extension("json"));
-            let output = output.unwrap_or_else(|| architecture.artifact_filename().into());
-            let result = waylon::pack_weights_to(architecture, state, metadata, output)?;
-            if json {
-                println!("{}", serde_json::to_string_pretty(&result)?);
-            } else {
-                println!(
-                    "Packed {} {} tensors into {} ({} bytes, SHA-256 {})",
-                    result.tensors,
-                    architecture,
-                    result.output.display(),
-                    result.bytes,
-                    result.sha256,
-                );
-            }
-        }
+        Command::PackWeights(args) => args.run()?,
         Command::Info { model, json } => {
             let spec = ModelSpec::from_burnpack(&model)?;
             if json {

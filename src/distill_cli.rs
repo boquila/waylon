@@ -11,8 +11,8 @@ pub struct DistillArgs {
     /// Frozen classification or tagging Burnpack.
     #[arg(long)]
     teacher: PathBuf,
-    /// Student architecture to initialize from scratch.
-    #[arg(long)]
+    /// Student architecture from 'waylon models'.
+    #[arg(long, hide_possible_values = true)]
     student: ModelId,
     /// New Burnpack. Defaults to <student>.bpk.
     #[arg(long)]

@@ -22,7 +22,7 @@ import torch
 from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import fetch, labels_from_file, parse_labels
+from weights import add_label_options, fetch, local_labels, parse_labels
 
 WEIGHTS = (
     "https://zenodo.org/records/3987831/files/Cnn6_mAP=0.343.pth?download=1",
@@ -102,9 +102,7 @@ def main():
     source.add_argument(
         "--source", type=Path, help="local CNN6 PyTorch state dictionary"
     )
-    parser.add_argument(
-        "--labels", type=Path, help="ordered class names from CSV, JSON or text"
-    )
+    add_label_options(parser)
     parser.add_argument("--output", type=Path, default=Path("cnn6.safetensors"))
     args = parser.parse_args()
     if bool(args.source) != bool(args.labels):
@@ -117,11 +115,9 @@ def main():
             f"choose new output files, {args.output} or {metadata} already exists"
         )
 
-    labels = (
-        parse_labels(fetch(*LABELS), ".csv")
-        if args.official
-        else labels_from_file(args.labels)
-    )
+    labels = local_labels(args)
+    if args.official:
+        labels = parse_labels(fetch(*LABELS), ".csv")
     checkpoint = io.BytesIO(fetch(*WEIGHTS)) if args.official else args.source
     tensors = convert(checkpoint, len(labels))
     spec = {"architecture": "cnn6", "task": "tag", "class_names": labels}

@@ -42,8 +42,8 @@ pub struct BenchArgs {
     /// Burnpacks or directories of .bpk files. Repeat or separate with commas.
     #[arg(long, value_delimiter = ',', conflicts_with = "architecture")]
     model: Vec<PathBuf>,
-    /// Train from scratch. Defaults to tiny-cnn.
-    #[arg(long, value_delimiter = ',')]
+    /// Train from scratch. See 'waylon models'. Defaults to tiny-cnn.
+    #[arg(long, value_delimiter = ',', hide_possible_values = true)]
     architecture: Vec<ModelId>,
     /// Sweep the three compact encoders and all four training tasks.
     #[arg(long, conflicts_with_all = ["model", "architecture", "data", "task"])]

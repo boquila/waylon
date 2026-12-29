@@ -4,6 +4,12 @@
 # ///
 """Exercise Keras HDF5 conversion with synthetic weights in memory."""
 
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 
 import h5py
@@ -54,6 +60,31 @@ class Conversion(unittest.TestCase):
         self.weights[prefix + "moving_variance:0"][0] = -1
         with self.assertRaisesRegex(ValueError, "invalid values"):
             convert(self.weights, 2)
+
+    @unittest.skipUnless(os.environ.get("WAYLON_BIN"), "set WAYLON_BIN to test the CLI")
+    def test_installed_converter(self):
+        executable = Path(os.environ["WAYLON_BIN"]).resolve()
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            self.weights.flush()
+            (root / "test.h5").write_bytes(self.weights.id.get_file_image())
+            (root / "classes.txt").write_text("one\ntwo\n", encoding="utf-8")
+
+            def run(*args):
+                return json.loads(subprocess.check_output(
+                    [executable, *args, "--json"], cwd=root
+                ))
+
+            report = run(
+                "pack-weights", "--architecture", "mobilenet-v1", "--source", "test.h5",
+                "--labels", "classes.txt", "--python", sys.executable,
+            )
+            self.assertEqual(report["tensors"], 137)
+            self.assertEqual(report["output"], "mobilenet-v1.bpk")
+            spec = run("info", "--model", report["output"])
+            self.assertEqual(spec["class_names"], ["one", "two"])
+            self.assertEqual(spec["task"], "tag")
+            self.assertEqual(len(list(root.iterdir())), 3)
 
 
 if __name__ == "__main__":

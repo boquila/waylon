@@ -20,7 +20,7 @@ from safetensors import SafetensorError, safe_open
 from safetensors.numpy import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import labels_from_file, read_bq, verify
+from weights import add_label_options, local_labels, read_bq, verify
 
 
 class TorchWeights:
@@ -286,10 +286,7 @@ def main():
         help="local .safetensors, .onnx or .bq file",
     )
     parser.add_argument("--sha256", help="expected SHA-256 of source")
-    parser.add_argument(
-        "--labels", type=Path, help="ordered class names from CSV, JSON or text"
-    )
-    parser.add_argument("--labels-sha256", help="expected SHA-256 of labels")
+    add_label_options(parser)
     parser.add_argument("--task", choices=("classify", "tag", "embeddings"))
     parser.add_argument(
         "--logit-scale",
@@ -314,13 +311,9 @@ def main():
         parser.error(
             f"choose new output files, {args.output} or {metadata} already exists"
         )
-    if args.labels_sha256 and not args.labels:
-        parser.error("--labels-sha256 needs --labels")
     if not 0 < args.logit_scale < float("inf") or not np.isfinite(args.logit_bias):
         parser.error("logit scale must be finite and positive and bias must be finite")
     verify(args.source, args.sha256)
-    if args.labels:
-        verify(args.labels, args.labels_sha256)
     readers = {".safetensors": TorchWeights, ".bq": OnnxWeights, ".onnx": OnnxWeights}
     kind = args.source.suffix.lower()
     if kind not in readers:
@@ -329,7 +322,7 @@ def main():
     task = args.task or ("classify" if reader.has_head else "embeddings")
     if task == "embeddings" and (args.logit_scale != 1 or args.logit_bias != 0):
         parser.error("logit calibration needs a classification or tagging head")
-    labels = labels_from_file(args.labels) if args.labels else reader.labels
+    labels = local_labels(args) or reader.labels
     tensors, spec = convert(reader, task, labels, args.logit_scale, args.logit_bias)
     args.output.parent.mkdir(exist_ok=True, parents=True)
     save_file(tensors, args.output)

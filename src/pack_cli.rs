@@ -1,0 +1,72 @@
+use anyhow::Context;
+use clap::{ArgGroup, Args};
+use std::path::PathBuf;
+use waylon::{ImportOptions, ModelId, Result, WeightSource, import_weights, pack_weights_to};
+
+#[derive(Debug, Args)]
+#[command(
+    group(ArgGroup::new("input").required(true).multiple(false)
+        .args(["state", "source", "official"])),
+    after_help = "Examples:
+  waylon pack-weights --architecture mobilenet-v1 --official
+  waylon pack-weights --architecture efficientnet-dual --source audio-model.h5 --labels labels.txt
+  waylon pack-weights --architecture tiny-cnn --state weights.safetensors"
+)]
+pub struct PackArgs {
+    /// Architecture name from 'waylon models'.
+    #[arg(long, hide_possible_values = true)]
+    architecture: ModelId,
+    /// Native SafeTensors state. No Python required.
+    #[arg(long, conflicts_with = "import_options")]
+    state: Option<PathBuf>,
+    /// Original upstream checkpoint. Conversion uses uv or --python.
+    #[arg(long)]
+    source: Option<PathBuf>,
+    /// Fetch verified AudioSet weights for ast-base, cnn6 or mobilenet-v1.
+    #[arg(long, conflicts_with = "labels")]
+    official: bool,
+    /// Defaults to the state file with a .json extension.
+    #[arg(long, requires = "state", conflicts_with_all = ["source", "official"])]
+    metadata: Option<PathBuf>,
+    #[command(flatten)]
+    conversion: ImportOptions,
+    /// Defaults to <architecture>.bpk. Never replaces existing weights.
+    #[arg(short, long)]
+    output: Option<PathBuf>,
+    /// Print the artifact path, size and digest as JSON.
+    #[arg(long)]
+    json: bool,
+}
+
+impl PackArgs {
+    pub fn run(self) -> Result<()> {
+        let id = self.architecture;
+        let output = self.output.unwrap_or_else(|| id.artifact_filename().into());
+        let result = if let Some(state) = self.state {
+            let metadata = self
+                .metadata
+                .unwrap_or_else(|| state.with_extension("json"));
+            pack_weights_to(id, state, metadata, output)?
+        } else {
+            let source = if self.official {
+                WeightSource::Official
+            } else {
+                WeightSource::File(self.source.context("missing --source")?)
+            };
+            eprintln!("Converting {id} weights…");
+            import_weights(id, source, output, self.conversion)?
+        };
+        if self.json {
+            println!("{}", serde_json::to_string_pretty(&result)?);
+        } else {
+            println!(
+                "Packed {} {id} tensors into {} ({} bytes, SHA-256 {})",
+                result.tensors,
+                result.output.display(),
+                result.bytes,
+                result.sha256
+            );
+        }
+        Ok(())
+    }
+}

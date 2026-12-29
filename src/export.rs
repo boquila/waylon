@@ -5,11 +5,9 @@
 
 use std::{
     collections::BTreeMap,
-    ffi::OsString,
     fs::{self, File},
     io::{BufWriter, Write},
     path::{Path, PathBuf},
-    process::Command,
 };
 
 use anyhow::{Context, ensure};
@@ -237,36 +235,8 @@ fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
     ] {
         fs::write(dir.join(name), script)?;
     }
-    let interpreter = python
-        .map(OsString::from)
-        .or_else(|| std::env::var_os("WAYLON_PYTHON"));
-    let mut command = if let Some(python) = interpreter {
-        let path = Path::new(&python);
-        // Keep venv symlinks intact when resolving a path relative to the caller.
-        let executable = if path.components().count() > 1 {
-            std::path::absolute(path)?
-        } else {
-            path.to_path_buf()
-        };
-        Command::new(executable)
-    } else {
-        let mut uv = Command::new("uv");
-        uv.args(["run", "--no-project", "--script"]);
-        uv
-    };
-    let result = command
-        .arg("convert.py")
-        .current_dir(dir)
-        .output()
-        .context("starting the ONNX exporter (install uv or pass --python PATH)")?;
-    ensure!(
-        result.status.success(),
-        "ONNX conversion or verification failed ({}):\n{}{}",
-        result.status,
-        String::from_utf8_lossy(&result.stdout),
-        String::from_utf8_lossy(&result.stderr)
-    );
-    Ok(())
+    let script = crate::python::script(python, &dir.join("convert.py"))?;
+    crate::python::run(script, "ONNX conversion or verification")
 }
 
 /// Export a complete waveform model. The checked graph is staged beside
@@ -299,7 +269,7 @@ pub fn export_onnx(
             "output would replace the input model"
         );
     }
-    let predictor = Predictor::new(model.as_ref())?;
+    let predictor = Predictor::for_export(model.as_ref())?;
     let parent = output
         .parent()
         .filter(|p| !p.as_os_str().is_empty())

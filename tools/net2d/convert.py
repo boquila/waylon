@@ -19,7 +19,7 @@ import onnx
 from safetensors.numpy import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import checked_labels, labels_from_file, read_bq, verify
+from weights import add_label_options, checked_labels, local_labels, read_bq, verify
 
 
 def only(items, description):
@@ -197,9 +197,8 @@ def convert(graph, labels):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, required=True, help="local .onnx or .bq graph")
-    parser.add_argument("--labels", type=Path, help="ordered names overriding any embedded labels")
+    add_label_options(parser)
     parser.add_argument("--sha256", help="expected SHA-256 of source")
-    parser.add_argument("--labels-sha256", help="expected SHA-256 of labels")
     parser.add_argument("--output", type=Path, required=True, help="new .safetensors output plus sibling .json")
     args = parser.parse_args()
     if args.output.suffix != ".safetensors":
@@ -207,8 +206,6 @@ def main():
     metadata = args.output.with_suffix(".json")
     if args.output.exists() or metadata.exists():
         parser.error(f"choose new output files, {args.output} or {metadata} already exists")
-    if args.labels_sha256 and not args.labels:
-        parser.error("--labels-sha256 needs --labels")
     verify(args.source, args.sha256)
     if args.source.suffix.lower() == ".bq":
         labels, data = read_bq(args.source)
@@ -219,10 +216,8 @@ def main():
     model = onnx.load_model_from_string(data)
     onnx.checker.check_model(model)
     props = {p.key: p.value for p in model.metadata_props}
-    if args.labels:
-        verify(args.labels, args.labels_sha256)
-        labels = labels_from_file(args.labels)
-    elif not labels and "class_names" in props:
+    labels = local_labels(args) or labels
+    if not labels and "class_names" in props:
         labels = checked_labels(json.loads(props["class_names"]))
     if not labels:
         parser.error("provide an ordered --labels file for graphs without embedded labels")

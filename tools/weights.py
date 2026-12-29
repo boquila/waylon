@@ -92,14 +92,7 @@ def labels_from_file(path, *, label_column=None, index_column="index"):
     )
 
 
-def encoder_args(description, source_help, *, default_output=None, official_help=None):
-    """Parse local tag, classification or embedding imports with an optional official preset."""
-    parser = argparse.ArgumentParser(description=description)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--source", type=Path, help=source_help)
-    if official_help:
-        source.add_argument("--official", action="store_true", help=official_help)
-    parser.add_argument("--sha256", help="expected SHA-256 of source")
+def add_label_options(parser):
     parser.add_argument(
         "--labels", type=Path, help="ordered class names in CSV, JSON or text"
     )
@@ -108,6 +101,28 @@ def encoder_args(description, source_help, *, default_output=None, official_help
     parser.add_argument(
         "--index-column", default="index", help="zero-based CSV index column"
     )
+
+
+def local_labels(args):
+    if not args.labels:
+        if args.labels_sha256 or args.label_column or args.index_column != "index":
+            raise ValueError("label options require --labels")
+        return []
+    verify(args.labels, args.labels_sha256)
+    return labels_from_file(
+        args.labels, label_column=args.label_column, index_column=args.index_column
+    )
+
+
+def encoder_args(description, source_help, *, default_output=None, official_help=None):
+    """Parse local tag, classification or embedding imports with an optional official preset."""
+    parser = argparse.ArgumentParser(description=description)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--source", type=Path, help=source_help)
+    if official_help:
+        source.add_argument("--official", action="store_true", help=official_help)
+    parser.add_argument("--sha256", help="expected SHA-256 of source")
+    add_label_options(parser)
     parser.add_argument(
         "--task", choices=("tag", "classify", "embeddings"), default="tag"
     )
@@ -126,10 +141,7 @@ def encoder_args(description, source_help, *, default_output=None, official_help
         parser.error(
             f"choose new output files, {args.output} or {metadata} already exists"
         )
-    if not args.labels and (
-        args.labels_sha256 or args.label_column or args.index_column != "index"
-    ):
-        parser.error("label options require --labels")
+    labels = local_labels(args)
     if args.source is None:
         if args.labels or args.sha256:
             parser.error("--official supplies its own labels and checksum")
@@ -139,12 +151,6 @@ def encoder_args(description, source_help, *, default_output=None, official_help
             "provide --labels for classification or tagging, or select --task embeddings"
         )
     verify(args.source, args.sha256)
-    labels = []
-    if args.labels:
-        verify(args.labels, args.labels_sha256)
-        labels = labels_from_file(
-            args.labels, label_column=args.label_column, index_column=args.index_column
-        )
     return args, labels
 
 

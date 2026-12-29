@@ -1,0 +1,166 @@
+//! Convert a supported upstream checkpoint to a self-contained Burnpack.
+//! Local input is the default. Only [`WeightSource::Official`] fetches weights.
+
+use crate::{ModelId, ModelTask, PackedWeights, Result, pack_weights_to, python};
+use anyhow::{Context, bail, ensure};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+/// Source of the upstream checkpoint.
+#[derive(Clone, Debug)]
+pub enum WeightSource {
+    /// A local checkpoint or waveform graph.
+    File(PathBuf),
+    /// A pinned, SHA-256 verified public AudioSet checkpoint and its labels.
+    Official,
+}
+
+/// Options for upstream checkpoint conversion. The model determines the input format.
+#[derive(Clone, Debug, Default, clap::Args)]
+#[group(id = "import_options", multiple = true)]
+pub struct ImportOptions {
+    /// Local ordered class names in text, CSV or JSON.
+    #[arg(long)]
+    pub labels: Option<PathBuf>,
+    /// CSV column containing the class names.
+    #[arg(long, requires = "labels")]
+    pub label_column: Option<String>,
+    /// CSV column containing zero-based class indices.
+    #[arg(long, requires = "labels")]
+    pub index_column: Option<String>,
+    /// Override the converted task. Use embeddings to drop a classification head.
+    #[arg(long)]
+    pub task: Option<ModelTask>,
+    /// Multiply EfficientNet-B0/B3 logits by this positive factor.
+    #[arg(long)]
+    pub logit_scale: Option<f32>,
+    /// Add to EfficientNet-B0/B3 logits after scaling.
+    #[arg(long, allow_hyphen_values = true)]
+    pub logit_bias: Option<f32>,
+    /// Python executable with converter dependencies. Defaults to WAYLON_PYTHON or uv.
+    #[arg(long)]
+    pub python: Option<PathBuf>,
+}
+
+impl ModelId {
+    /// Has a pinned upstream checkpoint and class table available for download.
+    pub const fn has_official_weights(self) -> bool {
+        matches!(self, Self::Cnn6 | Self::MobileNetV1 | Self::AstBase)
+    }
+
+    fn converter(self) -> Result<&'static str> {
+        Ok(match self {
+            Self::Cnn6 => include_str!("../tools/cnn6/convert.py"),
+            Self::MobileNetV1 => include_str!("../tools/mobilenet/convert.py"),
+            Self::EfficientNetB0 | Self::EfficientNetB3 => {
+                include_str!("../tools/efficientnet/convert.py")
+            }
+            Self::EfficientNetDual => include_str!("../tools/efficientnet_dual/convert.py"),
+            Self::EfficientNetV2S => include_str!("../tools/efficientnet_v2/convert.py"),
+            Self::Net2d => include_str!("../tools/net2d/convert.py"),
+            Self::AstTiny | Self::AstBase => include_str!("../tools/ast/convert.py"),
+            _ => {
+                bail!("{self} has no upstream converter. Use --state for a native tensor snapshot")
+            }
+        })
+    }
+}
+
+/// Convert the selected checkpoint, then validate every tensor against a native
+/// graph. Intermediate files are private to the conversion and removed on exit.
+/// The destination must be new. Pass a Python interpreter or install `uv`.
+pub fn import_weights(
+    architecture: ModelId,
+    source: WeightSource,
+    output: impl AsRef<Path>,
+    options: ImportOptions,
+) -> Result<PackedWeights> {
+    let output = output.as_ref();
+    ensure!(!output.try_exists()?, "{} already exists", output.display());
+    let script = architecture.converter()?;
+    let staging = tempfile::Builder::new()
+        .prefix("waylon-weights-")
+        .tempdir()?;
+    let dir = staging.path().join("converter");
+    fs::create_dir(&dir)?;
+    fs::write(
+        staging.path().join("weights.py"),
+        include_str!("../tools/weights.py"),
+    )?;
+    if architecture == ModelId::EfficientNetDual {
+        fs::write(
+            dir.join("lite.py"),
+            include_str!("../tools/efficientnet_dual/lite.py"),
+        )?;
+    }
+    let entry = dir.join("convert.py");
+    fs::write(&entry, script)?;
+    let mut command = python::script(options.python.as_deref(), &entry)?;
+    match source {
+        WeightSource::Official => {
+            ensure!(
+                architecture.has_official_weights(),
+                "--official supports ast-base, cnn6 and mobilenet-v1. Use --source with local {architecture} weights"
+            );
+            ensure!(
+                options.labels.is_none(),
+                "official checkpoints supply their own labels"
+            );
+            command.arg("--official");
+        }
+        WeightSource::File(path) => {
+            ensure!(path.is_file(), "missing source file {}", path.display());
+            command.arg("--source").arg(std::path::absolute(path)?);
+        }
+    }
+    if let Some(labels) = options.labels {
+        ensure!(labels.is_file(), "missing class table {}", labels.display());
+        command.arg("--labels").arg(std::path::absolute(labels)?);
+    }
+    for (flag, value) in [
+        ("--label-column", options.label_column),
+        ("--index-column", options.index_column),
+    ] {
+        if let Some(value) = value {
+            command.arg(flag).arg(value);
+        }
+    }
+    if let Some(task) = options.task {
+        ensure!(
+            architecture.supports(task),
+            "{architecture} does not support {task}"
+        );
+        match architecture {
+            ModelId::Net2d => {}
+            ModelId::Cnn6 => ensure!(
+                task == ModelTask::Tag,
+                "the CNN6 converter imports an AudioSet tagger"
+            ),
+            _ => {
+                command.arg("--task").arg(task.as_str());
+            }
+        }
+    }
+    for (flag, value) in [
+        ("--logit-scale", options.logit_scale),
+        ("--logit-bias", options.logit_bias),
+    ] {
+        if let Some(value) = value {
+            ensure!(
+                matches!(
+                    architecture,
+                    ModelId::EfficientNetB0 | ModelId::EfficientNetB3
+                ),
+                "{flag} requires efficientnet-b0 or efficientnet-b3"
+            );
+            command.arg(flag).arg(value.to_string());
+        }
+    }
+    let state = dir.join("converted.safetensors");
+    command.arg("--output").arg(&state);
+    python::run(command, "weight conversion")?;
+    pack_weights_to(architecture, &state, state.with_extension("json"), output)
+        .with_context(|| format!("packing converted {architecture} tensors"))
+}

@@ -16,8 +16,8 @@ use waylon::{
 #[command(group(ArgGroup::new("initialization").required(true).multiple(false)
     .args(["architecture","model","resume"])))]
 pub struct TrainArgs {
-    /// Initialize an architecture from scratch. The dataset selects the task.
-    #[arg(long)]
+    /// Train from scratch. See 'waylon models' for names.
+    #[arg(long, hide_possible_values = true)]
     architecture: Option<ModelId>,
     /// Transfer a pretrained Burnpack onto a new task or label set.
     #[arg(long)]

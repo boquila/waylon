@@ -14,7 +14,10 @@ pub mod features;
 pub mod models;
 pub use features::{AudioConfig, Frontend};
 mod artifact;
+mod import;
+mod python;
 pub use artifact::{ModelSpec, PackedWeights, pack_weights, pack_weights_to};
+pub use import::{ImportOptions, WeightSource, import_weights};
 #[cfg(feature = "onnx")]
 pub mod export;
 #[cfg(feature = "onnx")]
@@ -37,10 +40,7 @@ pub use benchmark::{BenchmarkOptions, InferenceBenchmark};
 mod predictor;
 pub use predictor::{Model, PredictOptions, Predictor, WindowOptions, WindowScores};
 
-/// Open the default WGPU device explicitly. CPU constructors always select Flex.
 #[cfg(feature = "gpu")]
-pub fn default_wgpu_device() -> (Device, String) {
-    let device = Device::wgpu(burn::tensor::DeviceKind::DefaultDevice);
-    let name = format!("{device:?}");
-    (device, name)
-}
+mod gpu;
+#[cfg(feature = "gpu")]
+pub use gpu::{GpuInfo, default_wgpu_device, try_wgpu_device};
