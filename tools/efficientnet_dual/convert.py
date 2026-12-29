@@ -175,6 +175,8 @@ def convert(source, labels, task):
         "task": task,
         "class_names": [],
     }
+    if isinstance(source, Lite):
+        spec["folded_batch_norm"] = True
     if task != "embeddings":
         spec["class_names"] = checked_labels(labels)
         if len(labels) != len(bias):

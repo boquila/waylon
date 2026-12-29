@@ -35,6 +35,10 @@ pub struct ModelSpec {
     /// Number of learned spatial prototypes per class. Zero uses a linear head.
     #[serde(default)]
     pub prototypes: usize,
+    /// The imported encoder reconstructs BatchNorm from folded inference
+    /// weights. Its stored moments are affine constants, not training data.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub folded_batch_norm: bool,
 }
 
 impl ModelId {
@@ -72,6 +76,7 @@ impl ModelSpec {
             class_names,
             audio: architecture.audio_config(),
             prototypes: 0,
+            folded_batch_norm: false,
         }
     }
 
@@ -137,14 +142,19 @@ impl ModelSpec {
 
     pub fn init(&self, device: &Device) -> Result<AudioNet> {
         self.validate()?;
-        AudioNet::new(
+        let net = AudioNet::new(
             self.architecture,
             self.task,
             self.class_names.len(),
             [self.audio.n_bins, self.audio.frames()],
             self.prototypes,
             device,
-        )
+        )?;
+        Ok(if self.folded_batch_norm {
+            net.with_fixed_batch_stats()
+        } else {
+            net
+        })
     }
 }
 

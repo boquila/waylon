@@ -236,6 +236,7 @@ fn initialize(
             }
             let mut spec = ModelSpec::new(old.architecture, task, names);
             spec.audio = old.audio.clone();
+            spec.folded_batch_norm = old.folded_batch_norm;
             // Same-task transfers retain the head. transfer() remaps the
             // prototype groups for shared labels, including reordered tables.
             if spec.task == old.task {

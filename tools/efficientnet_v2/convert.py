@@ -240,7 +240,12 @@ def convert(graph, labels, task):
     conv("conv_head", "top", width, 1280)
     out[root + "pool.power"] = powers[(2, 3)]
 
-    spec = {"architecture": "efficientnet-v2-s", "task": task, "class_names": []}
+    spec = {
+        "architecture": "efficientnet-v2-s",
+        "task": task,
+        "class_names": [],
+        "folded_batch_norm": True,
+    }
     if task != "embeddings":
         spec["class_names"] = checked_labels(labels)
         classes = len(labels)

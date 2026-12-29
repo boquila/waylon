@@ -330,6 +330,41 @@ impl PrototypeHead {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "training")]
+    #[test]
+    fn folded_stem_keeps_its_transform_and_trains_weights_and_affine() -> crate::Result<()> {
+        use crate::{ModelId, ModelSpec, ModelTask};
+        let d = Device::flex().autodiff();
+        let mut spec = ModelSpec::new(ModelId::EfficientNetB0, ModelTask::Embeddings, vec![]);
+        spec.folded_batch_norm = true;
+        let model = spec.init(&d)?;
+        let mut stem = model.encoder.efficientnet.unwrap().stem;
+        stem.conv.weight = Param::from_tensor(Tensor::ones(stem.conv.weight.dims(), &d));
+        let input = Tensor::ones([2, 1, 5, 5], &d);
+        let reference = stem.valid().forward(input.clone().without_autodiff());
+        let output = stem.forward(input);
+        let delta = output.clone().without_autodiff() - reference;
+        assert!(delta.abs().max().into_scalar::<f32>() < 1e-5);
+        let gradients = output.sum().backward();
+        for grad in [
+            stem.conv.weight.val().grad(&gradients).unwrap().abs().sum(),
+            stem.bn.gamma.val().grad(&gradients).unwrap().abs().sum(),
+            stem.bn.beta.val().grad(&gradients).unwrap().abs().sum(),
+        ] {
+            assert!(grad.into_scalar::<f32>() > 0.);
+        }
+        assert_eq!(
+            stem.bn
+                .running_mean
+                .value_sync()
+                .abs()
+                .sum()
+                .into_scalar::<f32>(),
+            0.
+        );
+        Ok(())
+    }
+
     #[test]
     fn prototypes_can_peak_at_different_locations() {
         let d = Device::flex();

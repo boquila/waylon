@@ -107,7 +107,8 @@ pub fn distill(
     let spec = ModelSpec {
         architecture: student,
         prototypes: 0,
-        ..source
+        folded_batch_norm: false,
+        ..source.clone()
     };
     let teacher = Teacher::load(teacher.as_ref(), &spec, &device, options.temperature)?;
     let frozen = (options.method != Method::Noise).then(|| teacher.model.clone().train().freeze());
@@ -133,7 +134,7 @@ pub fn distill(
                 labels,
                 frozen,
                 snapshot.as_ref(),
-                &spec,
+                &source,
                 options.inversion_steps,
             )?
         } else {
@@ -250,7 +251,9 @@ fn invert(
     for step in 0..steps {
         let x = pattern.clone().autodiff().require_grad();
         let features = restore(x.clone());
-        let (p, penalty) = with_moments(|| logits(teacher, features.clone()));
+        let (p, penalty) = with_moments(!spec.folded_batch_norm, || {
+            logits(teacher, features.clone())
+        });
         if step == 0 && student.is_some() {
             // Preserve the cues already present in half the inputs. Uniform
             // targets for the rest continue to cover less frequent classes.
@@ -314,7 +317,11 @@ thread_local! {
     static MOMENTS: RefCell<Option<Vec<Tensor<1>>>> = const { RefCell::new(None) };
 }
 
-fn with_moments<T>(forward: impl FnOnce() -> T) -> (T, Option<Tensor<1>>) {
+fn with_moments<T>(enabled: bool, forward: impl FnOnce() -> T) -> (T, Option<Tensor<1>>) {
+    // A folded graph supplies affine constants, not observed training moments.
+    if !enabled {
+        return (forward(), None);
+    }
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -360,7 +367,9 @@ mod tests {
         let bn = BatchNormConfig::new(1).init(&d).freeze();
         let x = Tensor::from_data([[[[0.]]], [[[4.]]]], &d).require_grad();
         // Population mean 2 and variance 4 against the initial moments 0 and 1.
-        let (_, loss) = with_moments(|| observe(&bn, &x));
+        let (_, skipped) = with_moments(false, || observe(&bn, &x));
+        assert!(skipped.is_none());
+        let (_, loss) = with_moments(true, || observe(&bn, &x));
         let loss = loss.unwrap();
         assert_eq!(loss.clone().into_scalar::<f32>(), 5.);
         let grad = x.grad(&loss.backward()).unwrap().into_data();
@@ -370,7 +379,7 @@ mod tests {
 
     #[test]
     fn a_teacher_without_batch_norm_has_no_moment_penalty() {
-        let (logits, penalty) = with_moments(|| Tensor::<2>::zeros([2, 3], &Device::flex()));
+        let (logits, penalty) = with_moments(true, || Tensor::<2>::zeros([2, 3], &Device::flex()));
         assert_eq!(logits.dims(), [2, 3]);
         assert!(penalty.is_none());
     }

@@ -132,6 +132,7 @@ impl Teacher {
         let (spec, mut model) = artifact::load(path, &device).context("loading teacher")?;
         let order = class_order(&spec, student, temperature)?;
         let width = if student.task == ModelTask::Embeddings {
+            model.classifier_norm = None;
             model.classifier = None;
             model.multihead = None;
             model.prototypes = None;
@@ -343,6 +344,24 @@ mod tests {
             head.bias.val().into_data().try_to_vec::<f32>().unwrap(),
             [9., 7.]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ast_embedding_teacher_preserves_the_pooler_output() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("ast.bpk");
+        let d = Device::flex();
+        let source = ModelSpec::new(ModelId::AstTiny, ModelTask::Tag, vec!["a".into()]);
+        artifact::save(&source.init(&d)?, &source, &path, false)?;
+        let student = ModelSpec::new(ModelId::AstTiny, ModelTask::Embeddings, vec![]);
+        let teacher = Teacher::load(&path, &student, &d, 1.)?;
+        // The classifier's LayerNorm would map this constant vector to zero.
+        let pooled = Tensor::ones([1, source.architecture.embedding_dim()], &d);
+        let Output::Embeddings(out) = teacher.model.forward_embedding(pooled.clone()) else {
+            panic!("expected an embedding teacher");
+        };
+        assert_eq!(out.into_data(), pooled.into_data());
         Ok(())
     }
 

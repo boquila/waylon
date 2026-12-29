@@ -286,6 +286,8 @@ def convert(reader, task, labels, scale, bias):
     conv("top", width, channels)
 
     spec = {"architecture": architecture, "task": task, "class_names": []}
+    if isinstance(reader, OnnxWeights):
+        spec["folded_batch_norm"] = True
     if task != "embeddings":
         if not reader.has_head:
             raise ValueError("the checkpoint contains no supported prototype head")

@@ -93,6 +93,31 @@ mod tests {
     }
 
     #[test]
+    fn folded_batch_norm_preserves_dropout_and_survives_reload() -> Result<()> {
+        use crate::{ModelSpec, ModelTask};
+        let ad = Device::flex().autodiff();
+        for (id, norms, dropout) in [
+            (ModelId::EfficientNetB0, 49, 16),
+            (ModelId::EfficientNetB3, 78, 26),
+            (ModelId::EfficientNetDual, 36, 17),
+            (ModelId::EfficientNetV2S, 110, 30),
+        ] {
+            let mut spec = ModelSpec::new(id, ModelTask::Embeddings, vec![]);
+            let legacy = serde_json::to_value(&spec)?;
+            assert!(legacy.get("folded_batch_norm").is_none());
+            assert_eq!(serde_json::from_value::<ModelSpec>(legacy)?, spec);
+            spec.folded_batch_norm = true;
+            let saved = serde_json::to_vec(&spec)?;
+            let restored: ModelSpec = serde_json::from_slice(&saved)?;
+            let mut flags = Flags::default();
+            restored.init(&ad)?.encoder.visit(&mut flags);
+            assert_eq!(flags.disabled, norms, "{id}");
+            assert_eq!(flags.enabled, dropout, "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn last_stage_only_keeps_its_normalizations_and_dropout_enabled() -> Result<()> {
         // Visit flags without materializing the large convolution kernels.
         let ad = Device::flex().autodiff();

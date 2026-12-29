@@ -4,12 +4,22 @@ mod depthwise;
 
 use super::AudioNet;
 use burn::{
-    module::Param,
+    module::{Module, Param, ParamGroup},
     nn::{BatchNorm, conv::Conv2d},
     tensor::Tensor,
 };
 
 impl AudioNet {
+    /// Reconstructed normalizations must keep their affine transform even
+    /// on the training device. Only disable the BatchNorm training flags.
+    pub(crate) fn with_fixed_batch_stats(self) -> Self {
+        self.freeze_group(ParamGroup::from_any_predicates(vec![
+            ".bn.training",
+            ".input_norm.training",
+            ".post_norm.training",
+        ]))
+    }
+
     /// Only call on the predictor's own inference graph. Training, teacher and
     /// export graphs require the original parameters and normalization buffers.
     pub(crate) fn prepare_for_inference(&mut self) {
@@ -136,7 +146,6 @@ mod tests {
     use super::*;
     use crate::{Device, ModelId, ModelTask, Result, models::Output};
     use burn::{
-        module::Module,
         nn::{BatchNormConfig, conv::Conv2dConfig},
         tensor::Distribution,
     };
