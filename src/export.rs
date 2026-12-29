@@ -192,14 +192,7 @@ fn snapshot(
                 } else {
                     crate::postprocess::WINDOW_LIMIT.min(h * w * predictor.class_names().len())
                 };
-                for name in [
-                    "scores",
-                    "class_id",
-                    "start_time",
-                    "end_time",
-                    "low_freq",
-                    "high_freq",
-                ] {
+                for name in detection::FIELDS {
                     shapes.insert(name, vec![count]);
                 }
                 detector = Some(detection::Verifier {

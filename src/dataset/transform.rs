@@ -449,23 +449,7 @@ pub(super) fn write_mapped(
             fs::create_dir(stage.join(split))?;
         }
         let mut csv = csv::Writer::from_path(stage.join(format!("{split}.csv")))?;
-        match to {
-            ModelTask::Embeddings => csv.write_record(["path", "group"])?,
-            ModelTask::Segment => {
-                csv.write_record(["path", "group", "label", "start_time", "end_time"])?
-            }
-            ModelTask::Detect => csv.write_record([
-                "path",
-                "group",
-                "label",
-                "start_time",
-                "end_time",
-                "low_freq",
-                "high_freq",
-            ])?,
-            ModelTask::Tag => csv.write_record(["path", "group", "tag"])?,
-            ModelTask::Classify => csv.write_record(["path", "group", "label"])?,
-        }
+        csv.write_record(["path", "group"].iter().chain(to.label_columns()))?;
         for (i, record) in records.iter().enumerate() {
             let id = format!("{split}/{i:06}");
             // Generated recording groups must not alias an explicit group in any split.

@@ -1,6 +1,6 @@
 //! Write prediction tables with [`Prediction::write_csv`] or [`Prediction::write_raven`].
 
-use crate::{Prediction, Result};
+use crate::{ModelTask, Prediction, Result};
 use anyhow::{Context, ensure};
 use std::{io::Write, path::Path};
 
@@ -21,11 +21,30 @@ const RAVEN: [&str; 9] = [
     "Confidence",
 ];
 
+// Dataset rows prefix these fields with path and optional group.
+// Prediction rows prefix them with path and append confidence.
+const CLASS: &[&str] = &["label"];
+const TAG: &[&str] = &["tag"];
+const INTERVAL: &[&str] = &["label", "start_time", "end_time"];
+const EVENT: &[&str] = &["label", "start_time", "end_time", "low_freq", "high_freq"];
+
+impl ModelTask {
+    pub(crate) fn label_columns(self) -> &'static [&'static str] {
+        match self {
+            Self::Classify => CLASS,
+            Self::Tag => TAG,
+            Self::Segment => INTERVAL,
+            Self::Detect => EVENT,
+            Self::Embeddings => &[],
+        }
+    }
+}
+
 /// Stream predictions from multiple recordings into one CSV table.
 /// Call [`Self::finish`] to flush the writer and check for errors.
 pub struct PredictionCsv<W: Write> {
     out: csv::Writer<W>,
-    header: Option<&'static [&'static str]>,
+    labels: Option<&'static [&'static str]>,
     include_empty: bool,
     recording_labels: bool,
 }
@@ -34,7 +53,7 @@ impl<W: Write> PredictionCsv<W> {
     pub fn new(writer: W) -> Self {
         Self {
             out: csv::Writer::from_writer(writer),
-            header: None,
+            labels: None,
             include_empty: false,
             recording_labels: false,
         }
@@ -56,26 +75,15 @@ impl<W: Write> PredictionCsv<W> {
     }
 
     fn header(&mut self, columns: &'static [&'static str]) -> Result<()> {
-        if let Some(header) = self.header {
+        if let Some(labels) = self.labels {
             ensure!(
-                header == columns,
+                labels == columns,
                 "use separate CSVs for different prediction columns"
             );
         } else {
-            self.out.write_record(columns)?;
-            self.header = Some(columns);
-        }
-        Ok(())
-    }
-
-    fn timed<'a>(
-        &mut self,
-        path: &str,
-        rows: impl Iterator<Item = (&'a str, f32, f32, f32)>,
-    ) -> Result<()> {
-        self.header(&["path", "label", "start_time", "end_time", "confidence"])?;
-        for (label, start, end, confidence) in rows {
-            self.out.serialize((path, label, start, end, confidence))?;
+            self.out
+                .write_record(["path"].iter().chain(columns).chain(["confidence"].iter()))?;
+            self.labels = Some(columns);
         }
         Ok(())
     }
@@ -86,51 +94,38 @@ impl<W: Write> PredictionCsv<W> {
             .as_ref()
             .to_str()
             .context("CSV source paths must be UTF-8")?;
+        // Window scores and segments are distinct result types with the same CSV layout.
+        macro_rules! timed_rows {
+            ($rows:expr) => {{
+                self.header(INTERVAL)?;
+                for row in $rows {
+                    self.out.serialize((
+                        path,
+                        &row.class_name,
+                        row.start_time,
+                        row.end_time,
+                        row.confidence,
+                    ))?;
+                }
+            }};
+        }
         match prediction {
             Prediction::Classifications(rows) | Prediction::Tags(rows) if self.recording_labels => {
                 // The header preserves the task even with a single tag per recording.
                 self.header(if matches!(prediction, Prediction::Tags(_)) {
-                    &["path", "tag", "confidence"]
+                    TAG
                 } else {
-                    &["path", "label", "confidence"]
+                    CLASS
                 })?;
                 for row in rows {
                     self.out
                         .serialize((path, &row.class_name, row.confidence))?;
                 }
             }
-            Prediction::Classifications(rows) | Prediction::Tags(rows) => self.timed(
-                path,
-                rows.iter().map(|r| {
-                    (
-                        r.class_name.as_str(),
-                        r.start_time,
-                        r.end_time,
-                        r.confidence,
-                    )
-                }),
-            )?,
-            Prediction::Segments(rows) => self.timed(
-                path,
-                rows.iter().map(|r| {
-                    (
-                        r.class_name.as_str(),
-                        r.start_time,
-                        r.end_time,
-                        r.confidence,
-                    )
-                }),
-            )?,
+            Prediction::Classifications(rows) | Prediction::Tags(rows) => timed_rows!(rows),
+            Prediction::Segments(rows) => timed_rows!(rows),
             Prediction::Detections(rows) => {
-                self.header(&[
-                    "path",
-                    "label",
-                    "start_time",
-                    "end_time",
-                    "low_freq",
-                    "high_freq",
-                    "confidence",
-                ])?;
+                self.header(EVENT)?;
                 for row in rows {
                     self.out.serialize((
                         path,
@@ -147,10 +142,10 @@ impl<W: Write> PredictionCsv<W> {
         }
         if self.include_empty
             && prediction.is_empty()
-            && let Some(header) = self.header
+            && let Some(labels) = self.labels
         {
             self.out.write_record(
-                std::iter::once(path).chain(std::iter::repeat_n("", header.len() - 1)),
+                std::iter::once(path).chain(std::iter::repeat_n("", labels.len() + 1)),
             )?;
         }
         Ok(())

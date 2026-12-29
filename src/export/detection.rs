@@ -8,7 +8,7 @@ use super::OnnxExportOptions;
 use crate::{Detection, ModelId, ModelSpec, Result, models::net2d, postprocess};
 
 const SCORE_EPS: f32 = 5e-6;
-const FIELDS: [&str; 6] = [
+pub(super) const FIELDS: [&str; 6] = [
     "scores",
     "class_id",
     "start_time",
