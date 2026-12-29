@@ -18,7 +18,7 @@ onnx = []
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
-burn = { version = "=0.23.0-pre.4", default-features = false, features = ["flex", "std"] }
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["extension", "flex", "std"] }
 burn-flex = "=0.23.0-pre.4"
 burn-store = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "safetensors"] }
 burn-pack = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
@@ -37,6 +37,11 @@ serde_yaml = "0.9"
 sha2 = "0.10"
 symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac", "aiff", "adpcm", "alac"] }
 tempfile = "3"
+
+# Enable AVX-512 in Flex's matrix multiplications. gemm detects support at
+# runtime and keeps its FMA and scalar paths for older CPUs.
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+burn-flex = { version = "=0.23.0-pre.4", features = ["x86-v4"] }
 
 [target.'cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
 burn-wgpu = { version = "=0.23.0-pre.4", optional = true, features = ["vulkan"] }

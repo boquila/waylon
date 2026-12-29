@@ -1,5 +1,7 @@
 //! Collapse bias-free convolution followed by BatchNorm in a prediction graph.
 
+mod depthwise;
+
 use super::AudioNet;
 use burn::{
     module::Param,
@@ -37,12 +39,59 @@ pub(super) fn fold_conv(conv: &mut Conv2d, bn: &BatchNorm) {
 }
 
 pub(super) fn forward(conv: &Conv2d, bn: &BatchNorm, input: Tensor<4>) -> Tensor<4> {
-    let x = conv.forward(input);
-    if conv.bias.is_some() {
-        x
-    } else {
-        super::batch_norm(bn, x)
+    if conv.bias.is_none() {
+        return super::batch_norm(bn, conv.forward(input));
     }
+    let prepared = match conv.kernel_size {
+        // The native AVX-512 kernel is faster with all filters together.
+        #[cfg(target_arch = "x86_64")]
+        [1, 1]
+            if std::arch::is_x86_feature_detected!("avx2")
+                && !std::arch::is_x86_feature_detected!("avx512f") =>
+        {
+            split_pointwise(conv, &input)
+        }
+        [3, 3] if conv.groups > 1 => depthwise::forward(conv, &input),
+        _ => None,
+    };
+    prepared.unwrap_or_else(|| conv.forward(input))
+}
+
+// Flex 0.23 parallelizes a single 1x1 GEMM at 192³ products, but independent
+// batched GEMMs already run in parallel at 128³. Split only the output filters
+// in that gap, leaving every dot product and the channel order intact.
+#[cfg(target_arch = "x86_64")]
+fn split_pointwise(conv: &Conv2d, x: &Tensor<4>) -> Option<Tensor<4>> {
+    use burn::{nn::PaddingConfig2d, tensor::Device};
+    if conv.stride != [1, 1]
+        || conv.groups != 1
+        || !matches!(conv.padding, PaddingConfig2d::Valid | PaddingConfig2d::Same)
+    {
+        return None;
+    }
+    let [1, inputs, h, w] = x.dims() else {
+        return None;
+    };
+    let outputs = conv.weight.dims()[0];
+    let pixels = h * w;
+    let products = outputs.saturating_mul(inputs).saturating_mul(pixels);
+    // Narrow final feature maps benefit from larger chunks of filters.
+    let chunks = if pixels < 16 { 4 } else { 8 };
+    if inputs.min(outputs) < 128
+        || !(128_usize.pow(3)..192_usize.pow(3)).contains(&products)
+        || !outputs.is_multiple_of(chunks)
+        || x.device() != Device::flex()
+        || rayon::current_num_threads() < 2
+    {
+        return None;
+    }
+    let bias = conv.bias.as_ref()?.val().reshape([outputs, 1]);
+    let weights = conv
+        .weight
+        .val()
+        .reshape([chunks, outputs / chunks, inputs]);
+    let y = weights.matmul(x.clone().reshape([1, inputs, pixels]));
+    Some((y.reshape([outputs, pixels]) + bias).reshape([1, outputs, h, w]))
 }
 
 pub(super) trait Fold {
@@ -90,6 +139,29 @@ mod tests {
         nn::{BatchNormConfig, conv::Conv2dConfig},
         tensor::Distribution,
     };
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn split_filters_match_pointwise_convolution_for_one_clip() -> Result<()> {
+        let d = Device::flex();
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
+        pool.install(|| {
+            for [channels, h, w] in [[256, 8, 12], [1024, 2, 3]] {
+                let mut conv = Conv2dConfig::new([channels; 2], [1, 1]).init(&d);
+                conv.bias = Some(Param::from_tensor(Tensor::random(
+                    [channels],
+                    Distribution::Default,
+                    &d,
+                )));
+                let x = Tensor::random([1, channels, h, w], Distribution::Default, &d);
+                let actual = split_pointwise(&conv, &x).unwrap();
+                let expected = conv.forward(x.clone());
+                assert!((actual - expected).abs().max().into_scalar::<f32>() < 1e-5);
+                assert!(split_pointwise(&conv, &x.repeat_dim(0, 2)).is_none());
+            }
+        });
+        Ok(())
+    }
 
     #[test]
     fn grouped_and_depthwise_filters_fold_once_with_the_layer_epsilon() {

@@ -15,6 +15,8 @@ use burn::{
     tensor::{Device, Tensor, activation::gelu, module::attention},
 };
 
+mod cpu;
+
 /// Square patch size in spectrogram bins and frames.
 pub const PATCH: usize = 16;
 /// Step between adjacent patches along both axes.
@@ -88,31 +90,34 @@ impl Block {
     }
 
     fn forward(&self, x: Tensor<3>) -> Tensor<3> {
-        let [batch, tokens, width] = x.dims();
         let qkv = self.qkv.forward(self.norm1.forward(x.clone()));
-        let heads = |i| {
-            qkv.clone()
-                .slice_dim(2, i * width..(i + 1) * width)
-                .reshape([batch, tokens, width / HEAD_DIM, HEAD_DIM])
-                .swap_dims(1, 2)
-        };
-        // Native scaled dot-product attention avoids a full token-by-token
-        // score tensor on backends with a fused kernel.
-        let context = attention(
-            heads(0),
-            heads(1),
-            heads(2),
-            None,
-            None,
-            None,
-            Default::default(),
-        )
-        .swap_dims(1, 2)
-        .reshape([batch, tokens, width]);
+        let context = cpu::tiled_attention(&qkv).unwrap_or_else(|| native_attention(qkv));
         let x = x + self.projection.forward(context);
         let hidden = gelu(self.fc1.forward(self.norm2.forward(x.clone())));
         x + self.fc2.forward(hidden)
     }
+}
+
+fn native_attention(qkv: Tensor<3>) -> Tensor<3> {
+    let [batch, tokens, channels] = qkv.dims();
+    let width = channels / 3;
+    let heads = |i| {
+        qkv.clone()
+            .slice_dim(2, i * width..(i + 1) * width)
+            .reshape([batch, tokens, width / HEAD_DIM, HEAD_DIM])
+            .swap_dims(1, 2)
+    };
+    attention(
+        heads(0),
+        heads(1),
+        heads(2),
+        None,
+        None,
+        None,
+        Default::default(),
+    )
+    .swap_dims(1, 2)
+    .reshape([batch, tokens, width])
 }
 
 /// Transformer over unpadded frequency-major spectrogram patches.
