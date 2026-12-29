@@ -63,15 +63,18 @@ impl PackArgs {
             import_weights(id, source, output, self.conversion)?
         };
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            crate::print_pretty_json(&result)?;
         } else {
-            println!(
-                "Packed {} {id} tensors into {} ({} bytes, SHA-256 {})",
-                result.tensors,
-                result.output.display(),
-                result.bytes,
-                result.sha256
-            );
+            crate::stdout(|out| {
+                writeln!(
+                    out,
+                    "Packed {} {id} tensors into {} ({} bytes, SHA-256 {})",
+                    result.tensors,
+                    result.output.display(),
+                    result.bytes,
+                    result.sha256
+                )
+            })?;
         }
         Ok(())
     }

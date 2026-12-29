@@ -18,6 +18,47 @@ fn records(output: &str) -> Vec<Value> {
 }
 
 #[test]
+fn closed_progress_pipe_keeps_checkpoints_and_benchmark_reports() -> Result<()> {
+    let p = Project::demo("classify");
+    let model = "runs/train/exports/best.bpk";
+    let bench = ["bench", "--model", model, "--runs", "1", "--warmup", "0"];
+    let save = [&bench[..], &["--batch", "1,2", "--save", "report.json"]].concat();
+    for args in [
+        &[
+            "train",
+            "--architecture",
+            "tiny-cnn",
+            "--data",
+            "demo",
+            "--epochs",
+            "1",
+            "--json",
+        ][..],
+        &["val", "--model", model, "--data", "demo", "--json"],
+        &["val", "--model", model, "--data", "demo"],
+        &[&bench[..], &["--json"]].concat(),
+        &save,
+    ] {
+        let output = p.closed_stdout(args)?;
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let run = p.path().join("runs/train");
+    assert!(run.join("checkpoints/last/manifest.json").is_file());
+    let summary: Value = serde_json::from_slice(&fs::read(run.join("summary.json"))?)?;
+    assert_eq!(summary["epochs_completed"], 1);
+    let report: Value = serde_json::from_slice(&fs::read(p.path().join("report.json"))?)?;
+    assert_eq!(report["rows"].as_array().unwrap().len(), 2);
+    let failed = p.closed_stdout(&save)?;
+    assert!(!failed.status.success());
+    assert!(String::from_utf8_lossy(&failed.stderr).contains("already exists"));
+    Ok(())
+}
+
+#[test]
 fn fixed_frontends_can_train_from_an_ordinary_dataset_manifest() {
     let custom = waylon::AudioConfig {
         n_bins: 32,

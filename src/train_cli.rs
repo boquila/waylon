@@ -427,9 +427,9 @@ impl ValArgs {
             },
         )?;
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&result)?);
+            crate::print_pretty_json(&result)?;
         } else {
-            println!("{result}");
+            crate::stdout(|out| writeln!(out, "{result}"))?;
         }
         Ok(())
     }

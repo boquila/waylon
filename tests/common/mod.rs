@@ -24,13 +24,24 @@ impl Project {
         self.0.path()
     }
 
-    pub fn invoke(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_waylon"));
+        command
             .args(args)
             .current_dir(self.path())
-            .env("RAYON_NUM_THREADS", "2")
-            .output()
-            .expect("start Waylon")
+            .env("RAYON_NUM_THREADS", "2");
+        command
+    }
+
+    pub fn invoke(&self, args: &[&str]) -> Output {
+        self.command(args).output().expect("start Waylon")
+    }
+
+    #[allow(dead_code)] // Each integration test compiles this module separately.
+    pub fn closed_stdout(&self, args: &[&str]) -> std::io::Result<Output> {
+        let (reader, writer) = std::io::pipe()?;
+        drop(reader);
+        self.command(args).stdout(writer).output()
     }
 
     pub fn run(&self, args: &[&str]) -> String {

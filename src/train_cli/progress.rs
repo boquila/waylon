@@ -1,11 +1,12 @@
 use crate::DeviceSelection;
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use waylon::{ModelTask, Result, training::TrainingEvent};
 
 /// Keep terminal updates off pipelines. JSON output is one complete record
 /// per line and never depends on the terminal refresh interval.
 pub(super) struct Output {
     json: bool,
+    json_closed: bool,
     quiet: bool,
     terminal: bool,
     device: DeviceSelection,
@@ -29,6 +30,7 @@ impl Output {
     pub fn new(json: bool, quiet: bool, device: DeviceSelection) -> Self {
         Self {
             json,
+            json_closed: false,
             quiet,
             device,
             terminal: io::stderr().is_terminal(),
@@ -47,10 +49,12 @@ impl Output {
     pub fn update(&mut self, event: TrainingEvent<'_>) -> Result<()> {
         use TrainingEvent::*;
         if self.json {
-            if !matches!(event, Step { .. } | Cache { .. }) {
-                let mut out = io::stdout().lock();
-                serde_json::to_writer(&mut out, &event)?;
-                writeln!(out)?;
+            // Losing the progress reader must never cancel the training job.
+            if !self.json_closed && !matches!(event, Step { .. } | Cache { .. }) {
+                self.json_closed = !crate::stdout(|out| {
+                    serde_json::to_writer(&mut *out, &event)?;
+                    writeln!(out)
+                })?;
             }
             return Ok(());
         }
@@ -61,7 +65,7 @@ impl Output {
                 ..
             } = event
             {
-                println!("{}", best_model.unwrap_or(run_dir).display());
+                crate::stdout(|out| writeln!(out, "{}", best_model.unwrap_or(run_dir).display()))?;
             }
             return Ok(());
         }
@@ -157,11 +161,10 @@ impl Output {
                     "{status} in {}  best epoch {best_epoch}",
                     duration(elapsed_seconds)
                 );
-                if let Some(model) = best_model {
-                    println!("Best model  {}", model.display());
-                } else {
-                    println!("Results saved to {}", run_dir.display());
-                }
+                crate::stdout(|out| match best_model {
+                    Some(model) => writeln!(out, "Best model  {}", model.display()),
+                    None => writeln!(out, "Results saved to {}", run_dir.display()),
+                })?;
             }
             _ => {}
         }

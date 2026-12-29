@@ -45,16 +45,6 @@ struct Row {
 #[test]
 fn closed_stdout_ends_streams_but_preserves_files_and_errors() -> Result<()> {
     let (p, _) = fixture(ModelTask::Classify)?;
-    let closed = |args: &[&str]| -> std::io::Result<std::process::Output> {
-        let (reader, writer) = std::io::pipe()?;
-        drop(reader);
-        std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(p.path())
-            .env("RAYON_NUM_THREADS", "2")
-            .args(args)
-            .stdout(writer)
-            .output()
-    };
     for args in [
         &["models", "--json"][..],
         &["info", "--model", "model.bpk", "--classes"],
@@ -70,7 +60,7 @@ fn closed_stdout_ends_streams_but_preserves_files_and_errors() -> Result<()> {
             "--json",
         ],
     ] {
-        let output = closed(args)?;
+        let output = p.closed_stdout(args)?;
         assert!(
             output.status.success(),
             "{args:?}: {}",
@@ -86,7 +76,7 @@ fn closed_stdout_ends_streams_but_preserves_files_and_errors() -> Result<()> {
     fs::write(root.join("audio/b.wav"), b"broken")?;
     let predict = ["predict", "--model", "model.bpk", "--source", "audio"];
     for flags in [&[][..], &["--json"], &["--scores"], &["--embeddings"]] {
-        let output = closed(&[&predict[..], flags].concat())?;
+        let output = p.closed_stdout(&[&predict[..], flags].concat())?;
         assert!(
             output.status.success(),
             "{flags:?}: {}",
@@ -95,17 +85,17 @@ fn closed_stdout_ends_streams_but_preserves_files_and_errors() -> Result<()> {
         assert!(output.stderr.is_empty());
     }
     let csv = [&predict[..], &["--csv", "rows.csv"]].concat();
-    assert!(!closed(&csv)?.status.success());
+    assert!(!p.closed_stdout(&csv)?.status.success());
     assert!(!root.join("rows.csv").exists());
     fs::copy(root.join(CLIP), root.join("audio/b.wav"))?;
-    assert!(closed(&csv)?.status.success());
+    assert!(p.closed_stdout(&csv)?.status.success());
     let rows = fs::read_to_string(root.join("rows.csv"))?;
     assert!(rows.contains("a.wav") && rows.contains("b.wav"));
     let scores = [&predict[..], &["--scores", "--json", "-o", "out"]].concat();
-    assert!(closed(&scores)?.status.success());
+    assert!(p.closed_stdout(&scores)?.status.success());
     assert!(root.join("out/b.wav.json").exists());
     fs::write(root.join(CLIP), b"broken")?;
-    let check = closed(&[
+    let check = p.closed_stdout(&[
         "data",
         "inspect",
         "--path",

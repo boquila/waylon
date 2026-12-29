@@ -257,7 +257,7 @@ fn run(cmd: Command) -> Result<()> {
         #[cfg(feature = "training")]
         Command::ExportCheckpoint { checkpoint, output } => {
             let path = waylon::training::export(checkpoint, output)?;
-            println!("Exported {}", path.display());
+            stdout(|out| writeln!(out, "Exported {}", path.display()))?;
         }
         #[cfg(feature = "onnx")]
         Command::Export {
@@ -273,16 +273,20 @@ fn run(cmd: Command) -> Result<()> {
             }
             let report = waylon::export_onnx(&model, output, options)?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&report)?);
+                print_pretty_json(&report)?;
             } else {
-                println!(
-                    "Saved {} verified outputs to {}",
-                    report.outputs.len(),
-                    report.output.display()
-                );
-                if let Some(data) = report.external_data {
-                    println!("Keep {} beside the graph", data.path.display());
-                }
+                stdout(|out| {
+                    writeln!(
+                        out,
+                        "Saved {} verified outputs to {}",
+                        report.outputs.len(),
+                        report.output.display()
+                    )?;
+                    if let Some(data) = report.external_data {
+                        writeln!(out, "Keep {} beside the graph", data.path.display())?;
+                    }
+                    Ok(())
+                })?;
             }
         }
         Command::Predict(args) => args.run()?,

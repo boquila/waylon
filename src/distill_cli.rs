@@ -35,7 +35,7 @@ impl DistillArgs {
             self.options,
             self.device.resolve()?,
         )?;
-        println!("Saved {}", output.display());
+        crate::stdout(|out| writeln!(out, "Saved {}", output.display()))?;
         Ok(())
     }
 }

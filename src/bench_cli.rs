@@ -734,7 +734,7 @@ impl Row {
         Ok(())
     }
 
-    fn display(&self) {
+    fn display(&self) -> Result<bool> {
         let detail = match &self.measurement {
             Measurement::Predict(p) => format!(
                 "{}{}  cold {:.2} ms  first {:.2} ms  mean {:.2} ms  p50 {:.2} ms  p95 {:.2} ms",
@@ -759,14 +759,17 @@ impl Row {
             .change_percent
             .map(|d| format!("  {d:+.2}%"))
             .unwrap_or_default();
-        println!(
-            "{}  {}  batch {}  {detail}\n  {:.1} windows/s  {:.1}× real time{delta}",
-            self.case.model,
-            self.case.device.label(),
-            self.case.batch,
-            self.windows_per_second,
-            self.audio_seconds_per_second
-        );
+        crate::stdout(|out| {
+            writeln!(
+                out,
+                "{}  {}  batch {}  {detail}\n  {:.1} windows/s  {:.1}× real time{delta}",
+                self.case.model,
+                self.case.device.label(),
+                self.case.batch,
+                self.windows_per_second,
+                self.audio_seconds_per_second
+            )
+        })
     }
 }
 
@@ -847,13 +850,14 @@ impl BenchArgs {
             && case.mode == Mode::Predict
         {
             if self.json {
-                println!("{}", serde_json::to_string_pretty(&predict(case)?)?);
+                crate::print_pretty_json(&predict(case)?)?;
             } else {
-                measure(case.clone(), false)?.display();
+                measure(case.clone(), false)?.display()?;
             }
             return Ok(());
         }
         let mut regression = false;
+        let mut print_rows = !self.json;
         for (i, c) in cases.iter().enumerate() {
             let old = baseline.as_ref().map(|b| &b.rows[i]);
             let result = isolated(c).and_then(|mut row| {
@@ -864,8 +868,8 @@ impl BenchArgs {
             });
             match result {
                 Ok(row) => {
-                    if !self.json {
-                        row.display();
+                    if print_rows {
+                        print_rows = row.display()?;
                     }
                     if let Some((delta, limit)) = row.change_percent.zip(self.fail_on_regression)
                         && delta < -limit
@@ -891,7 +895,7 @@ impl BenchArgs {
             report.save(&path)?;
         }
         if self.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
+            crate::print_pretty_json(&report)?;
         }
         ensure!(
             report.failures.is_empty(),

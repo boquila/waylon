@@ -34,7 +34,7 @@ pub fn run_probe() -> Result<()> {
     request.options = probe.options;
     request.options.epochs = 1;
     let report = benchmark_training(request, probe.device.resolve()?, 1)?;
-    println!("{MARKER}{}", report.batch_size);
+    writeln!(std::io::stdout().lock(), "{MARKER}{}", report.batch_size)?;
     Ok(())
 }
 
