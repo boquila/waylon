@@ -1,7 +1,7 @@
 //! YOLO11's three grids run down from high to low pitch. Keep that convention
 //! through assignment and decoding, then convert to the recording's axis.
 
-use super::{WINDOW_LIMIT, sigmoid};
+use super::{Span, WINDOW_LIMIT, ranked_peaks, sigmoid};
 use crate::{Detection, ModelSpec};
 
 pub(crate) const EDGE: f32 = 256.;
@@ -63,6 +63,7 @@ pub(super) fn decode(
     spec: &ModelSpec,
     threshold: f32,
     selected: Option<&[bool]>,
+    span: Option<Span>,
 ) -> Vec<Detection> {
     let cfg = &spec.audio;
     let classes = raw[BOX_CHANNELS * ANCHORS..].as_chunks::<ANCHORS>().0;
@@ -78,17 +79,13 @@ pub(super) fn decode(
             }
         }
     }
-    let order = |a: &(f32, usize, usize), b: &(f32, usize, usize)| {
-        b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2))
-    };
-    if candidates.len() > WINDOW_LIMIT {
-        candidates.select_nth_unstable_by(WINDOW_LIMIT, order);
-        candidates.truncate(WINDOW_LIMIT);
-    }
-    candidates.sort_unstable_by(order);
-    candidates
-        .into_iter()
-        .map(|(confidence, class_id, i)| {
+    ranked_peaks(
+        &mut candidates,
+        |a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)),
+        &spec.class_names,
+        WINDOW_LIMIT,
+        span,
+        |(confidence, class_id, i)| {
             let anchor = Anchor::at(i);
             let [left, top, right, bottom] = anchor
                 .bounds(std::array::from_fn(|side| extent(raw, i, side)))
@@ -96,14 +93,14 @@ pub(super) fn decode(
             Detection {
                 confidence,
                 class_id,
-                class_name: spec.class_names[class_id].clone(),
+                class_name: String::new(),
                 start_time: left / EDGE * cfg.window_size,
                 end_time: right / EDGE * cfg.window_size,
                 low_freq: cfg.unit_to_hz(1. - bottom / EDGE),
                 high_freq: cfg.unit_to_hz(1. - top / EDGE),
             }
-        })
-        .collect()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -126,7 +123,7 @@ mod tests {
             }
         }
         raw[BOX_CHANNELS * ANCHORS..(BOX_CHANNELS + 1) * ANCHORS].fill(5.);
-        let chosen = decode(&raw, &spec, 0.5, Some(&[false, true]));
+        let chosen = decode(&raw, &spec, 0.5, Some(&[false, true]), None);
         assert_eq!(chosen.len(), 4);
         for (hit, stride) in chosen.iter().zip([8., 16., 32.]) {
             assert_eq!(hit.class_id, 1);
@@ -138,7 +135,7 @@ mod tests {
         }
         assert_eq!(chosen[3].low_freq, spec.audio.f_min);
         assert_eq!(chosen[3].end_time, spec.audio.window_size);
-        let all = decode(&raw, &spec, 0.5, None);
+        let all = decode(&raw, &spec, 0.5, None, None);
         assert_eq!(all.len(), WINDOW_LIMIT);
         assert!(all.iter().all(|d| d.class_id == 0));
         assert_eq!(extent(&raw, 1, 0), 7.5);

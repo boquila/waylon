@@ -4,7 +4,7 @@ use crate::{
     artifact,
     features::{Framing, RollingFloor},
     models::{AudioNet, Output},
-    postprocess,
+    postprocess::{self, Span},
 };
 use anyhow::{Context, ensure};
 use burn::module::Module;
@@ -565,18 +565,15 @@ impl Predictor {
                     let [_, c, h, w] = raw.dims();
                     let data = values(raw)?;
                     for (span, map) in batch.iter().zip(data.chunks_exact(c * h * w)) {
-                        let decoded = postprocess::decode(
+                        let decoded = postprocess::decode_window(
                             map,
                             [h, w],
                             &self.spec,
                             options.confidence.unwrap_or(self.options.confidence),
                             self.report_classes.as_deref(),
+                            Some(*span),
                         );
-                        recordings[span.recording].detect(
-                            *span,
-                            decoded,
-                            self.audio_config().max_hz(),
-                        );
+                        recordings[span.recording].events.extend(decoded);
                     }
                 }
                 ModelTask::Embeddings => {
@@ -1011,7 +1008,11 @@ impl Predictor {
     ) -> Result<Vec<Result<AudioInfo>>> {
         let stride = self.window_stride(options)?;
         let cfg = self.audio_config();
-        let overlap = cfg.window_samples() - stride;
+        let trim = if options.trim_overlap {
+            cfg.window_samples() - stride
+        } else {
+            0
+        };
         let [f, t] = self.input_size();
         let mut spans = Vec::new();
         let mut features = crate::features::FeatureBatch::new(&self.frontend, options.batch);
@@ -1054,19 +1055,7 @@ impl Predictor {
                     } else {
                         features.push(window.samples)?;
                     }
-                    spans.push(Span {
-                        recording,
-                        start_sample: window.start_sample,
-                        start: window.start_time,
-                        end: window.end_time,
-                        nyquist: window.source_rate as f32 * 0.5,
-                        split: (options.trim_overlap && overlap > 0 && window.start_sample > 0)
-                            .then(|| {
-                                ((window.start_sample as f64 + 0.5 * overlap as f64)
-                                    / f64::from(cfg.sample_rate))
-                                    as f32
-                            }),
-                    });
+                    spans.push(Span::new(recording, window, cfg, trim));
                     if spans.len() == options.batch {
                         flush(&mut spans, &mut features)?;
                     }
@@ -1094,44 +1083,7 @@ struct RecordingOutput {
     scores: RecordingScores,
     classes: Vec<Classification>,
     events: Vec<Detection>,
-    last_window: usize,
     embeddings: Vec<WindowEmbedding>,
-}
-
-impl RecordingOutput {
-    fn detect(&mut self, span: Span, decoded: Vec<Detection>, max_hz: f32) {
-        let center = |d: &Detection| (d.start_time + d.end_time) * 0.5;
-        // Only a subsequent window confirms a right overlap. This also keeps
-        // the outer edge when the final window is exactly full.
-        if let Some(split) = span.split {
-            self.events
-                .extract_if(self.last_window.., |event| center(event) >= split)
-                .for_each(drop);
-        }
-        self.last_window = self.events.len();
-        for mut event in decoded {
-            event.start_time = (event.start_time + span.start).max(span.start);
-            event.end_time = (event.end_time + span.start).min(span.end);
-            event.high_freq = event.high_freq.min(span.nyquist).min(max_hz);
-            if event.start_time < event.end_time
-                && event.low_freq < event.high_freq
-                && span.split.is_none_or(|split| center(&event) >= split)
-            {
-                self.events.push(event);
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Span {
-    recording: usize,
-    start_sample: usize,
-    start: f32,
-    end: f32,
-    nyquist: f32,
-    /// Midpoint of the overlap with the previous window in source seconds.
-    split: Option<f32>,
 }
 
 pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
@@ -1185,13 +1137,14 @@ mod tests {
                         low_freq: 1.,
                         high_freq: 2.,
                     };
-                    let hits = vec![
+                    let mut hits = vec![
                         hit(0, 0., 0.125),
                         hit(1, 0.125, 0.375),
                         hit(2, 0.625, 0.875),
                         hit(3, 0.875, 1.),
                     ];
-                    rows[span.recording].detect(span, hits, 8000.);
+                    hits.retain_mut(|hit| span.place(hit));
+                    rows[span.recording].events.extend(hits);
                 }
                 Ok(())
             })?;

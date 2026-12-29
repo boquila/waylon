@@ -21,7 +21,10 @@ use burn::{
     },
 };
 
-use crate::{AudioConfig, Detection};
+use crate::{
+    AudioConfig, Detection,
+    postprocess::{Span, ranked_peaks},
+};
 use rayon::prelude::*;
 
 fn conv(input: usize, output: usize, device: &Device) -> Conv2d {
@@ -276,7 +279,7 @@ pub fn decode(
     config: &AudioConfig,
     confidence: f32,
 ) -> Vec<Detection> {
-    decode_selected(data, names, config, confidence, None)
+    decode_selected(data, names, config, confidence, None, None)
 }
 
 pub(crate) fn decode_selected(
@@ -285,6 +288,7 @@ pub(crate) fn decode_selected(
     config: &AudioConfig,
     confidence: f32,
     selected: Option<&[bool]>,
+    span: Option<Span>,
 ) -> Vec<Detection> {
     let width = config.frames();
     let height = config.n_bins;
@@ -296,7 +300,7 @@ pub(crate) fn decode_selected(
         return Vec::new();
     }
     let scores = foreground_map(data, classes, plane, confidence);
-    decode_peaks(data, names, config, confidence, selected, &scores)
+    decode_peaks(data, names, config, confidence, selected, &scores, span)
 }
 
 fn decode_peaks(
@@ -306,6 +310,7 @@ fn decode_peaks(
     confidence: f32,
     selected: Option<&[bool]>,
     scores: &[(f32, usize)],
+    span: Option<Span>,
 ) -> Vec<Detection> {
     let width = config.frames();
     let height = config.n_bins;
@@ -327,12 +332,14 @@ fn decode_peaks(
             peaks.push(cell);
         }
     }
-    peaks.sort_by(|&a, &b| scores[b].0.total_cmp(&scores[a].0));
     let band = config.max_hz() - config.f_min;
-    peaks
-        .into_iter()
-        .take(50)
-        .map(|cell| {
+    ranked_peaks(
+        &mut peaks,
+        |&a, &b| scores[b].0.total_cmp(&scores[a].0).then(a.cmp(&b)),
+        names,
+        50,
+        span,
+        |cell| {
             let (confidence, class_id) = scores[cell];
             let start_time = (cell % width) as f32 / width as f32 * config.window_size;
             let low_freq = (cell / width) as f32 / height as f32 * band + config.f_min;
@@ -341,15 +348,15 @@ fn decode_peaks(
             let bandwidth = data[(classes + 2) * plane + cell].max(0.0) / (height as f32 / band);
             Detection {
                 class_id,
-                class_name: names[class_id].clone(),
+                class_name: String::new(),
                 confidence,
                 start_time,
                 end_time: start_time + duration,
                 low_freq,
                 high_freq: low_freq + bandwidth,
             }
-        })
-        .collect()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -398,9 +405,9 @@ mod tests {
                 }
                 for selected in [None, Some(mask.as_slice())] {
                     let expected =
-                        decode_peaks(&data, &names, &cfg, confidence, selected, &reference);
+                        decode_peaks(&data, &names, &cfg, confidence, selected, &reference, None);
                     assert_eq!(
-                        decode_selected(&data, &names, &cfg, confidence, selected),
+                        decode_selected(&data, &names, &cfg, confidence, selected, None),
                         expected,
                         "classes={classes}, threshold={confidence}, mask={selected:?}"
                     );
@@ -436,11 +443,13 @@ mod tests {
         assert!(decode(&data, &names, &config, 0.81).is_empty());
         assert!(decode(&data[1..], &names, &config, 0.0).is_empty());
         // Excluding the winning class cannot promote the lower nearby peak.
-        assert!(decode_selected(&data, &names, &config, 0.7, Some(&[true, false])).is_empty());
+        assert!(
+            decode_selected(&data, &names, &config, 0.7, Some(&[true, false]), None).is_empty()
+        );
         // More than 50 higher scores in class 0 must not hide the requested peak.
         data[..51].fill(5.0);
         assert_eq!(
-            decode_selected(&data, &names, &config, 0.7, Some(&[false, true])),
+            decode_selected(&data, &names, &config, 0.7, Some(&[false, true]), None),
             events
         );
     }

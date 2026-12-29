@@ -49,6 +49,8 @@ pub struct StreamWindow<'a> {
     pub start_sample: usize,
     /// Number of real samples at the requested rate.
     pub valid_samples: usize,
+    /// True for the last window, even when it needs no padding.
+    pub is_last: bool,
     /// Start in seconds.
     pub start_time: f32,
     /// End in seconds, clipped to the original duration.
@@ -61,12 +63,14 @@ impl<'a> StreamWindow<'a> {
     fn new(samples: &'a [f32], start: usize, valid: usize, info: AudioInfo) -> Self {
         let rate = info.sample_rate as f32;
         let end = (start + valid) as f32 / rate;
+        let is_last = start + valid == info.samples;
         Self {
             samples,
             start_sample: start,
             valid_samples: valid,
+            is_last,
             start_time: start as f32 / rate,
-            end_time: if start + valid == info.samples {
+            end_time: if is_last {
                 end.min(info.duration() as f32)
             } else {
                 end
