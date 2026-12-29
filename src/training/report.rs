@@ -1,6 +1,6 @@
 use super::{
     TrainingEvent,
-    checkpoint::{Epoch, State},
+    checkpoint::{self, Epoch, State},
     evaluate::ValidationSummary,
 };
 use crate::{Device, ModelId, ModelSpec, ModelTask, Result};
@@ -256,11 +256,20 @@ impl Report {
 
     pub(super) fn finish(&self, root: &Path, state: &State) -> Result<()> {
         let best = state.best_epoch - 1;
-        let cutoff = self
+        let column = self
             .columns
             .iter()
-            .position(|&name| name == "best_confidence")
-            .and_then(|i| self.metrics[best][i].parse::<f32>().ok());
+            .position(|&name| name == "best_confidence");
+        let settings = if column.is_some() && state.options.validation_enabled {
+            checkpoint::best_f1_settings(&root.join("checkpoints/best"), state)?
+        } else {
+            None
+        };
+        // Legacy checkpoints predate the embedded threshold. Their original
+        // validation log may still contain the value.
+        let cutoff = settings
+            .map(|s| s.confidence)
+            .or_else(|| column.and_then(|i| self.metrics[best][i].parse::<f32>().ok()));
         // A resumed --no-export run can still contain stale weights.
         let exported = state.options.export_artifacts;
         let summary = json!({
@@ -272,6 +281,7 @@ impl Report {
             "selection_metric": state.options.selection_metric(state.spec.task),
             "best_fitness": state.history[best].fitness,
             "best_confidence": cutoff,
+            "best_f1_settings": settings,
             "results": "results.csv",
             "plot": "results.svg",
             "best_checkpoint": "checkpoints/best",

@@ -126,6 +126,57 @@ fn bag_size_reaches_autobatch_and_is_exclusive_to_tags() {
 }
 
 #[test]
+fn mixup_needs_two_recordings_even_with_bags_and_accumulation() -> Result<()> {
+    let p = Project::demo("tag");
+    let table = p.path().join("demo/small.csv");
+    fs::write(
+        p.path().join("demo/small.yaml"),
+        "task: tag\nnames: [low, high]\ntrain: small.csv\n",
+    )?;
+    // AutoBatch must supersede the fixed size saved in the config.
+    fs::write(
+        p.path().join("train.yaml"),
+        "architecture: tiny-cnn\ndata: demo/small.yaml\ntraining:\n  batch_size: 1\n",
+    )?;
+    let one = "path,label\ntrain/000.wav,low\n";
+    fs::write(&table, one)?;
+    let run = |batch| {
+        p.invoke(&[
+            "train",
+            "--config",
+            "train.yaml",
+            "--dry-run",
+            "--mixup",
+            "1",
+            "--batch",
+            batch,
+            "--bag-size",
+            "3",
+            "--accumulation",
+            "2",
+        ])
+    };
+    for batch in ["2", "-1"] {
+        let output = run(batch);
+        assert!(!output.status.success());
+        assert!(
+            String::from_utf8_lossy(&output.stderr)
+                .contains("mixup requires at least two training recordings")
+        );
+    }
+    fs::write(&table, format!("{one}train/001.wav,high\n"))?;
+    let output = run("1");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("mixup requires batch >= 2"));
+    let output = run("-1");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{log}");
+    assert!(log.contains("AutoBatch selected 2 recordings"), "{log}");
+    assert!(!p.path().join("runs").exists());
+    Ok(())
+}
+
+#[test]
 fn asymmetric_loss_is_reserved_for_multi_label_tasks() {
     let args = [
         "train",

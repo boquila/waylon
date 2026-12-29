@@ -172,13 +172,17 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
             TrainingInitialization::Pretrained(_)
         ),
     )?;
-    let minimum = if task == ModelTask::Embeddings { 2 } else { 1 };
-    let views = if task == ModelTask::Tag {
-        request.options.bag_size
-    } else {
-        minimum
+    // Validate with the smallest possible probe, since --batch -1 replaces
+    // any batch size from a config. Pairing examples does not multiply views.
+    let minimum = request.options.minimum_batch_size(task);
+    let mut options = request.options.clone();
+    options.batch_size = minimum;
+    options.validate_dataset(&dataset)?;
+    let views = match task {
+        ModelTask::Tag => options.bag_size,
+        ModelTask::Embeddings => 2,
+        _ => 1,
     };
-    ensure!(views > 0, "bag-size must be positive");
     let unit = if request.options.bag_size > 1 {
         "recordings"
     } else {
@@ -198,7 +202,7 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
     let mut probe = Probe {
         initialization: request.initialization.clone(),
         data,
-        options: request.options.clone(),
+        options,
         device,
     };
     let selected = search(minimum, cap, |batch| {

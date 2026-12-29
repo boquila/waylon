@@ -274,6 +274,124 @@ fn custom_metrics_are_checked_before_training() -> Result<()> {
 }
 
 #[test]
+fn checkpoint_only_resume_recovers_the_winning_validation_settings() -> Result<()> {
+    let p = Project::demo("tag");
+    p.run(&[
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+        "--val-confidence",
+        "0.9",
+        "--batch",
+        "7",
+    ]);
+    let run = p.path().join("restored");
+    fs::create_dir(&run)?;
+    fs::rename(
+        p.path().join("runs/train/checkpoints"),
+        run.join("checkpoints"),
+    )?;
+    let (_, settings) =
+        waylon::training::checkpoint_best_f1_settings(run.join("checkpoints/best"))?;
+    // Keep epoch one as the winner, even if training improves in epoch two.
+    for name in ["best", "last"] {
+        let manifest = run.join("checkpoints").join(name).join("manifest.json");
+        let mut state: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+        state["state"]["history"][0]["fitness"] = 1.0.into();
+        state["state"]["history"][0]["loss"] = 0.0.into();
+        fs::write(manifest, serde_json::to_vec(&state)?)?;
+    }
+    p.run(&[
+        "train",
+        "--resume",
+        "restored/checkpoints/last",
+        "--epochs",
+        "2",
+    ]);
+    let summary: Value = serde_json::from_slice(&fs::read(run.join("summary.json"))?)?;
+    assert_eq!(summary["best_epoch"], 1);
+    assert_eq!(rows(run.join("validation.jsonl"))?[0]["epoch"], 2);
+    assert_eq!(
+        summary["best_confidence"],
+        serde_json::to_value(settings.confidence)?
+    );
+    assert_eq!(summary["best_f1_settings"], serde_json::to_value(settings)?);
+    assert_eq!(
+        waylon::ModelSpec::from_burnpack(run.join("exports/best.bpk"))?.best_f1_settings,
+        Some(settings)
+    );
+    Ok(())
+}
+
+#[test]
+fn task_specific_training_flags_are_checked_on_config_and_resume() -> Result<()> {
+    let p = Project::demo("classify");
+    let train = [
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+    ];
+    for (flag, value) in [
+        ("--val-iou", "0.5"),
+        ("--val-confidence", "0.4"),
+        ("--temperature", "0.3"),
+    ] {
+        let output = p.invoke(&[&train[..], &[flag, value]].concat());
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(flag));
+    }
+    fs::write(
+        p.path().join("invalid.yaml"),
+        "architecture: tiny-cnn\ndata: demo\ntraining:\n  val_iou: 0.6\n",
+    )?;
+    let output = p.invoke(&["train", "--config", "invalid.yaml", "--batch", "-1"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--val-iou"));
+    assert!(!p.path().join("runs").exists());
+    p.run(&[
+        "pretrain",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--temperature",
+        "0.3",
+        "--dry-run",
+    ]);
+    p.run(
+        &[
+            &train[..],
+            &[
+                "--val-iou",
+                "0.45",
+                "--val-confidence",
+                "0.25",
+                "--temperature",
+                "0.2",
+            ],
+        ]
+        .concat(),
+    );
+    let checkpoint = "runs/train/checkpoints/last";
+    let manifest = p.path().join(checkpoint).join("manifest.json");
+    let mut state: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
+    state["state"]["options"]["temperature"] = 0.3.into();
+    fs::write(manifest, serde_json::to_vec(&state)?)?;
+    let output = p.invoke(&["train", "--resume", checkpoint, "--epochs", "2"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--temperature"));
+    Ok(())
+}
+
+#[test]
 fn checkpoint_only_resume_leaves_unobserved_metrics_empty() -> Result<()> {
     let p = Project::demo("classify");
     p.run(&[

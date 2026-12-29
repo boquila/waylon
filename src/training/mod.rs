@@ -176,6 +176,32 @@ impl Default for TrainOptions {
 }
 
 impl TrainOptions {
+    /// Smallest usable microbatch. Mixup pairs recordings in the batch.
+    /// Contrastive pretraining needs at least two source windows.
+    pub fn minimum_batch_size(&self, task: ModelTask) -> usize {
+        if task == ModelTask::Embeddings || self.augment.mixup > 0. {
+            2
+        } else {
+            1
+        }
+    }
+
+    /// Validate settings against the training split and return the effective task.
+    pub fn validate_dataset(&self, dataset: &crate::dataset::Dataset) -> Result<ModelTask> {
+        let task = if self.pretrain {
+            ModelTask::Embeddings
+        } else {
+            dataset.task
+        };
+        self.validate(task)?;
+        ensure!(!dataset.train.is_empty(), "no training recordings");
+        ensure!(
+            self.augment.mixup == 0. || dataset.train.len() >= 2,
+            "mixup requires at least two training recordings"
+        );
+        Ok(task)
+    }
+
     pub fn validate(&self, task: ModelTask) -> Result<()> {
         self.select.validate(task)?;
         ensure!(
@@ -227,9 +253,21 @@ impl TrainOptions {
             self.temperature.is_finite() && self.temperature > 0.,
             "temperature must be finite and positive"
         );
+        let defaults = Self::default();
         ensure!(
-            task != ModelTask::Embeddings || self.batch_size >= 2,
-            "contrastive learning requires batch >= 2"
+            task == ModelTask::Embeddings || self.temperature == defaults.temperature,
+            "--temperature requires contrastive embedding training"
+        );
+        ensure!(
+            task == ModelTask::Detect || self.val_iou == defaults.val_iou,
+            "--val-iou requires a detection dataset"
+        );
+        ensure!(
+            matches!(
+                task,
+                ModelTask::Tag | ModelTask::Segment | ModelTask::Detect
+            ) || self.val_confidence == defaults.val_confidence,
+            "--val-confidence requires tagging, segmentation or detection"
         );
         ensure!(
             self.train_backbone != BackboneTuning::Last(0),
@@ -248,6 +286,15 @@ impl TrainOptions {
             "teacher temperature must be finite and positive"
         );
         self.augment.validate(task)?;
+        ensure!(
+            self.batch_size >= self.minimum_batch_size(task),
+            "{} requires batch >= 2",
+            if task == ModelTask::Embeddings {
+                "contrastive learning"
+            } else {
+                "mixup"
+            }
+        );
         crate::predictor::validate_median(task, self.median_frames)?;
         if let Some(after) = self.self_distill_after {
             ensure!(

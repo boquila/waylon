@@ -59,13 +59,17 @@ pub(super) struct State {
 }
 
 impl State {
+    fn epoch_f1_settings(&self) -> Option<ValidationOptions> {
+        self.epoch_confidence.map(|confidence| ValidationOptions {
+            confidence,
+            ..self.options.validation_options()
+        })
+    }
+
     // Keep the training specification stable across checkpoint comparisons.
     pub(super) fn export_spec(&self) -> ModelSpec {
         let mut spec = self.spec.clone();
-        spec.best_f1_settings = self.epoch_confidence.map(|confidence| ValidationOptions {
-            confidence,
-            ..self.options.validation_options()
-        });
+        spec.best_f1_settings = self.epoch_f1_settings();
         spec
     }
 }
@@ -206,13 +210,8 @@ fn stage_copy(source: &Path, parent: &Path, ema: bool) -> Result<tempfile::TempD
     Ok(stage)
 }
 
-/// Retain the earlier best for a branched run without trusting the source
-/// directory's name or any user-edited exports next to it.
-pub(super) fn copy_best(source: &Path, target: &Path, state: &State) -> Result<()> {
-    let parent = target.parent().context("missing checkpoint parent")?;
-    fs::create_dir_all(parent)?;
-    let stage = stage_copy(source, parent, state.options.ema)?;
-    let manifest = read_manifest(stage.path())?;
+fn best_manifest(path: &Path, state: &State) -> Result<Manifest> {
+    let manifest = read_manifest(path)?;
     ensure!(
         manifest.state.history.len() == state.best_epoch
             && manifest.state.best_epoch == state.best_epoch
@@ -220,6 +219,24 @@ pub(super) fn copy_best(source: &Path, target: &Path, state: &State) -> Result<(
             && manifest.state.dataset_fingerprint == state.dataset_fingerprint,
         "best checkpoint does not match the resumed run"
     );
+    Ok(manifest)
+}
+
+/// Recover a prior winner even when the validation log was not backed up.
+pub(super) fn best_f1_settings(path: &Path, state: &State) -> Result<Option<ValidationOptions>> {
+    if state.best_epoch == state.history.len() {
+        return Ok(state.epoch_f1_settings());
+    }
+    Ok(best_manifest(path, state)?.state.epoch_f1_settings())
+}
+
+/// Retain the earlier best for a branched run without trusting the source
+/// directory's name or any user-edited exports next to it.
+pub(super) fn copy_best(source: &Path, target: &Path, state: &State) -> Result<()> {
+    let parent = target.parent().context("missing checkpoint parent")?;
+    fs::create_dir_all(parent)?;
+    let stage = stage_copy(source, parent, state.options.ema)?;
+    let manifest = best_manifest(stage.path(), state)?;
     for (name, hash) in [
         (MODEL, Some(manifest.model_sha256)),
         (OPTIMIZER, Some(manifest.optimizer_sha256)),

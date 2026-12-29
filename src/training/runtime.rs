@@ -159,7 +159,10 @@ fn restore(
         );
         state.options.epochs = total;
     }
-    state.options.validate(state.spec.task)?;
+    ensure!(
+        state.options.validate_dataset(&dataset)? == state.spec.task,
+        "checkpoint task differs from the training dataset"
+    );
     ensure!(
         state.options.epochs > last_epoch,
         "already completed {last_epoch} epochs. Supply a larger --epochs total to extend a constant-rate run"
@@ -232,12 +235,7 @@ fn initialize(
     } else {
         None
     };
-    let task = if options.pretrain {
-        ModelTask::Embeddings
-    } else {
-        dataset.task
-    };
-    options.validate(task)?;
+    let task = options.validate_dataset(&dataset)?;
     if options.validation_enabled && dataset.val.is_empty() {
         ensure!(
             options.select == SelectionMetric::Auto,
@@ -259,7 +257,6 @@ fn initialize(
             "classification requires at least two classes. Use tag for a single sound vs background"
         );
     }
-    ensure!(!dataset.train.is_empty(), "no training recordings");
     let (mut spec, source) = match &request.initialization {
         TrainingInitialization::Scratch(id) => {
             ensure!(
