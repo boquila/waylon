@@ -173,16 +173,28 @@ fn mix_pair(a: &mut [f32], b: &mut [f32], weight: f32) {
     }
 }
 
-/// Cache what fits. Repeated random access needs a seekable spill file.
-/// A recording used just once per epoch can stay in the original file.
+enum Spill<'a> {
+    // Tiled recordings, bags and background can require repeated random reads.
+    Required,
+    // One crop per epoch can fall back to decoding the original source.
+    Crop(&'a mut usize),
+}
+
+/// Keep whole short clips in RAM or their original file. Spill longer
+/// recordings during the initial validation pass, without decoding twice.
 fn cache_pcm(
     path: &Path,
     rate: u32,
     space: &mut usize,
-    spill_after: Option<usize>,
+    spill_after: usize,
+    spill: Spill<'_>,
     mut span: Option<Range<usize>>,
 ) -> Result<(Storage, AudioInfo)> {
-    let limit = (*space).max(spill_after.unwrap_or_default());
+    let limit = (*space).max(spill_after);
+    let budget = match &spill {
+        Spill::Required => usize::MAX,
+        Spill::Crop(remaining) => **remaining,
+    };
     let mut buffer = Vec::new();
     let mut count = 0usize;
     let mut disk: Option<BufWriter<NamedTempFile>> = None;
@@ -209,7 +221,10 @@ fn cache_pcm(
                 buffer.try_reserve_exact(target - buffer.len())?;
             }
             buffer.extend_from_slice(block);
-        } else if spill_after.is_some() {
+        } else if count > budget {
+            // Discard the partial file and leave the budget for later clips.
+            disk = None;
+        } else {
             if disk.is_none() {
                 // A 1152-frame WAV packet would flush an 8 KiB writer on
                 // every block. Batch the writes while spooling this file.
@@ -225,6 +240,9 @@ fn cache_pcm(
         Ok(())
     })?;
     let storage = if let Some(file) = disk {
+        if let Spill::Crop(remaining) = spill {
+            *remaining -= count;
+        }
         Storage::Disk(
             file.into_inner()
                 .map_err(|e| e.into_error())?
@@ -340,6 +358,7 @@ impl<'a> Loader<'a> {
         let stride = cfg.stride_samples();
         const SAMPLES_PER_MIB: usize = 1024 * 1024 / size_of::<f32>();
         let mut space = options.cache_mb.saturating_mul(SAMPLES_PER_MIB);
+        let mut crop_space = options.crop_cache_mb.saturating_mul(SAMPLES_PER_MIB);
         let localized = matches!(spec.task, ModelTask::Detect | ModelTask::Segment);
         let tiled = localized || spec.task == ModelTask::Embeddings;
         let views = if spec.task == ModelTask::Embeddings {
@@ -376,8 +395,20 @@ impl<'a> Loader<'a> {
             };
             // A whole short clip can be decoded on demand. A partial probe
             // must keep its exact span, even when the RAM budget is zero.
-            let spill = (tiled || views > 1).then_some(if span.is_none() { size } else { 0 });
-            let (cached, info) = cache_pcm(&rec.path, cfg.sample_rate, &mut space, spill, span)?;
+            let spill = if tiled || views > 1 {
+                Spill::Required
+            } else {
+                Spill::Crop(&mut crop_space)
+            };
+            let threshold = if span.is_none() { size } else { 0 };
+            let (cached, info) = cache_pcm(
+                &rec.path,
+                cfg.sample_rate,
+                &mut space,
+                threshold,
+                spill,
+                span,
+            )?;
             if localized {
                 rec.validate_info(info, cfg)?;
             }
@@ -402,7 +433,7 @@ impl<'a> Loader<'a> {
             .background
             .as_deref()
             .map(|path| {
-                cache_pcm(path, cfg.sample_rate, &mut space, Some(0), None)
+                cache_pcm(path, cfg.sample_rate, &mut space, 0, Spill::Required, None)
                     .map(|(storage, _)| storage)
                     .with_context(|| format!("caching background {}", path.display()))
             })
@@ -807,6 +838,49 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = crate::dataset::demo(dir.path().join("clips"), task)?;
         Ok((dir, Dataset::load(path)?))
+    }
+
+    #[test]
+    fn random_crops_share_a_disk_budget_and_match_source_decoding() -> Result<()> {
+        let (_dir, data) = demo(ModelTask::Tag)?;
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, data.task, data.class_names);
+        spec.audio = data.audio.unwrap();
+        let records = &data.train[..3];
+        for (recording, n) in records.iter().zip([160_000, 160_000, 90_000]) {
+            let samples = (0..n).map(|i| (i as f32 * 0.1).sin()).collect();
+            Audio::new(samples, spec.audio.sample_rate)?.write_wav(&recording.path)?;
+        }
+        let options = TrainOptions {
+            cache_mb: 0,
+            crop_cache_mb: 1,
+            workers: 1,
+            ..Default::default()
+        };
+        let disabled = TrainOptions {
+            crop_cache_mb: 0,
+            ..options.clone()
+        };
+        let cached = Loader::new(records, &spec, &options)?;
+        let streamed = Loader::new(records, &spec, &disabled)?;
+        assert!(matches!(
+            cached.storage.as_slice(),
+            [Storage::Disk(..), Storage::Source(_), Storage::Disk(..)]
+        ));
+        assert!(
+            streamed
+                .storage
+                .iter()
+                .all(|s| matches!(s, Storage::Source(_)))
+        );
+        for epoch in 1..=3 {
+            for i in 0..records.len() {
+                assert_eq!(
+                    cached.example(i, epoch)?.features,
+                    streamed.example(i, epoch)?.features
+                );
+            }
+        }
+        Ok(())
     }
 
     #[test]

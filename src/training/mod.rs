@@ -138,6 +138,8 @@ pub struct TrainOptions {
     /// Maximum number of CPU batches to prepare ahead. Zero is synchronous.
     pub prefetch: usize,
     pub cache_mb: usize,
+    /// Temporary disk budget in MiB for one random crop per recording.
+    pub crop_cache_mb: usize,
     pub seed: u64,
     pub train_backbone: BackboneTuning,
     pub prototypes: Option<usize>,
@@ -194,6 +196,7 @@ impl Default for TrainOptions {
             workers: crate::dataset::default_workers(),
             prefetch: 2,
             cache_mb: 256,
+            crop_cache_mb: 1024,
             seed: 0,
             train_backbone: BackboneTuning::All,
             prototypes: None,
@@ -414,6 +417,9 @@ pub struct RuntimeOverrides {
     /// MiB for PCM or fixed frozen features. Set 0 to disable the memory cache.
     #[arg(long, hide_short_help = true, help_heading = "Data loading")]
     pub cache_mb: Option<usize>,
+    /// MiB of temporary disk for single-crop classification and tagging (default 1024, 0 disables).
+    #[arg(long, hide_short_help = true, help_heading = "Data loading")]
+    pub crop_cache_mb: Option<usize>,
     /// Skip validation and select by training loss.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     pub no_val: bool,
@@ -430,6 +436,7 @@ impl RuntimeOverrides {
         options.workers = self.workers.unwrap_or(options.workers);
         options.prefetch = self.prefetch.unwrap_or(options.prefetch);
         options.cache_mb = self.cache_mb.unwrap_or(options.cache_mb);
+        options.crop_cache_mb = self.crop_cache_mb.unwrap_or(options.crop_cache_mb);
         if self.no_val {
             options.validation_enabled = false;
             options.select = SelectionMetric::Auto;

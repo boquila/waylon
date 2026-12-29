@@ -56,6 +56,8 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
         "1",
         "--cache-mb",
         "0",
+        "--crop-cache-mb",
+        "7",
         "--save-period",
         "3",
     ]);
@@ -87,6 +89,7 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
     assert_eq!(settings["workers"].as_u64(), Some(1));
     assert_eq!(settings["prefetch"].as_u64(), Some(1));
     assert_eq!(settings["cache_mb"].as_u64(), Some(0));
+    assert_eq!(settings["crop_cache_mb"].as_u64(), Some(7));
     assert_eq!(settings["checkpoint_interval"].as_u64(), Some(3));
     assert_eq!(results.lines().count(), 3);
     assert!(results.lines().last().unwrap().starts_with("2,4,"));
