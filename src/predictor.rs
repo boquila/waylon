@@ -545,7 +545,9 @@ impl Predictor {
     }
 
     /// Report only these exact names before ranking or limiting detections.
-    /// Replaces any previous selection and keeps the original IDs and scores.
+    /// Replaces any previous selection and keeps the original class IDs.
+    /// Tags and segments compute only the selected outputs. Floating-point
+    /// rounding may differ slightly from the full-width projection.
     /// Raw scores, embeddings and validation are unaffected.
     pub fn with_classes(&self, names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self> {
         ensure!(

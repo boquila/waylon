@@ -548,7 +548,13 @@ fn class_selection_precedes_limits_in_files_and_live_windows() -> Result<()> {
         if let Some(rows) = result.classifications() {
             let scores = model.predict_scores(clip, options)?;
             assert_eq!(rows[0].class_id, id);
-            assert_eq!(rows[0].confidence, scores[0].scores[id]);
+            let expected = scores[0].scores[id];
+            if task == ModelTask::Tag {
+                // A narrower GEMM may reduce in a different order.
+                assert!((rows[0].confidence - expected).abs() < 1e-6);
+            } else {
+                assert_eq!(rows[0].confidence, expected);
+            }
             assert_eq!(selected.predict_scores(clip, options)?, scores);
             assert_eq!(
                 selected.predict_embeddings(clip, false)?,
