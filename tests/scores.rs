@@ -10,9 +10,11 @@ const CLIP: &str = "demo/val/low/000.wav";
 fn fixture(task: ModelTask) -> Result<(Project, Model)> {
     let project = Project::demo("classify");
     let model_file = project.path().join("model.bpk");
-    let spec = common::tiny_spec(task, &["Z", "Call, \"?\"", "A"], 0.32);
+    let spec = common::tiny_spec(task, &["Z", "Call, \"α\"", "A"], 0.32);
     common::pack_model(&model_file, &spec)?;
-    Ok((project, Model::new(model_file)?))
+    let model = Model::new(model_file)?;
+    assert_eq!(model.class_names(), spec.class_names);
+    Ok((project, model))
 }
 
 #[derive(Debug, Deserialize, PartialEq)]

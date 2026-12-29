@@ -80,6 +80,7 @@ fn cli_predict_search_and_index_read_only_listed_recordings() -> Result<()> {
     )?;
     let run = |cmd, args: &[&str]| {
         common::command(root)
+            .env_remove("RAYON_NUM_THREADS")
             .args([cmd, "--model", "model.bpk", "--device", "cpu", "--json"])
             .args(args)
             .output()
