@@ -23,6 +23,7 @@ use crate::{
 struct Runtime {
     device: Device,
     stream: StreamId,
+    fallback: OnceLock<StreamId>,
     lock: Mutex<()>,
 }
 
@@ -39,6 +40,7 @@ impl Runtime {
                     .map(|device| Self {
                         device,
                         stream: StreamId::allocate(),
+                        fallback: OnceLock::new(),
                         lock: Mutex::new(()),
                     })
                     .map_err(|e| format!("{e:#}"))
@@ -50,6 +52,13 @@ impl Runtime {
     fn with<T>(&self, f: impl FnOnce(&Device) -> T) -> T {
         let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         self.stream.executes(|| f(&self.device))
+    }
+
+    fn eager<T>(&self, f: impl FnOnce(&Device) -> T) -> T {
+        self.fallback
+            .get()
+            .unwrap_or(&self.stream)
+            .executes(|| f(&self.device))
     }
 }
 
@@ -116,29 +125,31 @@ impl Session {
         })
     }
 
-    fn with<T>(&self, f: impl FnOnce(&mut State, &Device) -> T) -> T {
-        self.runtime.with(|device| {
+    fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
+        self.runtime.with(|_| {
             let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            f(state.as_deref_mut().expect("live GPU session"), device)
+            f(state.as_deref_mut().expect("live GPU session"))
         })
     }
 
     pub(crate) fn forward(&self, input: TensorData, task: ModelTask) -> Result<TensorData> {
         let dims = dimensions(&input)?;
-        self.with(|state, device| state.forward(device, input, Key { dims, task }))
+        self.with(|state| state.forward(self.runtime, input, Key { dims, task }))
     }
 
     pub(crate) fn patches(&self, input: TensorData) -> Result<(TensorData, TensorData)> {
         dimensions(&input)?;
-        self.with(|state, device| {
-            let input = Tensor::from_data(input, device);
-            let (spatial, features) = state.model.encoder.encode(input);
-            Ok((spatial.try_into_data()?, features.try_into_data()?))
+        self.with(|state| {
+            self.runtime.eager(|device| {
+                let input = Tensor::from_data(input, device);
+                let (spatial, features) = state.model.encoder.encode(input);
+                Ok((spatial.try_into_data()?, features.try_into_data()?))
+            })
         })
     }
 
     pub(crate) fn replays(&self) -> u64 {
-        self.with(|state, _| state.replays)
+        self.with(|state| state.replays)
     }
 }
 
@@ -149,6 +160,9 @@ impl Drop for Session {
             let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
             drop(state.take());
             device.memory_cleanup();
+            if let Some(stream) = self.runtime.fallback.get() {
+                stream.executes(|| device.memory_cleanup());
+            }
         });
     }
 }
@@ -169,7 +183,13 @@ struct Key {
 }
 
 impl State {
-    fn forward(&mut self, device: &Device, mut input: TensorData, key: Key) -> Result<TensorData> {
+    fn forward(
+        &mut self,
+        runtime: &Runtime,
+        mut input: TensorData,
+        key: Key,
+    ) -> Result<TensorData> {
+        let device = &runtime.device;
         // A single short tail batch must not displace the common batch size.
         let repeated = self.previous.replace(key) == Some(key);
         if let Some(recording) = &self.recording
@@ -192,10 +212,10 @@ impl State {
             input = TensorData::try_from_bytes(bytes, shape, dtype)?;
         }
 
-        let tensor = Tensor::from_data(input, device);
-        let forward = || forward_activated(&self.model, tensor.clone(), key.task);
         if repeated && self.failed != Some(key) {
             self.recording = None;
+            let tensor = Tensor::from_data(input.clone(), device);
+            let forward = || forward_activated(&self.model, tensor.clone(), key.task);
             if let Some(recording) = Recording::new(device, key, tensor.clone(), forward) {
                 // Recording does not execute the graph. The original feature
                 // upload is already in its canvas for this first replay.
@@ -209,7 +229,16 @@ impl State {
             self.failed = Some(key);
             device.memory_cleanup();
         }
-        activated_data(forward())
+        // A rejected recording can invalidate CubeK's per-stream scratch
+        // buffers. Isolate eager work only after a failure so normal operation
+        // needs a single allocation pool, even for large batches.
+        if self.failed == Some(key) {
+            runtime.fallback.get_or_init(StreamId::allocate);
+        }
+        runtime.eager(|device| {
+            let tensor = Tensor::from_data(input, device);
+            activated_data(forward_activated(&self.model, tensor, key.task))
+        })
     }
 }
 
@@ -244,9 +273,7 @@ impl Recording {
         {
             return None;
         }
-        // First-use kernel setup can invalidate the first allocation plan.
-        let record = || capture(device, &forward);
-        let (graph, output) = record().or_else(record)?;
+        let (graph, output) = capture(device, &forward)?;
         Some(Self {
             graph,
             canvas,
@@ -281,11 +308,18 @@ fn capture(
     let d = device.as_dispatch();
     Dispatch::graph_prepare(d).ok()?;
     let mut close = Close(Some(device));
-    // Keep the output live through the drain so fusion cannot elide it.
-    let planned = forward();
-    let settled = Dispatch::graph_end_run(d).ok()?;
-    drop(planned);
-    if !settled {
+    // Cold autotuning can change scratch allocations after the first plan.
+    // WGPU reports that plan as settled even when capture needs another pass.
+    let plan = || {
+        // Keep the output live through the drain so fusion cannot elide it.
+        let planned = forward();
+        let result = Dispatch::graph_end_run(d);
+        drop(planned);
+        result.ok()
+    };
+    plan()?;
+    Dispatch::graph_start_run(d).ok()?;
+    if !plan()? {
         return None;
     }
     Dispatch::graph_start_capture(d).ok()?;
@@ -320,6 +354,32 @@ mod tests {
             assert!((a - b).abs() < 2e-4, "case {case} got {a}, expected {b}");
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan graph capture"]
+    fn wgpu_capture_handles_first_use_allocation_changes() -> Result<()> {
+        Runtime::get()?.with(|device| {
+            let key = Key {
+                dims: [1, 1, 37, 439],
+                task: ModelTask::Embeddings,
+            };
+            let input = Tensor::<4>::ones(key.dims, device);
+            device.sync()?;
+            let cold = std::cell::Cell::new(true);
+            let recording = Recording::new(device, key, input.clone(), || {
+                // Simulate an autotuner changing from a view to an allocated result.
+                let x = input.clone().reshape([1, 37 * 439]);
+                Output::Embeddings(if cold.replace(false) { x } else { x + 1.0 })
+            })
+            .context("capture after kernel setup")?;
+            let actual = recording.replay(device).context("first replay")?;
+            check(
+                actual,
+                TensorData::new(vec![2f32; 37 * 439], [1, 37 * 439]),
+                0,
+            )
+        })
     }
 
     #[test]
