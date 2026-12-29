@@ -31,7 +31,7 @@ use std::{
 struct Run {
     state: State,
     dataset: Dataset,
-    trainer: Trainer,
+    trainer: Box<Trainer>,
     root: PathBuf,
     previous_reports: Option<PathBuf>,
 }
@@ -54,7 +54,13 @@ impl Trainer {
 
     // Initialize EMA only after lazy parameters materialize. Both target
     // networks advance once per optimizer update, even with accumulation.
-    fn update(mut self, lr: f64, grads: GradientsParams, step: usize, ema: bool) -> Result<Self> {
+    fn update(
+        mut self: Box<Self>,
+        lr: f64,
+        grads: GradientsParams,
+        step: usize,
+        ema: bool,
+    ) -> Result<Box<Self>> {
         if ema && self.ema.is_none() {
             self.ema = Some(Ema::new(&self.model));
         }

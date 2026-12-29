@@ -159,8 +159,10 @@ pub(super) struct Trainer {
 }
 
 impl Trainer {
-    pub fn new(model: AudioNet, options: &TrainOptions) -> Self {
-        Self {
+    // The epoch loop moves this through a scoped closure and each optimizer step.
+    // Keep up to three graphs off the small Windows main stack in debug builds.
+    pub fn new(model: AudioNet, options: &TrainOptions) -> Box<Self> {
+        Box::new(Self {
             target: options.byol().then(|| Target::new(&model)),
             model,
             ema: None,
@@ -168,7 +170,7 @@ impl Trainer {
                 .with_epsilon(1e-8)
                 .with_weight_decay(options.weight_decay)
                 .init(),
-        }
+        })
     }
 
     pub fn snapshot(&self) -> AudioNet {
@@ -451,7 +453,7 @@ fn load_raw(path: &Path, device: &Device, manifest: &Manifest) -> Result<AudioNe
     Ok(net)
 }
 
-pub(super) fn load(path: &Path, device: &Device) -> Result<(State, Trainer)> {
+pub(super) fn load(path: &Path, device: &Device) -> Result<(State, Box<Trainer>)> {
     let manifest = read_manifest(path)?;
     let mut model = load_raw(path, device, &manifest)?;
     let state = &manifest.state;
