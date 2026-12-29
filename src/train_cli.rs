@@ -97,6 +97,9 @@ struct Settings {
     /// AdamW weight decay, default 0.0001.
     #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     weight_decay: Option<f32>,
+    /// Downweight easy negatives for sparse tags or time segments.
+    #[arg(long, hide_short_help = true, help_heading = "Optimization")]
+    asymmetric: bool,
     /// Validate and export an exponential moving average of model weights.
     #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     ema: bool,
@@ -253,6 +256,7 @@ impl Settings {
         options.prototypes = self.prototypes.or(options.prototypes);
         options.max_detections = self.max_detections.or(options.max_detections);
         options.trim_overlap |= self.trim_overlap;
+        options.asymmetric |= self.asymmetric;
         options.ema |= self.ema;
         options.cosine |= self.cosine;
         if let Some(batch) = self.batch

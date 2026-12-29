@@ -70,8 +70,12 @@ pub(super) fn loss(
                     ModelTask::Classify => {
                         -(target.clone() * log_softmax(logits, 1)).sum_dim(1).mean()
                     }
-                    ModelTask::Tag if net.multihead.is_some() => bce_focal(logits, target.clone()),
-                    ModelTask::Tag => bce(logits, target.clone()),
+                    ModelTask::Tag if net.multihead.is_some() && !options.asymmetric => {
+                        bce_focal(logits, target.clone())
+                    }
+                    ModelTask::Tag => {
+                        binary_loss(logits, target.clone(), options.asymmetric).mean()
+                    }
                     _ => unreachable!(),
                 }
             };
@@ -88,7 +92,7 @@ pub(super) fn loss(
         }
         Output::Frames(raw) => {
             let duration = spec.audio.window_samples() as f64 / f64::from(spec.audio.sample_rate);
-            frame_loss(raw, &batch.frames, duration)
+            frame_loss(raw, &batch.frames, duration, options.asymmetric)
         }
         Output::Dense(raw) if spec.architecture.is_yolo11() => {
             yolo11::loss(raw, &batch.events, spec)
@@ -109,7 +113,12 @@ pub(super) fn loss(
 
 // Each frame receives every label it intersects. The two partition points
 // keep half-open edge ties identical to those used in frame AP.
-fn frame_loss(logits: Tensor<3>, rows: &[FrameLabels], duration: f64) -> Result<Tensor<1>> {
+fn frame_loss(
+    logits: Tensor<3>,
+    rows: &[FrameLabels],
+    duration: f64,
+    asymmetric: bool,
+) -> Result<Tensor<1>> {
     let [batch, frames, classes] = logits.dims();
     ensure!(
         rows.len() == batch,
@@ -146,7 +155,7 @@ fn frame_loss(logits: Tensor<3>, rows: &[FrameLabels], duration: f64) -> Result<
     let y = Tensor::from_data(TensorData::new(targets, [steps, classes]), &device);
     let mask = Tensor::<2>::from_data(TensorData::new(mask, [steps, 1]), &device);
     let x = logits.reshape([steps, classes]);
-    Ok((binary_loss(x, y) * mask).sum() / (count.max(1) * classes) as f32)
+    Ok((binary_loss(x, y, asymmetric) * mask).sum() / (count.max(1) * classes) as f32)
 }
 
 // Max pooling matches recording-level tag validation. Apply it in logit
@@ -164,13 +173,22 @@ fn pool_bags(logits: Tensor<2>, size: usize) -> Tensor<2> {
         .reshape([bags, classes])
 }
 
-fn bce(x: Tensor<2>, y: Tensor<2>) -> Tensor<1> {
-    binary_loss(x, y).mean()
-}
+/// Per-label loss before frame masking or reduction.
+fn binary_loss(x: Tensor<2>, y: Tensor<2>, asymmetric: bool) -> Tensor<2> {
+    if !asymmetric {
+        return -(y.clone() * log_sigmoid(x.clone()) + (y.ones_like() - y) * log_sigmoid(-x));
+    }
 
-/// BCE with logits, stable at both extremes and valid for soft mixup labels.
-fn binary_loss(x: Tensor<2>, y: Tensor<2>) -> Tensor<2> {
-    -(y.clone() * log_sigmoid(x.clone()) + (y.ones_like() - y) * log_sigmoid(-x))
+    // ASL (https://arxiv.org/abs/2009.14119). Shift easy negatives to
+    // probability one. As in the authors' AsymmetricLoss, only differentiate
+    // the log likelihood. Mixup interpolates both confidence and exponent.
+    let p = sigmoid(x);
+    let q = (1f32 - p.clone() + 0.05).clamp_max(1.);
+    let negative = 1f32 - y.clone();
+    let confidence = p.clone().detach() * y.clone() + q.clone().detach() * negative.clone();
+    let gamma = y.clone() + negative.clone() * 4.;
+    let weight = (1f32 - confidence).clamp_min(0.).powf(gamma);
+    -(y * p.clamp_min(1e-8).log() + negative * q.log()) * weight
 }
 
 /// BCE plus sigmoid focal loss (gamma two). Weight the positive and negative
@@ -390,8 +408,7 @@ mod tests {
     fn temporal_targets_preserve_overlaps_and_ignore_padding() -> Result<()> {
         use crate::dataset::Interval;
         let device = Device::flex().autodiff();
-        let logits = Tensor::<3>::zeros([1, 5, 2], &device).require_grad();
-        let labels = FrameLabels {
+        let rows = [FrameLabels {
             valid: [0.2, 0.79],
             intervals: vec![
                 Interval {
@@ -405,15 +422,45 @@ mod tests {
                     end_time: 0.79,
                 },
             ],
-        };
-        let loss = frame_loss(logits.clone(), &[labels], 1.)?;
-        assert!((loss.clone().into_scalar::<f32>() - std::f32::consts::LN_2).abs() < 1e-6);
+        }];
+        for (asymmetric, expected, pos, neg) in [
+            (false, std::f32::consts::LN_2, -1. / 12., 1. / 12.),
+            (true, 0.2392207, -1. / 24., 0.003106534),
+        ] {
+            let logits = Tensor::<3>::zeros([1, 5, 2], &device).require_grad();
+            let loss = frame_loss(logits.clone(), &rows, 1., asymmetric)?;
+            assert!((loss.clone().into_scalar::<f32>() - expected).abs() < 1e-6);
+            let grad = crate::predictor::values(logits.grad(&loss.backward()).unwrap())?;
+            let target = [0., 0., pos, neg, pos, pos, neg, pos, 0., 0.];
+            for (&value, want) in grad.iter().zip(target) {
+                assert!((value - want).abs() < 1e-6, "{grad:?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn asymmetric_loss_matches_pytorch_on_hard_soft_and_saturated_tags() -> Result<()> {
+        // Alibaba-MIIL/ASL@8c9e0bd AsymmetricLoss() divided by the label count.
+        let dev = Device::flex().autodiff();
+        let logits = Tensor::from_data([[-4., -0.5, 1.3, 1.7], [-0.3, 2., -100., 100.]], &dev)
+            .require_grad();
+        let targets = Tensor::from_data([[0., 1., 0., 1.], [0.2, 0.7, 1., 0.]], &dev);
+        let loss = binary_loss(logits.clone(), targets, true).mean();
+        assert!((loss.clone().into_scalar::<f32>() - 2.748458).abs() < 1e-6);
         let grad = crate::predictor::values(logits.grad(&loss.backward()).unwrap())?;
-        for (&value, sign) in grad
-            .iter()
-            .zip([0., 0., -1., 1., -1., -1., 1., -1., 0., 0.])
-        {
-            assert!((value - sign / 12.).abs() < 1e-6, "{grad:?}");
+        let expected = [
+            0.,
+            -0.04843195,
+            0.02334728,
+            -0.002982437,
+            0.001249627,
+            0.001586323,
+            0.,
+            0.,
+        ];
+        for (&actual, want) in grad.iter().zip(expected) {
+            assert!((actual - want).abs() < 1e-6, "{grad:?}");
         }
         Ok(())
     }
@@ -421,14 +468,17 @@ mod tests {
     #[test]
     fn weak_labels_choose_independent_peaks_per_tag_and_recording() -> Result<()> {
         let device = Device::flex().autodiff();
-        let x =
-            Tensor::from_data([[2., -1.], [-3., 1.], [1., -2.], [4., -4.]], &device).require_grad();
-        let y = pool_bags(x.clone(), 2);
-        assert_eq!(crate::predictor::values(y.clone())?, [2., 1., 4., -2.]);
-        let loss = bce(y, Tensor::from_data([[1., 1.], [0., 0.]], &device));
-        let grad = crate::predictor::values(x.grad(&loss.backward()).unwrap())?;
-        assert!(grad[0] < 0. && grad[3] < 0. && grad[5] > 0. && grad[6] > 0.);
-        assert_eq!([grad[1], grad[2], grad[4], grad[7]], [0.; 4]);
+        for asymmetric in [false, true] {
+            let x = Tensor::from_data([[2., -1.], [-3., 1.], [1., -2.], [4., -4.]], &device)
+                .require_grad();
+            let pooled = pool_bags(x.clone(), 2);
+            assert_eq!(crate::predictor::values(pooled.clone())?, [2., 1., 4., -2.]);
+            let target = Tensor::from_data([[1., 1.], [0., 0.]], &device);
+            let loss = binary_loss(pooled, target, asymmetric).mean();
+            let grad = crate::predictor::values(x.grad(&loss.backward()).unwrap())?;
+            assert!(grad[0] < 0. && grad[3] < 0. && grad[5] > 0. && grad[6] > 0.);
+            assert_eq!([grad[1], grad[2], grad[4], grad[7]], [0.; 4]);
+        }
         Ok(())
     }
 

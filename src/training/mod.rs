@@ -87,6 +87,8 @@ pub struct TrainOptions {
     pub accumulation: usize,
     pub learning_rate: f64,
     pub weight_decay: f32,
+    /// Downweight easy negatives in multi-label tagging and time segmentation.
+    pub asymmetric: bool,
     /// Use an exponential moving average for validation and deployment.
     pub ema: bool,
     pub cosine: bool,
@@ -135,6 +137,7 @@ impl Default for TrainOptions {
             accumulation: 1,
             learning_rate: 1e-3,
             weight_decay: 1e-4,
+            asymmetric: false,
             ema: false,
             cosine: false,
             workers: crate::dataset::default_workers(),
@@ -181,6 +184,10 @@ impl TrainOptions {
         ensure!(
             self.bag_size == 1 || task == ModelTask::Tag,
             "bag-size requires a tag dataset with recording-level labels"
+        );
+        ensure!(
+            !self.asymmetric || matches!(task, ModelTask::Tag | ModelTask::Segment),
+            "asymmetric loss requires a tag or segment dataset"
         );
         ensure!(
             self.batch_size.checked_mul(self.bag_size).is_some(),
