@@ -2,7 +2,7 @@
 use anyhow::{Context, ensure};
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
-use waylon::{ModelTask, Result, dataset};
+use waylon::{ModelId, ModelTask, Result, dataset};
 
 #[derive(Debug, Args)]
 #[command(after_help = "Examples:
@@ -12,6 +12,7 @@ use waylon::{ModelTask, Result, dataset};
   waylon data split --path clips --val 0.2 --test 0.1 --out-dir splits
   waylon data convert --path events/data.yaml --to classify --out-dir clips
   waylon data convert --path events/data.yaml --to tag --window-size 3 --out-dir tags
+  waylon data convert --path events --to detect --architecture yolo11n --out-dir fitted
   waylon data resample --path clips/data.yaml --sample-rate 32000 --out-dir resampled")]
 pub struct DataArgs {
     /// Print machine-readable results.
@@ -100,19 +101,17 @@ enum DataCommand {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Crop events for classification, aggregate tags, or remove labels for pretraining.
+    /// Crop events, aggregate tags, fit detector bands or remove labels.
     Convert {
         #[command(flatten)]
         source: Source,
-        /// Supported targets are classify, tag and embeddings.
-        #[arg(
-            long,
-            value_enum,
-            hide_possible_values = true,
-            value_name = "classify|tag|embeddings"
-        )]
+        /// Target task.
+        #[arg(long, value_enum)]
         to: ModelTask,
-        /// New self-contained dataset directory.
+        /// For --to detect, clip events to this detector's default frequency range.
+        #[arg(long, hide_possible_values = true)]
+        architecture: Option<ModelId>,
+        /// New dataset directory. Detection CSVs reference the original recordings.
         #[arg(long)]
         out_dir: PathBuf,
         /// Seconds of context to add on both sides of classification clips.
@@ -121,7 +120,7 @@ enum DataCommand {
         /// Split detections into non-overlapping tag clips of this many seconds.
         #[arg(long, value_name = "SECONDS")]
         window_size: Option<f32>,
-        /// Preview counts without writing files. Windowed tags decode each recording.
+        /// Preview counts without writing files.
         #[arg(long)]
         dry_run: bool,
     },
@@ -265,6 +264,7 @@ pub fn run(args: DataArgs) -> Result<()> {
         DataCommand::Convert {
             source,
             to,
+            architecture,
             out_dir,
             padding,
             window_size,
@@ -273,11 +273,24 @@ pub fn run(args: DataArgs) -> Result<()> {
             let options = dataset::ConvertOptions {
                 padding,
                 window_size,
+                architecture,
                 dry_run,
             };
             let report = dataset::convert_with_options(path(source)?, to, out_dir, options)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
+            } else if let Some(model) = architecture {
+                let audio = model.audio_config();
+                println!(
+                    "{} {} recordings, {} events, {} clipped to {}..{} Hz ({model})",
+                    if dry_run { "Preview" } else { "Converted" },
+                    report.output_recordings,
+                    report.output_labels,
+                    report.clipped_events,
+                    audio.f_min,
+                    audio.max_hz(),
+                );
+                println!("{}", report.manifest.display());
             } else {
                 println!(
                     "{} {} input recordings, {} output recordings, {} labels, {} backgrounds skipped",

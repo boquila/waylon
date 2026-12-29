@@ -1,6 +1,6 @@
 use super::{Dataset, Recording, manifest};
 use crate::{
-    ModelTask, Result,
+    ModelId, ModelTask, Result,
     audio::{Audio, AudioSource, MAX_WAV_SAMPLES},
     features::AudioConfig,
 };
@@ -21,6 +21,8 @@ pub struct ConvertOptions {
     pub padding: f32,
     /// Non-overlapping clip duration in seconds for detection to tagging.
     pub window_size: Option<f32>,
+    /// Required for detection to detection. Use this model's default frontend.
+    pub architecture: Option<ModelId>,
     /// Count outputs without writing files.
     pub dry_run: bool,
 }
@@ -35,6 +37,8 @@ pub struct TransformReport {
     pub output_recordings: usize,
     pub output_labels: usize,
     pub skipped_backgrounds: usize,
+    /// Events intersected with the target passband, counted once per box.
+    pub clipped_events: usize,
     pub dry_run: bool,
 }
 
@@ -64,6 +68,10 @@ pub fn convert(
 
 /// Like [`convert`], optionally splitting detections into native-rate tag clips.
 /// A tag requires positive time overlap. Keep negatives and the unpadded tail.
+///
+/// With `to = ModelTask::Detect`, set [`ConvertOptions::architecture`] to fit
+/// events to a detector's default band. The CSVs reference the original files.
+/// A box with no overlap fails conversion. Dry runs check the same recordings.
 pub fn convert_with_options(
     path: impl AsRef<Path>,
     to: ModelTask,
@@ -73,9 +81,10 @@ pub fn convert_with_options(
     let ConvertOptions {
         padding,
         window_size,
+        architecture,
         dry_run,
     } = options;
-    let index = manifest::load(path.as_ref())?.disjoint()?;
+    let mut index = manifest::load(path.as_ref())?.disjoint()?;
     let dataset = &index.dataset;
     let out_dir = out_dir.as_ref();
     ensure!(
@@ -96,8 +105,12 @@ pub fn convert_with_options(
             "--window-size must be positive and finite"
         );
     }
+    ensure!(
+        architecture.is_none() || to == ModelTask::Detect,
+        "--architecture only applies to --to detect"
+    );
     match (dataset.task, to) {
-        (ModelTask::Detect, ModelTask::Classify | ModelTask::Tag)
+        (ModelTask::Detect, ModelTask::Classify | ModelTask::Tag | ModelTask::Detect)
         | (ModelTask::Classify, ModelTask::Tag)
         | (ModelTask::Detect | ModelTask::Classify | ModelTask::Tag, ModelTask::Embeddings) => {}
         (from, _) => bail!("cannot convert {from} to {to}"),
@@ -112,8 +125,14 @@ pub fn convert_with_options(
         output_recordings: 0,
         output_labels: 0,
         skipped_backgrounds: 0,
+        clipped_events: 0,
         dry_run,
     };
+    if to == ModelTask::Detect {
+        let model = architecture.context("--to detect requires --architecture")?;
+        report.fit_band(&mut index.dataset, model)?;
+    }
+    let dataset = &index.dataset;
     for (name, split) in dataset.splits() {
         report.input_recordings += split.len();
         if let Some(seconds) = window_size {
@@ -152,7 +171,7 @@ pub fn convert_with_options(
                 None if to == ModelTask::Classify => Clips::Events(padding),
                 None => Clips::Whole,
             };
-            write_dataset(stage, &index, to, true, clips)
+            write_dataset(stage, &index, to, to != ModelTask::Detect, clips)
         })?;
     }
     Ok(report)
@@ -168,6 +187,43 @@ pub(super) enum Clips<'a> {
 }
 
 impl TransformReport {
+    fn fit_band(&mut self, data: &mut Dataset, model: ModelId) -> Result<()> {
+        ensure!(
+            model.supports(ModelTask::Detect),
+            "{model} does not support detection"
+        );
+        let audio = model.audio_config();
+        let (low, high) = (audio.f_min, audio.max_hz());
+        for split in [&mut data.train, &mut data.val, &mut data.test] {
+            for record in split {
+                let info = AudioSource::from(&record.path).inspect()?;
+                // Only replace the analysis band. Reject bad timestamps or
+                // impossible source frequencies before clipping anything.
+                record.check_bounds(info.source_samples, info.source_rate, None)?;
+                for event in &mut record.events {
+                    let (lo, hi) = (event.low_freq, event.high_freq);
+                    ensure!(
+                        lo < high && hi > low,
+                        "{} at {}..{} s: {}..{} Hz event is wholly outside the {model} band of {low}..{high} Hz",
+                        record.path.display(),
+                        event.start_time,
+                        event.end_time,
+                        lo,
+                        hi,
+                    );
+                    self.output_labels += 1;
+                    if lo < low || hi > high {
+                        event.low_freq = lo.max(low);
+                        event.high_freq = hi.min(high);
+                        self.clipped_events += 1;
+                    }
+                }
+            }
+        }
+        data.audio = Some(audio);
+        Ok(())
+    }
+
     fn tag_windows(
         &mut self,
         record: &Recording,
