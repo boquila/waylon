@@ -707,6 +707,7 @@ fn independent_tags_and_checkpoint_operating_point() -> Result<()> {
     assert_eq!(all.inference(&source)?.tags().unwrap().len(), 2);
     let (selected, windows) = all.at_best_f1()?;
     assert!(windows.aggregate);
+    assert_eq!(windows.batch, WindowOptions::default().batch);
     assert_eq!(selected.options().confidence, cutoff);
     assert_eq!(all.options().confidence, 0.);
     assert_eq!(

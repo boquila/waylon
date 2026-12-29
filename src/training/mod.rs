@@ -167,6 +167,7 @@ pub struct TrainOptions {
 
 impl Default for TrainOptions {
     fn default() -> Self {
+        let validation = crate::validation::ValidationOptions::default();
         Self {
             audio: AudioOverrides::default(),
             epochs: 100,
@@ -196,12 +197,12 @@ impl Default for TrainOptions {
             self_distill_after: None,
             validation_enabled: true,
             select: SelectionMetric::Auto,
-            val_confidence: 0.25,
-            median_frames: 1,
-            hysteresis: 1.,
-            val_iou: 0.45,
-            max_detections: None,
-            trim_overlap: false,
+            val_confidence: validation.confidence,
+            median_frames: validation.median_frames,
+            hysteresis: validation.hysteresis,
+            val_iou: validation.iou,
+            max_detections: validation.max_detections,
+            trim_overlap: validation.trim_overlap,
             export_artifacts: true,
             checkpoint_interval: 10,
             patience: 0,
@@ -297,7 +298,7 @@ impl TrainOptions {
             "balance must be a fraction in [0,1]"
         );
         ensure!(
-            self.balance == 0. || matches!(task, ModelTask::Classify | ModelTask::Tag),
+            self.balance == 0. || task.is_clip_classifier(),
             "class balancing requires classification or tagging"
         );
         ensure!(
@@ -333,10 +334,7 @@ impl TrainOptions {
             "--val-iou requires a detection dataset"
         );
         ensure!(
-            matches!(
-                task,
-                ModelTask::Tag | ModelTask::Segment | ModelTask::Detect
-            ) || self.val_confidence == defaults.val_confidence,
+            task.supports_threshold_tuning() || self.val_confidence == defaults.val_confidence,
             "--val-confidence requires tagging, segmentation or detection"
         );
         ensure!(
@@ -365,8 +363,7 @@ impl TrainOptions {
                 "mixup"
             }
         );
-        crate::predictor::validate_median(task, self.median_frames)?;
-        crate::predictor::validate_hysteresis(task, self.hysteresis)?;
+        self.validation_options().check(task)?;
         if let Some(after) = self.self_distill_after {
             ensure!(
                 after > 0,
@@ -389,23 +386,6 @@ impl TrainOptions {
             self.background.is_none() || self.augment.noise_snr_db.is_some(),
             "background noise needs a configured SNR"
         );
-        ensure!(
-            self.max_detections != Some(0),
-            "max-detections must be positive"
-        );
-        ensure!(
-            self.max_detections.is_none() || task == ModelTask::Detect,
-            "max-detections requires a detection dataset"
-        );
-        ensure!(
-            !self.trim_overlap || task == ModelTask::Detect,
-            "trim-overlap requires a detection dataset"
-        );
-        crate::PredictOptions {
-            confidence: self.val_confidence,
-            iou: self.val_iou,
-        }
-        .validate()?;
         Ok(())
     }
 }

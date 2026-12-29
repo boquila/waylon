@@ -1,7 +1,9 @@
 //! Stitch overlapping frame predictions before applying class thresholds.
 //! At most one window needs to wait for the following window's start time.
 
-use super::{Predictor, ReadMode, Span, data_values, median::Median};
+use super::{
+    BatchPredictions, Predictor, ReadMode, Span, data_values, finish_batch, median::Median,
+};
 use crate::{Audio, AudioInfo, AudioSource, ModelTask, Prediction, Result, Segment, WindowOptions};
 use anyhow::{Context, ensure};
 use burn::tensor::TensorData;
@@ -124,7 +126,7 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
             );
         } else {
             ensure!(
-                matches!(predictor.task(), ModelTask::Classify | ModelTask::Tag),
+                predictor.task().is_clip_classifier(),
                 "model has no classification head"
             );
         }
@@ -256,20 +258,10 @@ impl Predictor {
             self.task() == ModelTask::Segment,
             "expected a time segmentation model"
         );
-        let options = WindowOptions {
-            batch: recordings.len().max(1),
-            ..Default::default()
-        };
-        Ok(self
-            .inference_batch(recordings, options)?
-            .into_iter()
-            .map(|prediction| {
-                let Prediction::Segments(segments) = prediction else {
-                    unreachable!("checked segmentation task")
-                };
-                segments
-            })
-            .collect())
+        self.typed_batch(recordings, |prediction| match prediction {
+            Prediction::Segments(segments) => segments,
+            _ => unreachable!("checked segmentation task"),
+        })
     }
 
     /// Decode a file and return the original mono audio alongside its segments.
@@ -287,7 +279,7 @@ impl Predictor {
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
         read_mode: ReadMode<'_, 'p>,
-    ) -> Result<Vec<Result<(Prediction, AudioInfo)>>> {
+    ) -> Result<BatchPredictions> {
         let mut tracks = Vec::new();
         let high = options.confidence.unwrap_or(self.options.confidence);
         tracks.resize_with(sources.len(), || Segments::new(high, options.hysteresis));
@@ -302,11 +294,9 @@ impl Predictor {
                 );
                 Ok(())
             })?;
-        Ok(info
-            .into_iter()
-            .zip(tracks)
-            .map(|(info, track)| info.map(|info| (Prediction::Segments(track.finish()), info)))
-            .collect())
+        finish_batch(info, tracks, |track, _| {
+            Ok(Prediction::Segments(track.finish()))
+        })
     }
 
     pub(crate) fn scores_with_info<'a>(

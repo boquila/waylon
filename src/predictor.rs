@@ -1,7 +1,6 @@
 use crate::{
-    Audio, AudioConfig, AudioInfo, AudioSource, Classification, Detection, Device, Embeddings,
-    Frontend, ModelId, ModelSpec, ModelTask, PatchEmbeddings, Prediction, Result, WindowEmbedding,
-    artifact,
+    Audio, AudioConfig, AudioInfo, AudioSource, Detection, Device, Embeddings, Frontend, ModelId,
+    ModelSpec, ModelTask, PatchEmbeddings, Prediction, Result, WindowEmbedding, artifact,
     features::{Framing, RollingFloor},
     models::{AudioNet, Output},
     postprocess::{self, Span},
@@ -94,6 +93,16 @@ pub struct WindowOptions {
     /// Include spatial features as well as a pooled embedding.
     pub patch_embeddings: bool,
 }
+impl WindowOptions {
+    fn output_task(self, trained: ModelTask) -> ModelTask {
+        if self.embeddings || self.patch_embeddings {
+            ModelTask::Embeddings
+        } else {
+            trained
+        }
+    }
+}
+
 impl Default for WindowOptions {
     fn default() -> Self {
         Self {
@@ -467,17 +476,10 @@ impl Predictor {
     /// ```
     pub fn at_best_f1(&self) -> Result<(Self, WindowOptions)> {
         let settings = self.spec.best_f1_settings()?;
-        let predictor = self.with_thresholds(PredictOptions {
-            confidence: settings.confidence,
-            iou: settings.iou,
-        })?;
+        let predictor = self.with_thresholds(settings.thresholds())?;
         let windows = WindowOptions {
             aggregate: self.task() == ModelTask::Tag,
-            median_frames: settings.median_frames,
-            hysteresis: settings.hysteresis,
-            trim_overlap: settings.trim_overlap,
-            max_detections: settings.max_detections,
-            ..Default::default()
+            ..settings.postprocessing()
         };
         Ok((predictor, windows))
     }
@@ -669,145 +671,56 @@ impl Predictor {
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
         read_mode: ReadMode<'_, 'p>,
-    ) -> Result<Vec<Result<(Prediction, AudioInfo)>>> {
-        let mut recordings = Vec::new();
-        recordings.resize_with(sources.len(), RecordingOutput::default);
-        let mode = if options.embeddings || options.patch_embeddings {
-            ModelTask::Embeddings
-        } else {
-            self.task()
-        };
+    ) -> Result<BatchPredictions> {
+        let task = options.output_task(self.task());
         ensure!(
-            !options.aggregate || matches!(mode, ModelTask::Classify | ModelTask::Tag),
+            !options.aggregate || task.is_clip_classifier(),
             "aggregation requires classification or tagging scores"
         );
         ensure!(
-            options.confidence.is_none() || mode != ModelTask::Embeddings,
+            options.confidence.is_none() || task != ModelTask::Embeddings,
             "embeddings have no confidence scores"
         );
-        if mode == ModelTask::Segment {
-            return self.infer_segments(sources, options, read_mode);
-        }
-        let info = self.visit_sources(sources, options, read_mode, |batch, tensor| {
-            match mode {
-                ModelTask::Segment => unreachable!("time segments use frame scores"),
-                ModelTask::Classify | ModelTask::Tag => {
-                    let scores = data_values(self.forward_data(tensor, mode)?)?;
-                    for (span, row) in batch
-                        .iter()
-                        .zip(scores.chunks_exact(self.class_names().len()))
-                    {
-                        let output = &mut recordings[span.recording];
-                        if options.aggregate {
-                            output.scores.add(mode, span.start, span.end, row, None);
-                        } else {
-                            self.rank(&mut output.classes, row, options, span.start, span.end);
-                        }
-                    }
-                }
-                ModelTask::Detect => {
-                    let raw = self.forward_data(tensor, mode)?;
+        match task {
+            ModelTask::Classify | ModelTask::Tag => self.infer_labels(sources, options, read_mode),
+            ModelTask::Segment => self.infer_segments(sources, options, read_mode),
+            ModelTask::Embeddings => {
+                let mut windows = vec![Vec::new(); sources.len()];
+                let info =
+                    self.visit_embedding_sources(sources, options, read_mode, |id, window| {
+                        windows[id].push(window);
+                        Ok(())
+                    })?;
+                finish_batch(info, windows, |windows, _| {
+                    Ok(Prediction::Embeddings(Embeddings::from_windows(windows)))
+                })
+            }
+            ModelTask::Detect => {
+                let mut events = vec![Vec::new(); sources.len()];
+                let threshold = options.confidence.unwrap_or(self.options.confidence);
+                let info = self.visit_sources(sources, options, read_mode, |batch, tensor| {
+                    let raw = self.forward_data(tensor, task)?;
                     let [_, c, h, w]: [usize; 4] = raw.shape().as_slice().try_into()?;
                     let data = data_values(raw)?;
                     for (span, map) in batch.iter().zip(data.chunks_exact(c * h * w)) {
-                        let decoded = postprocess::decode_window(
+                        events[span.recording].extend(postprocess::decode_window(
                             map,
                             [h, w],
                             &self.spec,
-                            options.confidence.unwrap_or(self.options.confidence),
+                            threshold,
                             self.report_classes.as_deref(),
                             Some(*span),
-                        );
-                        recordings[span.recording].events.extend(decoded);
+                        ));
                     }
-                }
-                ModelTask::Embeddings => {
-                    self.embedding_batch(batch, tensor, options.patch_embeddings, |id, window| {
-                        recordings[id].embeddings.push(window);
-                        Ok(())
-                    })?;
-                }
-            }
-            Ok(())
-        })?;
-        let mut results = Vec::with_capacity(recordings.len());
-        for (mut recording, info) in recordings.into_iter().zip(info) {
-            if options.aggregate
-                && let Ok(info) = &info
-            {
-                let scores = std::mem::take(&mut recording.scores).finish()?;
-                self.rank(
-                    &mut recording.classes,
-                    &scores,
-                    options,
-                    0.,
-                    info.duration() as f32,
-                );
-            }
-            results.push(
-                info.map(|info| (self.finish(recording, mode, options.max_detections), info)),
-            );
-        }
-        Ok(results)
-    }
-
-    fn rank(
-        &self,
-        out: &mut Vec<Classification>,
-        row: &[f32],
-        options: WindowOptions,
-        start: f32,
-        end: f32,
-    ) {
-        let tagging = self.task() == ModelTask::Tag;
-        let limit = options
-            .top_k
-            .unwrap_or(if tagging { usize::MAX } else { 5 });
-        let threshold =
-            options
-                .confidence
-                .unwrap_or(if tagging { self.options.confidence } else { 0. });
-        for class_id in postprocess::ranked(row, limit, threshold, self.report_classes.as_deref()) {
-            out.push(Classification {
-                class_id,
-                class_name: self.class_names()[class_id].clone(),
-                confidence: row[class_id],
-                start_time: start,
-                end_time: end,
-            });
-        }
-    }
-
-    fn finish(
-        &self,
-        recording: RecordingOutput,
-        mode: ModelTask,
-        max_detections: Option<usize>,
-    ) -> Prediction {
-        match mode {
-            ModelTask::Segment => unreachable!("time segments use frame scores"),
-            ModelTask::Classify => Prediction::Classifications(recording.classes),
-            ModelTask::Tag => Prediction::Tags(recording.classes),
-            ModelTask::Detect => Prediction::Detections(postprocess::nms(
-                recording.events,
-                self.options.iou,
-                self.spec.audio.window_size,
-                max_detections,
-            )),
-            ModelTask::Embeddings => {
-                let embeddings = recording.embeddings;
-                let mut mean = vec![0.0; self.model_id().embedding_dim()];
-                for window in &embeddings {
-                    for (a, b) in mean.iter_mut().zip(&window.embedding) {
-                        *a += b;
-                    }
-                }
-                for x in &mut mean {
-                    *x /= embeddings.len() as f32;
-                }
-                Prediction::Embeddings(Embeddings {
-                    audio_embedding: mean,
-                    windows: embeddings,
+                    Ok(())
+                })?;
+                finish_batch(info, events, |events, _| {
+                    Ok(Prediction::Detections(postprocess::nms(
+                        events,
+                        self.options.iou,
+                        self.spec.audio.window_size,
+                        options.max_detections,
+                    )))
                 })
             }
         }
@@ -1072,6 +985,17 @@ impl Predictor {
             recordings.is_empty() || self.task() == ModelTask::Detect,
             "expected an event detector"
         );
+        self.typed_batch(recordings, |prediction| match prediction {
+            Prediction::Detections(events) => events,
+            _ => unreachable!("checked detector task"),
+        })
+    }
+
+    fn typed_batch<T>(
+        &self,
+        recordings: &[Audio],
+        unpack: impl Fn(Prediction) -> Vec<T>,
+    ) -> Result<Vec<Vec<T>>> {
         let options = WindowOptions {
             batch: recordings.len().max(1),
             ..Default::default()
@@ -1079,12 +1003,7 @@ impl Predictor {
         Ok(self
             .inference_batch(recordings, options)?
             .into_iter()
-            .map(|prediction| {
-                let Prediction::Detections(events) = prediction else {
-                    unreachable!()
-                };
-                events
-            })
+            .map(unpack)
             .collect())
     }
 
@@ -1095,11 +1014,7 @@ impl Predictor {
     }
 
     pub(crate) fn window_stride(&self, options: WindowOptions) -> Result<usize> {
-        let task = if options.embeddings || options.patch_embeddings {
-            ModelTask::Embeddings
-        } else {
-            self.task()
-        };
+        let task = options.output_task(self.task());
         validate_median(task, options.median_frames)?;
         validate_hysteresis(task, options.hysteresis)?;
         ensure!(
@@ -1113,10 +1028,7 @@ impl Predictor {
             "batch size, top-k and max-detections must be positive"
         );
         ensure!(
-            !options.trim_overlap
-                || (self.task() == ModelTask::Detect
-                    && !options.embeddings
-                    && !options.patch_embeddings),
+            !options.trim_overlap || task == ModelTask::Detect,
             "--trim-overlap requires detection output"
         );
         let cfg = self.audio_config();
@@ -1227,12 +1139,24 @@ impl Predictor {
     }
 }
 
-#[derive(Default)]
-struct RecordingOutput {
-    scores: RecordingScores,
-    classes: Vec<Classification>,
-    events: Vec<Detection>,
-    embeddings: Vec<WindowEmbedding>,
+type BatchPredictions = Vec<Result<(Prediction, AudioInfo)>>;
+
+// Only finalize successful recordings. A late decoder error can leave
+// partial windows in a row, but they must never escape as a prediction.
+fn finish_batch<T>(
+    info: Vec<Result<AudioInfo>>,
+    rows: Vec<T>,
+    finish: impl Fn(T, AudioInfo) -> Result<Prediction>,
+) -> Result<BatchPredictions> {
+    debug_assert_eq!(info.len(), rows.len());
+    let mut predictions = Vec::with_capacity(rows.len());
+    for (info, row) in info.into_iter().zip(rows) {
+        predictions.push(match info {
+            Ok(info) => Ok((finish(row, info)?, info)),
+            Err(error) => Err(error),
+        });
+    }
+    Ok(predictions)
 }
 
 pub(crate) fn forward_activated(net: &AudioNet, input: Tensor<4>, task: ModelTask) -> Output {
@@ -1301,7 +1225,7 @@ mod tests {
                 .is_err()
         );
         let collect = |options| -> Result<_> {
-            let mut rows = std::array::from_fn::<_, 3, _>(|_| RecordingOutput::default());
+            let mut rows = std::array::from_fn::<_, 3, _>(|_| Vec::new());
             // End exactly on a single window, on two windows, and one sample later.
             let input = [source(16_000), source(24_000), source(24_001)];
             predictor.visit(input.into_iter(), options, |spans, _| {
@@ -1322,11 +1246,11 @@ mod tests {
                         hit(3, 0.875, 1.),
                     ];
                     hits.retain_mut(|hit| span.place(hit));
-                    rows[span.recording].events.extend(hits);
+                    rows[span.recording].extend(hits);
                 }
                 Ok(())
             })?;
-            Ok(rows.map(|r| r.events.into_iter().map(|d| d.class_id).collect::<Vec<_>>()))
+            Ok(rows.map(|r| r.into_iter().map(|d| d.class_id).collect::<Vec<_>>()))
         };
         let trimmed = collect(options)?;
         assert_eq!(trimmed[0], [0, 1, 2, 3]);

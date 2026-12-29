@@ -95,6 +95,24 @@ pub struct Embeddings {
     pub windows: Vec<WindowEmbedding>,
 }
 
+impl Embeddings {
+    pub(crate) fn from_windows(windows: Vec<WindowEmbedding>) -> Self {
+        let mut mean = vec![0.; windows.first().map_or(0, |w| w.embedding.len())];
+        for window in &windows {
+            for (sum, &value) in mean.iter_mut().zip(&window.embedding) {
+                *sum += value;
+            }
+        }
+        for value in &mut mean {
+            *value /= windows.len() as f32;
+        }
+        Self {
+            audio_embedding: mean,
+            windows,
+        }
+    }
+}
+
 /// Typed predictions selected from the task stored in the model.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

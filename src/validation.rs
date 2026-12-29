@@ -83,30 +83,45 @@ pub struct ValidationOptions {
 
 impl Default for ValidationOptions {
     fn default() -> Self {
-        let options = PredictOptions::default();
+        let thresholds = PredictOptions::default();
+        let windows = WindowOptions::default();
         Self {
-            batch: 1,
-            stride: None,
-            confidence: options.confidence,
-            median_frames: 1,
-            hysteresis: 1.,
-            iou: options.iou,
-            max_detections: None,
-            rolling_floor: false,
-            trim_overlap: false,
+            batch: windows.batch,
+            stride: windows.stride,
+            confidence: thresholds.confidence,
+            median_frames: windows.median_frames,
+            hysteresis: windows.hysteresis,
+            iou: thresholds.iou,
+            max_detections: windows.max_detections,
+            rolling_floor: windows.rolling_floor,
+            trim_overlap: windows.trim_overlap,
             split: Split::Val,
         }
     }
 }
 
 impl ValidationOptions {
-    pub(crate) fn check(&self, task: ModelTask) -> Result<()> {
-        ensure!(self.batch > 0, "validation batch size must be positive");
+    pub(crate) fn thresholds(self) -> PredictOptions {
         PredictOptions {
             confidence: self.confidence,
             iou: self.iou,
         }
-        .validate()?;
+    }
+
+    /// The saved operating point is independent of validation batch size and input stride.
+    pub(crate) fn postprocessing(self) -> WindowOptions {
+        WindowOptions {
+            max_detections: self.max_detections,
+            median_frames: self.median_frames,
+            hysteresis: self.hysteresis,
+            trim_overlap: self.trim_overlap,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn check(&self, task: ModelTask) -> Result<()> {
+        ensure!(self.batch > 0, "validation batch size must be positive");
+        self.thresholds().validate()?;
         crate::predictor::validate_median(task, self.median_frames)?;
         crate::predictor::validate_hysteresis(task, self.hysteresis)?;
         ensure!(
@@ -176,12 +191,8 @@ pub(crate) fn validate_by(
     let windows = WindowOptions {
         batch: options.batch,
         stride: options.stride,
-        max_detections: options.max_detections,
-        median_frames: options.median_frames,
-        hysteresis: options.hysteresis,
         rolling_floor: options.rolling_floor,
-        trim_overlap: options.trim_overlap,
-        ..Default::default()
+        ..options.postprocessing()
     };
 
     // AP and the suggested operating point need the complete ranking. Only
@@ -210,9 +221,9 @@ pub(crate) fn validate_by(
         match task {
             ModelTask::Classify | ModelTask::Tag => {
                 let subset = (task == ModelTask::Tag).then_some(model_ids.as_slice());
-                let mut pooled = vec![RecordingScores::default(); group.len()];
+                let mut pooled = vec![RecordingScores::new(task)?; group.len()];
                 scores(group, windows, &mut |i, start, end, row| {
-                    pooled[i].add(task, start, end, row, subset);
+                    pooled[i].add(start, end, row, subset);
                     Ok(())
                 })?;
                 for (recording, summary) in group.iter().zip(pooled) {
