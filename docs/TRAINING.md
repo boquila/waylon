@@ -57,6 +57,10 @@ waylon train --architecture efficientnet-b3 --data sounds --self-distill-after 2
 - `distill` synthesizes spectrograms without a dataset. Check accuracy on real audio.
 - [Perch 2.0](https://arxiv.org/html/2508.04665v1#S2) learns classes and recording identity from mixtures. After epoch 20, prototypes teach a linear classifier. Export keeps the encoder and prototypes.
 
+## Field recordings
+
+[Train on Powdermill](../tools/powdermill/README.md) to tag, detect or time bird calls.
+
 ## Spoken digits
 
 ```console

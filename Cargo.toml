@@ -7,7 +7,7 @@ repository = "https://github.com/boquila/waylon"
 license = "AGPL-3.0-only"
 keywords = ["audio", "burn", "inference", "training", "spectrogram"]
 categories = ["multimedia::audio", "science"]
-include = ["/src/**", "/tests/**", "/examples/**", "/docs/**", "/tools/**/*.py", "/tools/**/*.md", "/README.md", "/AGENTS.md", "/LICENSE", "/Burn.toml", "/Cargo.toml", "/Cargo.lock"]
+include = ["/src/**", "/tests/**", "/examples/**", "/docs/**", "/tools/**/*.py", "/tools/**/*.yaml", "/tools/**/*.md", "/README.md", "/AGENTS.md", "/LICENSE", "/Burn.toml", "/Cargo.toml", "/Cargo.lock"]
 
 [features]
 default = ["training", "onnx"]
