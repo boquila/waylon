@@ -3,6 +3,13 @@
 Use stable Rust from the crate root. CPU is the default.
 For benchmarks, read `.waylon-local/HANDOFF.md` if present.
 
+## Pull requests
+
+- Start a topic branch from up-to-date `main`. Run the local checks below, commit the work, push the branch and open a PR against `main`.
+- Watch CI through completion. Investigate failures and push fixes to the same branch.
+- Once CI passes, have fresh agents who did not implement the changes review the full PR diff against its base.
+- Verify findings and fix confirmed issues. Repeat CI and fresh review after each update. Report the PR link, checks and any remaining risks.
+
 ## Disk use
 
 - Never put important files in `target/`. Keep runs in `runs/` and essential private files in `.waylon-local/`.
