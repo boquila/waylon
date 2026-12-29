@@ -12,6 +12,7 @@ use std::{
 struct Config {
     architecture: Option<ModelId>,
     model: Option<PathBuf>,
+    pretrained: Option<ModelId>,
     data: PathBuf,
     #[serde(default)]
     training: TrainOptions,
@@ -23,7 +24,8 @@ struct Config {
 impl TrainingRequest {
     /// Start a fresh run from YAML, JSON or a previous run's `args.yaml`.
     /// Paths are relative to the config file. Use [`Self::resume`] to retain
-    /// the optimizer and progress.
+    /// the optimizer and progress. Swap `architecture` for `pretrained` to
+    /// start from a downloadable preset or `model` for a local Burnpack.
     ///
     /// ```yaml
     /// architecture: resnet
@@ -44,10 +46,11 @@ impl TrainingRequest {
         };
         let config =
             load().with_context(|| format!("reading training config {}", path.display()))?;
-        let init = match (config.architecture, config.model) {
-            (Some(id), None) => TrainingInitialization::Scratch(id),
-            (None, Some(model)) => TrainingInitialization::Pretrained(base.join(model)),
-            _ => bail!("training config needs exactly one of architecture or model"),
+        let init = match (config.architecture, config.model, config.pretrained) {
+            (Some(id), None, None) => TrainingInitialization::Scratch(id),
+            (None, Some(model), None) => TrainingInitialization::Pretrained(base.join(model)),
+            (None, None, Some(id)) => TrainingInitialization::Preset(id),
+            _ => bail!("training config needs exactly one of architecture, model or pretrained"),
         };
         let mut request = Self::new(init, base.join(config.data));
         request.options = config.training;

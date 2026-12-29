@@ -38,7 +38,20 @@ use std::path::PathBuf;
 pub enum TrainingInitialization {
     Scratch(ModelId),
     Pretrained(PathBuf),
+    /// Download the default weights when training starts, then reuse the local artifact.
+    Preset(ModelId),
     Resume(PathBuf),
+}
+
+impl TrainingInitialization {
+    /// Resolve a warm start to a Burnpack path, downloading a preset if necessary.
+    pub fn pretrained_path(&self) -> Result<PathBuf> {
+        match self {
+            Self::Pretrained(path) => Ok(path.clone()),
+            Self::Preset(id) => id.pretrained_weights(),
+            _ => anyhow::bail!("only a warm start has a pretrained model"),
+        }
+    }
 }
 
 /// Freezing disables both gradients and training behavior in the backbone,

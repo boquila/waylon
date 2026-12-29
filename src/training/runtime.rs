@@ -257,6 +257,7 @@ fn initialize(
             "classification requires at least two classes. Use tag for a single sound vs background"
         );
     }
+    let mut pretrained = None;
     let (mut spec, source) = match &request.initialization {
         TrainingInitialization::Scratch(id) => {
             ensure!(
@@ -276,8 +277,15 @@ fn initialize(
             }
             (spec, None)
         }
-        TrainingInitialization::Pretrained(path) => {
-            let (old, net) = artifact::load(path, device)?;
+        TrainingInitialization::Pretrained(_) | TrainingInitialization::Preset(_) => {
+            if matches!(request.initialization, TrainingInitialization::Preset(_)) {
+                notify(TrainingEvent::Notice {
+                    message: "Loading pretrained weights (downloaded on first use)…",
+                })?;
+            }
+            let path = request.initialization.pretrained_path()?;
+            let (old, net) = artifact::load(&path, device)?;
+            pretrained = Some(fs::canonicalize(path)?);
             if dataset.audio.as_ref().is_some_and(|cfg| cfg != &old.audio) {
                 notify(TrainingEvent::Notice {
                     message: "Using the pretrained model's audio configuration in place of the dataset settings.",
@@ -335,10 +343,7 @@ fn initialize(
     let probe = request.dry_run || benchmark;
     let state = State {
         source_classes: dataset.train.len(),
-        pretrained: match &request.initialization {
-            TrainingInitialization::Pretrained(path) => Some(fs::canonicalize(path)?),
-            _ => None,
-        },
+        pretrained,
         spec,
         dataset_fingerprint: if probe {
             String::new()

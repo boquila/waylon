@@ -555,6 +555,31 @@ fn last_and_best_have_independent_payloads() -> Result<()> {
 }
 
 #[test]
+fn config_defers_pretrained_download_until_the_dataset_is_ready() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let config = dir.path().join("model.yaml");
+    fs::write(&config, "pretrained: efficientnet-dual\ndata: missing\n")?;
+    let request = TrainingRequest::from_config(&config)?;
+    assert!(matches!(
+        request.initialization,
+        TrainingInitialization::Preset(ModelId::EfficientNetDual)
+    ));
+    let cache = dir.path().join("cache");
+    for extra in [&[][..], &["--batch", "-1"][..]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .args(["train", "--config"])
+            .arg(&config)
+            .args(extra)
+            .env("WAYLON_CACHE", &cache)
+            .env("WAYLON_PYTHON", "absent")
+            .output()?;
+        assert_eq!(output.status.code(), Some(1));
+        assert!(!cache.exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn dry_run_reports_loss_and_invalid_config_never_starts_training() -> Result<()> {
     let p = Project::demo("tag");
     let output = p.run(&[
@@ -575,6 +600,7 @@ fn dry_run_reports_loss_and_invalid_config_never_starts_training() -> Result<()>
             "unknown field",
         ),
         ("model: bad.bpk\narchitecture: tiny-cnn", "exactly one"),
+        ("pretrained: mobilenet-v1\nmodel: bad.bpk", "exactly one"),
         ("task: detect", "unknown field"),
     ] {
         fs::write(p.path().join("bad.yaml"), format!("data: demo\n{fields}\n"))?;

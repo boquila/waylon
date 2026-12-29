@@ -145,6 +145,7 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
     } else {
         dataset.task
     };
+    let mut initialization = request.initialization.clone();
     let (id, config) = match &request.initialization {
         TrainingInitialization::Scratch(id) => {
             let teacher = request
@@ -159,18 +160,17 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
                 .or_else(|| teacher.as_ref().map(|t| &t.audio));
             (*id, id.training_audio(preferred))
         }
-        TrainingInitialization::Pretrained(path) => {
-            let spec = ModelSpec::from_burnpack(path)?;
+        TrainingInitialization::Pretrained(_) | TrainingInitialization::Preset(_) => {
+            let path = request.initialization.pretrained_path()?;
+            let spec = ModelSpec::from_burnpack(&path)?;
+            initialization = TrainingInitialization::Pretrained(path);
             (spec.architecture, spec.audio)
         }
         TrainingInitialization::Resume(_) => bail!("resume retains the saved batch size"),
     };
     let config = request.options.audio.resolve(
         &config,
-        matches!(
-            request.initialization,
-            TrainingInitialization::Pretrained(_)
-        ),
+        matches!(initialization, TrainingInitialization::Pretrained(_)),
     )?;
     // Validate with the smallest possible probe, since --batch -1 replaces
     // any batch size from a config. Pairing examples does not multiply views.
@@ -200,7 +200,7 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
         cap = cap.min(dataset.train.len());
     }
     let mut probe = Probe {
-        initialization: request.initialization.clone(),
+        initialization,
         data,
         options,
         device,
