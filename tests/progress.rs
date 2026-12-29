@@ -107,9 +107,7 @@ fn augmentation_overrides_only_replace_the_settings_given() -> Result<()> {
     assert_eq!(settings.noise_snr_db, None);
     assert_eq!(settings.gain_db, 7.);
     fs::write(&changes, "speeed: 0.3\n")?;
-    let result = p.invoke(&command);
-    assert!(!result.status.success());
-    assert!(String::from_utf8_lossy(&result.stderr).contains("speeed"));
+    p.reject(&command, "speeed");
     Ok(())
 }
 
@@ -159,9 +157,10 @@ fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
     );
     let transfer = ["train", "--model", artifact, "--data", "demo", "--dry-run"];
     p.run(&[&transfer[..], &["--stride", "0.2"]].concat());
-    let err = p.invoke(&[&transfer[..], &["--n-bins", "32"]].concat());
-    assert!(!err.status.success());
-    assert!(String::from_utf8_lossy(&err.stderr).contains("original audio settings"));
+    p.reject(
+        &[&transfer[..], &["--n-bins", "32"]].concat(),
+        "original audio settings",
+    );
     let err = p.invoke(&[
         "train",
         "--resume",
@@ -191,16 +190,7 @@ fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
 #[test]
 fn resuming_with_a_destination_preserves_the_original_and_earlier_best() -> Result<()> {
     let p = Project::demo("classify");
-    p.run(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--epochs",
-        "1",
-        "--ema",
-    ]);
+    p.train("tiny-cnn", "demo", &["--epochs", "1", "--ema"]);
     let original = p.path().join("runs/train");
     let last = "runs/train/checkpoints/last";
     // Keep an unbeatable first epoch so that the retained best predates last.
@@ -273,17 +263,7 @@ fn resuming_with_a_destination_preserves_the_original_and_earlier_best() -> Resu
 #[test]
 fn legacy_embedding_resume_starts_a_comparable_retrieval_history() -> Result<()> {
     let p = Project::demo("embeddings");
-    p.run(&[
-        "pretrain",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--epochs",
-        "1",
-        "--batch",
-        "3",
-    ]);
+    p.pretrain("tiny-cnn", "demo", &["--epochs", "1", "--batch", "3"]);
     let last = "runs/train/checkpoints/last";
     let path = p.path().join(last).join("manifest.json");
     let mut previous: Value = serde_json::from_slice(&fs::read(&path)?)?;
@@ -312,19 +292,11 @@ fn validation_ties_do_not_reset_patience_across_resume() -> Result<()> {
     for path in waylon::recording_paths(val.join("low"))? {
         fs::copy(&path, val.join("high").join(path.file_name().unwrap()))?;
     }
-    p.run(&[
-        "train",
-        "--architecture",
+    p.train(
         "tiny-cnn",
-        "--data",
         "demo",
-        "--no-augment",
-        "--epochs",
-        "2",
-        "--patience",
-        "3",
-        "--json",
-    ]);
+        &["--no-augment", "--epochs", "2", "--patience", "3", "--json"],
+    );
     let events = records(&p.run(&[
         "train",
         "--resume",
@@ -434,16 +406,7 @@ fn config_replay_and_machine_output_are_reproducible() -> Result<()> {
 #[test]
 fn cached_frozen_training_matches_online_training_and_replays_its_source() -> Result<()> {
     let p = Project::demo("classify");
-    let source = p.run(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--epochs",
-        "1",
-        "--quiet",
-    ]);
+    let source = p.train("tiny-cnn", "demo", &["--epochs", "1", "--quiet"]);
     for (name, budget) in [("cached", "1"), ("direct", "0")] {
         let output = p.invoke(&[
             "train",
@@ -525,16 +488,7 @@ fn cached_frozen_training_matches_online_training_and_replays_its_source() -> Re
 #[test]
 fn last_and_best_have_independent_payloads() -> Result<()> {
     let p = Project::demo("classify");
-    p.run(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--epochs",
-        "1",
-        "--ema",
-    ]);
+    p.train("tiny-cnn", "demo", &["--epochs", "1", "--ema"]);
     let run = p.path().join("runs/train");
     for (last, best) in [
         ("exports/last.bpk", "exports/best.bpk"),
@@ -572,9 +526,8 @@ fn pretrained_download_waits_for_local_inputs() -> Result<()> {
         (&preset, ["--background", "missing.wav"]),
     ] {
         for extra in [&[][..], &["--batch", "-1"][..]] {
-            let output = std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
-                .current_dir(dir.path())
-                .arg("train")
+            let output = dir
+                .command(&["train"])
                 .args(source)
                 .args(args)
                 .args(extra)
@@ -591,15 +544,7 @@ fn pretrained_download_waits_for_local_inputs() -> Result<()> {
 #[test]
 fn dry_run_reports_loss_and_invalid_config_never_starts_training() -> Result<()> {
     let p = Project::demo("tag");
-    let output = p.run(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--dry-run",
-        "--json",
-    ]);
+    let output = p.train("tiny-cnn", "demo", &["--dry-run", "--json"]);
     let events = records(&output);
     assert_eq!(events.last().unwrap()["event"], "dry_run");
     assert!(events.last().unwrap()["loss"].as_f64().unwrap().is_finite());
@@ -613,10 +558,7 @@ fn dry_run_reports_loss_and_invalid_config_never_starts_training() -> Result<()>
         ("task: detect", "unknown field"),
     ] {
         fs::write(p.path().join("bad.yaml"), format!("data: demo\n{fields}\n"))?;
-        let output = p.invoke(&["train", "--config", "bad.yaml"]);
-        assert!(!output.status.success());
-        let error = String::from_utf8_lossy(&output.stderr);
-        assert!(error.contains(message), "{error}");
+        p.reject(&["train", "--config", "bad.yaml"], message);
     }
     assert!(!p.path().join("runs").exists());
     Ok(())

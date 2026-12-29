@@ -96,7 +96,7 @@ impl Detect {
 
 /// The two small variants have one repeat per C3k2 / C2PSA stage.
 #[derive(Module, Debug)]
-pub(crate) struct Yolo11 {
+pub struct Yolo11 {
     // A constant device tensor, outside checkpoint parameters. Upload once
     // so the forward pass can be captured without any host reads or writes.
     colors: Tensor<2>,

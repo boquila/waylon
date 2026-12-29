@@ -14,7 +14,7 @@ use waylon::{
 
 mod output;
 mod windows;
-use output::{Console, Destination, JsonOutput, Source};
+use output::{Console, Destination, Output, Source};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, clap::ValueEnum)]
 enum Format {
@@ -153,7 +153,7 @@ struct FileOptions {
 }
 
 impl FileOptions {
-    fn csv(self, writer: &mut dyn Write) -> PredictionCsv<&mut dyn Write> {
+    fn csv<W: Write>(self, writer: W) -> PredictionCsv<W> {
         PredictionCsv::new(writer)
             .recording_labels(self.aggregate)
             .include_empty(self.include_empty)
@@ -328,22 +328,17 @@ impl PredictArgs {
         } else {
             Console::Text
         };
-        let mut json = JsonOutput::new(collection, console, destination)?;
-        if self.scores {
-            windows::scores(&predictor, windows, &jobs, self.skip_errors, &mut json)?;
-            return json.finish();
-        }
-        if task == ModelTask::Embeddings {
-            windows::embeddings(&predictor, windows, &jobs, self.skip_errors, &mut json)?;
-            return json.finish();
-        }
         let files = FileOptions {
             format,
             aggregate: windows.aggregate,
             include_empty: self.files.include_empty,
         };
-        let mut run = |writer: Option<&mut dyn Write>| -> Result<()> {
-            let mut table = writer.map(|w| files.csv(w));
+        let mut output = Output::new(collection, console, destination, files)?;
+        if self.scores {
+            windows::scores(&predictor, windows, &jobs, self.skip_errors, &mut output)?;
+        } else if task == ModelTask::Embeddings {
+            windows::embeddings(&predictor, windows, &jobs, self.skip_errors, &mut output)?;
+        } else {
             visit_predictions(
                 &jobs,
                 windows.batch,
@@ -359,36 +354,10 @@ impl PredictArgs {
                             .collect())
                     }
                 },
-                |job, (prediction, info)| {
-                    if let Some(table) = &mut table {
-                        table.write(std::path::absolute(&job.path)?, &prediction)?;
-                    }
-                    job.save_files(&prediction, info, files)?;
-                    let open = json.write(
-                        &job.path,
-                        |out| {
-                            if collection {
-                                serde_json::to_writer(out, &Payload(&prediction))?;
-                            } else {
-                                serde_json::to_writer_pretty(out, &Payload(&prediction))?;
-                            }
-                            Ok(())
-                        },
-                        |out| show(out, &job.path, &prediction),
-                    )?;
-                    Ok(open || table.is_some())
-                },
+                |job, (prediction, info)| output.prediction(job, &prediction, info),
             )?;
-            if let Some(table) = table {
-                table.finish()?;
-            }
-            Ok(())
-        };
-        match destination {
-            Destination::CsvReport(path) => save(path, |writer| run(Some(writer))),
-            _ => run(None),
-        }?;
-        json.finish()
+        }
+        output.finish()
     }
 }
 

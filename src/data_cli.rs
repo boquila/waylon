@@ -28,7 +28,7 @@ struct Source {
     path: Option<PathBuf>,
 }
 
-#[derive(Debug, Args, Default)]
+#[derive(Debug, Args, Default, PartialEq, Eq)]
 struct Inspection {
     /// Override the inferred task for a standalone CSV or TSV.
     #[arg(long, value_enum, help_heading = "Inspection options")]
@@ -74,21 +74,8 @@ enum DataCommand {
         /// New directory for split CSVs and data.yaml.
         #[arg(long)]
         out_dir: PathBuf,
-        /// Fraction of training recordings to reserve for validation.
-        #[arg(long, default_value_t = 0.2)]
-        val: f64,
-        /// Fraction of training recordings to reserve for testing.
-        #[arg(long, default_value_t = 0.0)]
-        test: f64,
-        /// Seed for shuffling groups with equal priority.
-        #[arg(long, default_value_t = 0)]
-        seed: u64,
-        /// Copy the audio files. By default the CSVs reference the originals.
-        #[arg(long)]
-        copy: bool,
-        /// Preview the resulting split sizes without writing any files.
-        #[arg(long)]
-        dry_run: bool,
+        #[command(flatten)]
+        options: dataset::SplitOptions,
     },
     /// Resample every recording to mono WAV while keeping labels and splits.
     #[command(after_help = "Example:
@@ -155,12 +142,7 @@ pub fn run(args: DataArgs) -> Result<()> {
     });
     let base = args.inspection;
     ensure!(
-        matches!(command, DataCommand::Inspect { .. })
-            || (base.task.is_none()
-                && !base.verify_audio
-                && !base.check_duplicates
-                && !base.check
-                && base.workers.is_none()),
+        matches!(command, DataCommand::Inspect { .. }) || base == Inspection::default(),
         "use inspection options with waylon data inspect"
     );
     match command {
@@ -181,11 +163,7 @@ pub fn run(args: DataArgs) -> Result<()> {
                         .unwrap_or_else(dataset::default_workers),
                 },
             )?;
-            if args.json {
-                crate::print_pretty_json(&report)?;
-            } else {
-                crate::stdout(|out| write!(out, "{}", report.text()))?;
-            }
+            crate::print_report(args.json, &report, |out| write!(out, "{}", report.text()))?;
             ensure!(
                 !(base.check || inspection.check) || report.issues.is_empty(),
                 "dataset check failed"
@@ -213,35 +191,20 @@ pub fn run(args: DataArgs) -> Result<()> {
         DataCommand::Split {
             source,
             out_dir,
-            val,
-            test,
-            seed,
-            copy,
-            dry_run,
+            options,
         } => {
-            let options = dataset::SplitOptions {
-                val,
-                test,
-                seed,
-                copy,
-                dry_run,
-            };
             let report = dataset::split(path(source)?, out_dir, options)?;
-            if args.json {
-                crate::print_pretty_json(&report)?;
-            } else {
-                crate::stdout(|out| {
-                    writeln!(
-                        out,
-                        "{} {} training, {} validation and {} test recordings",
-                        if dry_run { "Preview" } else { "Split" },
-                        report.train,
-                        report.val,
-                        report.test,
-                    )?;
-                    writeln!(out, "{}", report.manifest.display())
-                })?;
-            }
+            crate::print_report(args.json, &report, |out| {
+                writeln!(
+                    out,
+                    "{} {} training, {} validation and {} test recordings",
+                    if report.dry_run { "Preview" } else { "Split" },
+                    report.train,
+                    report.val,
+                    report.test,
+                )?;
+                writeln!(out, "{}", report.manifest.display())
+            })?;
         }
         DataCommand::Resample {
             source,
@@ -250,41 +213,37 @@ pub fn run(args: DataArgs) -> Result<()> {
             dry_run,
         } => {
             let report = dataset::resample(path(source)?, out_dir, sample_rate, dry_run)?;
-            if args.json {
-                crate::print_pretty_json(&report)?;
-            } else {
-                crate::stdout(|out| {
+            crate::print_report(args.json, &report, |out| {
+                writeln!(
+                    out,
+                    "{} {} recordings at {sample_rate} Hz, mono WAV",
+                    if dry_run { "Preview" } else { "Resampled" },
+                    report.recordings,
+                )?;
+                if report.downsampled > 0 {
                     writeln!(
                         out,
-                        "{} {} recordings at {sample_rate} Hz, mono WAV",
-                        if dry_run { "Preview" } else { "Resampled" },
-                        report.recordings,
+                        "{} recordings lose frequencies above {} Hz",
+                        report.downsampled, report.nyquist_hz
                     )?;
-                    if report.downsampled > 0 {
-                        writeln!(
-                            out,
-                            "{} recordings lose frequencies above {} Hz",
-                            report.downsampled, report.nyquist_hz
-                        )?;
-                    }
-                    if let Some(rate) = report
-                        .frontend_sample_rate
-                        .filter(|&rate| rate != sample_rate)
-                    {
-                        writeln!(out, "Model frontend stays at {rate} Hz")?;
-                    }
-                    for issue in report.issues.iter().take(5) {
-                        writeln!(out, "  {}", issue.message)?;
-                    }
-                    if report.issues.len() > 5 {
-                        writeln!(out, "Use --json for all issues.")?;
-                    }
-                    if report.issues.is_empty() {
-                        writeln!(out, "{}", report.manifest.display())?;
-                    }
-                    Ok(())
-                })?;
-            }
+                }
+                if let Some(rate) = report
+                    .frontend_sample_rate
+                    .filter(|&rate| rate != sample_rate)
+                {
+                    writeln!(out, "Model frontend stays at {rate} Hz")?;
+                }
+                for issue in report.issues.iter().take(5) {
+                    writeln!(out, "  {}", issue.message)?;
+                }
+                if report.issues.len() > 5 {
+                    writeln!(out, "Use --json for all issues.")?;
+                }
+                if report.issues.is_empty() {
+                    writeln!(out, "{}", report.manifest.display())?;
+                }
+                Ok(())
+            })?;
             ensure!(
                 report.issues.is_empty(),
                 "{} recordings cannot be resampled",
@@ -307,39 +266,35 @@ pub fn run(args: DataArgs) -> Result<()> {
                 dry_run,
             };
             let report = dataset::convert_with_options(path(source)?, to, out_dir, options)?;
-            if args.json {
-                crate::print_pretty_json(&report)?;
-            } else {
-                crate::stdout(|out| {
-                    let action = if dry_run { "Preview" } else { "Converted" };
-                    if let Some(model) = architecture {
-                        let audio = model.audio_config();
-                        let plural = |n| if n == 1 { "" } else { "s" };
-                        writeln!(
-                            out,
-                            "{action} {} recording{}, {} output event{}, {} input event{} clipped to {}..{} Hz ({model})",
-                            report.output_recordings,
-                            plural(report.output_recordings),
-                            report.output_labels,
-                            plural(report.output_labels),
-                            report.clipped_events,
-                            plural(report.clipped_events),
-                            audio.f_min,
-                            audio.max_hz(),
-                        )?;
-                    } else {
-                        writeln!(
-                            out,
-                            "{action} {} input recordings, {} output recordings, {} labels, {} backgrounds skipped",
-                            report.input_recordings,
-                            report.output_recordings,
-                            report.output_labels,
-                            report.skipped_backgrounds,
-                        )?;
-                    }
-                    writeln!(out, "{}", report.manifest.display())
-                })?;
-            }
+            crate::print_report(args.json, &report, |out| {
+                let action = if dry_run { "Preview" } else { "Converted" };
+                if let Some(model) = architecture {
+                    let audio = model.audio_config();
+                    let plural = |n| if n == 1 { "" } else { "s" };
+                    writeln!(
+                        out,
+                        "{action} {} recording{}, {} output event{}, {} input event{} clipped to {}..{} Hz ({model})",
+                        report.output_recordings,
+                        plural(report.output_recordings),
+                        report.output_labels,
+                        plural(report.output_labels),
+                        report.clipped_events,
+                        plural(report.clipped_events),
+                        audio.f_min,
+                        audio.max_hz(),
+                    )?;
+                } else {
+                    writeln!(
+                        out,
+                        "{action} {} input recordings, {} output recordings, {} labels, {} backgrounds skipped",
+                        report.input_recordings,
+                        report.output_recordings,
+                        report.output_labels,
+                        report.skipped_backgrounds,
+                    )?;
+                }
+                writeln!(out, "{}", report.manifest.display())
+            })?;
         }
     }
     Ok(())

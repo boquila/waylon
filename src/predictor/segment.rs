@@ -1,5 +1,5 @@
 //! Stitch overlapping frame predictions before applying class thresholds.
-//! At most one window needs to wait for the following window's start time.
+//! Window spans already include the midpoint cuts and the real recording end.
 
 use super::{
     BatchPredictions, Predictor, ReadMode, Span, data_values, finish_batch, median::Median,
@@ -102,15 +102,11 @@ pub(crate) type ScoreVisitor<'a> = dyn FnMut(usize, f32, f32, &[f32]) -> Result<
 /// Common output path for the full model and a replayed frozen encoder.
 pub(super) struct ScoreStream<'a, 'b> {
     predictor: &'a Predictor,
-    overlap: bool,
     window_samples: f64,
     sample_rate: f64,
     classes: usize,
     visit: &'a mut ScoreVisitor<'b>,
     median: Option<Median>,
-    previous: Option<Span>,
-    scores: Vec<f32>,
-    left: f32,
 }
 
 impl<'a, 'b> ScoreStream<'a, 'b> {
@@ -130,19 +126,16 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
                 "model has no classification head"
             );
         }
+        predictor.window_stride(options)?;
         let cfg = predictor.audio_config();
         Ok(Self {
             predictor,
-            overlap: predictor.window_stride(options)? < cfg.window_samples(),
             window_samples: cfg.window_samples() as f64,
             sample_rate: f64::from(cfg.sample_rate),
             classes: predictor.class_names().len(),
             visit,
             median: (options.median_frames > 1)
                 .then(|| Median::new(options.median_frames, predictor.class_names().len())),
-            previous: None,
-            scores: Vec::new(),
-            left: 0.,
         })
     }
 
@@ -164,7 +157,7 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
             let frames = output.shape()[1];
             let scores = data_values(output)?;
             for (&span, row) in spans.iter().zip(scores.chunks_exact(frames * self.classes)) {
-                self.push(span, row)?;
+                self.emit(span, row)?;
             }
         } else {
             let scores = data_values(output)?;
@@ -175,37 +168,8 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
         Ok(())
     }
 
-    fn push(&mut self, span: Span, scores: &[f32]) -> Result<()> {
-        let mut left = span.start;
-        if let Some(prev) = self.previous.take() {
-            let right = if prev.recording == span.recording {
-                // Derive both cuts and frame edges from absolute samples.
-                // Adding rounded timestamps can create a spurious short
-                // frame where the split coincides with a frame edge.
-                let split =
-                    (prev.start_sample as f64 + self.window_samples + span.start_sample as f64)
-                        / (2. * self.sample_rate);
-                left = (split as f32).min(prev.end);
-                left
-            } else {
-                prev.end
-            };
-            let previous = std::mem::take(&mut self.scores);
-            self.emit(prev, self.left, right, &previous)?;
-            self.scores = previous;
-        }
-        if self.overlap {
-            self.previous = Some(span);
-            self.scores.clear();
-            self.scores.extend_from_slice(scores);
-            self.left = left;
-            Ok(())
-        } else {
-            self.emit(span, left, span.end, scores)
-        }
-    }
-
-    fn emit(&mut self, span: Span, mut left: f32, right: f32, scores: &[f32]) -> Result<()> {
+    fn emit(&mut self, span: Span, scores: &[f32]) -> Result<()> {
+        let [mut left, right] = span.frame_bounds();
         let frames = scores.len() / self.classes;
         for (i, row) in scores.chunks_exact(self.classes).enumerate() {
             if left >= right {
@@ -231,10 +195,6 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
     }
 
     pub(super) fn finish(mut self) -> Result<()> {
-        if let Some(prev) = self.previous.take() {
-            let previous = std::mem::take(&mut self.scores);
-            self.emit(prev, self.left, prev.end, &previous)?;
-        }
         if let Some(filter) = &mut self.median {
             filter.finish(self.visit)?;
         }

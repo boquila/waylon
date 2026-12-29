@@ -1,9 +1,9 @@
 use crate::{
     Audio, AudioConfig, AudioInfo, AudioSource, Detection, Device, Embeddings, Frontend, ModelId,
     ModelSpec, ModelTask, PatchEmbeddings, Prediction, Result, WindowEmbedding, artifact,
-    features::{Framing, RollingFloor},
+    features::{FeatureBatch, Framing, RollingFloor},
     models::{AudioNet, Output},
-    postprocess::{self, Span},
+    postprocess::{self, Overlap, Span},
 };
 use anyhow::{Context, ensure};
 use burn::module::Module;
@@ -13,7 +13,7 @@ use burn::tensor::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     ops::Deref,
     path::{Path, PathBuf},
 };
@@ -532,12 +532,7 @@ impl Predictor {
         &self,
         names: impl IntoIterator<Item = impl AsRef<str>>,
     ) -> Result<Vec<usize>> {
-        let lookup: HashMap<_, _> = self
-            .class_names()
-            .iter()
-            .enumerate()
-            .map(|(i, name)| (name.as_str(), i))
-            .collect();
+        let lookup = artifact::class_indices(&self.spec.class_names);
         let mut seen = HashSet::new();
         let mut ids = Vec::new();
         for name in names {
@@ -600,9 +595,7 @@ impl Predictor {
         options: WindowOptions,
     ) -> Result<Vec<Prediction>>
     where
-        I: IntoIterator,
-        I::IntoIter: ExactSizeIterator,
-        I::Item: Into<AudioSource<'a>>,
+        I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         Ok(self
             .inference_batch_with_info(sources, options)?
@@ -619,9 +612,7 @@ impl Predictor {
         options: WindowOptions,
     ) -> Result<Vec<(Prediction, AudioInfo)>>
     where
-        I: IntoIterator,
-        I::IntoIter: ExactSizeIterator,
-        I::Item: Into<AudioSource<'a>>,
+        I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         self.infer_batch(
             sources.into_iter().map(Into::into),
@@ -641,9 +632,7 @@ impl Predictor {
         options: WindowOptions,
     ) -> Result<Vec<Result<(Prediction, AudioInfo)>>>
     where
-        I: IntoIterator,
-        I::IntoIter: ExactSizeIterator,
-        I::Item: Into<AudioSource<'a>>,
+        I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         self.infer_batch(
             sources.into_iter().map(Into::into),
@@ -786,9 +775,7 @@ impl Predictor {
         visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
     ) -> Result<Vec<AudioInfo>>
     where
-        I: IntoIterator,
-        I::IntoIter: ExactSizeIterator,
-        I::Item: Into<AudioSource<'a>>,
+        I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         self.visit_embedding_sources(
             sources.into_iter().map(Into::into),
@@ -810,9 +797,7 @@ impl Predictor {
         visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
     ) -> Result<Vec<Result<AudioInfo>>>
     where
-        I: IntoIterator,
-        I::IntoIter: ExactSizeIterator,
-        I::Item: Into<AudioSource<'a>>,
+        I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         self.visit_embedding_sources(
             sources.into_iter().map(Into::into),
@@ -881,9 +866,7 @@ impl Predictor {
         visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
     ) -> Result<()>
     where
-        I: IntoIterator,
-        I::IntoIter: ExactSizeIterator,
-        I::Item: Into<AudioSource<'a>>,
+        I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         self.visit_score_sources(
             sources.into_iter().map(Into::into),
@@ -904,9 +887,7 @@ impl Predictor {
         visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
     ) -> Result<Vec<Result<AudioInfo>>>
     where
-        I: IntoIterator,
-        I::IntoIter: ExactSizeIterator,
-        I::Item: Into<AudioSource<'a>>,
+        I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         self.visit_score_sources(
             sources.into_iter().map(Into::into),
@@ -1073,20 +1054,17 @@ impl Predictor {
     ) -> Result<Vec<Result<AudioInfo>>> {
         let stride = self.window_stride(options)?;
         let cfg = self.audio_config();
-        let trim = if options.trim_overlap {
-            cfg.window_samples() - stride
-        } else {
-            0
+        let shared = cfg.window_samples() - stride;
+        let overlap = match self.task() {
+            ModelTask::Segment => Overlap::Frames(shared),
+            ModelTask::Detect if options.trim_overlap => Overlap::Centers(shared),
+            _ => Overlap::Keep,
         };
-        let [f, t] = self.input_size();
         let mut spans = Vec::new();
-        let mut features = crate::features::FeatureBatch::new(&self.frontend, options.batch);
-        let mut flush = |spans: &mut Vec<Span>,
-                         features: &mut crate::features::FeatureBatch<'_>|
-         -> Result<()> {
-            let count = spans.len();
-            if count != 0 {
-                action(spans, TensorData::new(features.take()?, [count, 1, f, t]))?;
+        let mut features = FeatureBatch::new(&self.frontend, options.batch);
+        let mut flush = |spans: &mut Vec<Span>, features: &mut FeatureBatch<'_>| -> Result<()> {
+            if !spans.is_empty() {
+                action(spans, features.take()?)?;
                 spans.clear();
             }
             Ok(())
@@ -1116,7 +1094,7 @@ impl Predictor {
                     } else {
                         features.push(window.samples)?;
                     }
-                    spans.push(Span::new(recording, window, cfg, trim));
+                    spans.push(Span::new(recording, window, cfg, overlap));
                     if spans.len() == options.batch {
                         flush(&mut spans, &mut features)?;
                     }
@@ -1167,11 +1145,21 @@ pub(crate) fn forward_activated(net: &AudioNet, input: Tensor<4>, task: ModelTas
     }
 }
 
+impl ModelTask {
+    /// Clip and frame logits use the same activation in inference and ONNX verification.
+    pub(crate) fn probabilities<const D: usize>(self, logits: Tensor<D>) -> Tensor<D> {
+        match self {
+            Self::Classify => softmax(logits, 1),
+            Self::Tag | Self::Segment => sigmoid(logits),
+            Self::Detect | Self::Embeddings => unreachable!("expected label logits"),
+        }
+    }
+}
+
 fn activate(output: Output, task: ModelTask) -> Output {
     match output {
-        Output::Logits(x) if task == ModelTask::Tag => Output::Logits(sigmoid(x)),
-        Output::Logits(x) => Output::Logits(softmax(x, 1)),
-        Output::Frames(x) => Output::Frames(sigmoid(x)),
+        Output::Logits(x) => Output::Logits(task.probabilities(x)),
+        Output::Frames(x) => Output::Frames(task.probabilities(x)),
         other => other,
     }
 }

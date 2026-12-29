@@ -157,6 +157,7 @@ pub(super) fn mixture(primary: usize, recordings: usize, rng: &mut impl Rng) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::predictor::values;
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
 
@@ -174,7 +175,7 @@ mod tests {
             // Separate leaf tensors let us check the two paths into the encoder.
             let pooled = Tensor::from_data([[0.7, 0.4]], &d).require_grad();
             let teacher = softmax(prototypes.forward(grid.clone()), 1);
-            let expected = teacher.into_data().try_to_vec::<f32>()?;
+            let expected = values(teacher)?;
             let loss = heads.head_loss(
                 &prototypes,
                 grid.clone(),
@@ -190,13 +191,7 @@ mod tests {
                 assert_eq!(weight.val().grad(&gradients).is_some(), warmup);
             }
             // The soft-target loss must never update its own teacher.
-            let bias = prototypes
-                .bias
-                .val()
-                .grad(&gradients)
-                .unwrap()
-                .into_data()
-                .try_to_vec::<f32>()?;
+            let bias = values(prototypes.bias.val().grad(&gradients).unwrap())?;
             assert!((bias[0] - (expected[0] - 1.)).abs() < 1e-6);
             assert!((bias[1] - expected[1]).abs() < 1e-6);
         }

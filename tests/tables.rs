@@ -1,8 +1,9 @@
-use burn_store::{ModuleSnapshot, SafetensorsStore};
-use std::{fs, path::Path, process::Command};
+mod common;
+
+use std::{fs, path::Path};
 use waylon::{
-    Audio, Classification, Detection, Device, Embeddings, ModelId, ModelSpec, ModelTask,
-    Prediction, Result, dataset::Dataset, pack_weights_to, tables::PredictionCsv,
+    Audio, Classification, Detection, Embeddings, ModelTask, Prediction, Result, dataset::Dataset,
+    tables::PredictionCsv,
 };
 
 fn clip(path: &Path) -> Result<()> {
@@ -146,21 +147,12 @@ fn csv_quotes_labels_and_empty_tables_keep_their_header() -> Result<()> {
 }
 
 fn model(root: &Path, task: ModelTask) -> Result<()> {
-    let weights = root.join("weights.safetensors");
-    let manifest = root.join("model.json");
-    let mut spec = ModelSpec::new(ModelId::TinyCnn, task, vec!["call".into()]);
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.16;
-    spec.audio.n_bins = 32;
+    let mut spec = common::tiny_spec(task, &["call"], 0.16);
     if task == ModelTask::Segment {
         // Silence maps to zero so the randomly initialized head cannot saturate.
         spec.audio.compression = waylon::features::Compression::Pcen;
     }
-    spec.init(&Device::flex())?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    pack_weights_to(spec.architecture, weights, manifest, root.join("best.bpk"))?;
-    Ok(())
+    common::pack_model(&root.join("best.bpk"), &spec).map(drop)
 }
 
 #[test]
@@ -175,8 +167,7 @@ fn predict_recognizes_single_file_output_suffixes() -> Result<()> {
         ("result.svg", "<svg "),
         ("result.json", "["),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
+        let output = common::command(root)
             .args([
                 "predict", "--model", "best.bpk", "--source", "clip.wav", "-o", name, "--quiet",
             ])
@@ -243,8 +234,7 @@ fn cli_aggregate_csv_round_trips_classification_and_tag_splits() -> Result<()> {
         model(root, task)?;
         clip(&root.join("clip.wav"))?;
         let predict = |flags: &[&str]| -> Result<Vec<Classification>> {
-            let result = Command::new(env!("CARGO_BIN_EXE_waylon"))
-                .current_dir(root)
+            let result = common::command(root)
                 .args([
                     "predict",
                     "--model",
@@ -311,8 +301,7 @@ fn cli_include_empty_keeps_valid_negatives_and_skips_decoder_failures() -> Resul
     Audio::new(vec![0.; 7654], 16000)?.write_wav(root.join("audio/a.wav"))?;
     fs::write(root.join("audio/b.wav"), b"broken")?;
     let predict = |source: &str, flags: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
+        common::command(root)
             .args([
                 "predict",
                 "--model",
@@ -394,11 +383,7 @@ fn cli_include_empty_keeps_valid_negatives_and_skips_decoder_failures() -> Resul
             "--dry-run",
         ],
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
-            .env("RAYON_NUM_THREADS", "2")
-            .args(args)
-            .output()?;
+        let output = common::command(root).args(args).output()?;
         assert!(
             output.status.success(),
             "{args:?} {}",
@@ -423,8 +408,7 @@ fn cli_combined_csv_is_atomic_across_batches_and_skips_bad_audio_on_request() ->
     fs::write(root.join("audio/b.wav"), b"broken")?;
     clip(&root.join("audio/trip/c.wav"))?;
     let predict = |file: &str, flags: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
+        common::command(root)
             .args([
                 "predict", "--model", "best.bpk", "--source", "audio", "--csv", file,
             ])
@@ -499,12 +483,7 @@ fn cli_exports_nested_recordings_and_converts_reviewed_raven_tables() -> Result<
     clip(&root.join("audio/trip/a.wav"))?;
     clip(&root.join("audio/b.wav"))?;
     model(root, ModelTask::Detect)?;
-    let cmd = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
-            .args(args)
-            .output()
-    };
+    let cmd = |args: &[&str]| common::command(root).args(args).output();
     let predict = |format: &str, output: &str| {
         cmd(&[
             "predict",

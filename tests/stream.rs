@@ -1,6 +1,5 @@
 mod common;
 
-use burn_store::{ModuleSnapshot, SafetensorsStore};
 use common::Project;
 use std::{
     fs,
@@ -10,37 +9,17 @@ use std::{
     thread,
     time::Duration,
 };
-use waylon::{
-    Audio, Device, ModelId, ModelSpec, ModelTask, Predictor, Result, WindowOptions,
-    WindowPrediction, dataset::Dataset, pack_weights_to,
-};
+use waylon::{Audio, Model, ModelTask, Result, WindowOptions, WindowPrediction};
 
-fn fixture(task: ModelTask) -> Result<(Project, Predictor, Audio)> {
-    let project = Project::demo("classify");
-    let root = project.path();
-    let data = Dataset::load(root.join("demo"))?;
-    let mut spec = ModelSpec::new(ModelId::TinyCnn, task, data.class_names);
-    spec.audio = data.audio.unwrap();
-    let weights = root.join("weights.safetensors");
-    let manifest = root.join("model.json");
-    let model = root.join("model.bpk");
-    let device = Device::flex();
-    spec.init(&device)?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    pack_weights_to(spec.architecture, weights, manifest, &model)?;
-    let predictor = Predictor::new_on_device(model, device)?;
-    let clip = Audio::from_file(root.join("demo/val/low/000.wav"))?;
-    Ok((project, predictor, clip))
+fn fixture(task: ModelTask) -> Result<(Project, Model, Audio)> {
+    let (project, model) = Project::demo_model(task)?;
+    let clip = Audio::from_file(project.path().join("demo/val/low/000.wav"))?;
+    Ok((project, model, clip))
 }
 
 fn stream(project: &Project, args: &[&str]) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_waylon"));
-    command
-        .current_dir(project.path())
-        .env("RAYON_NUM_THREADS", "2")
-        .args(["stream", "--model", "model.bpk"])
-        .args(args);
+    let mut command = project.command(&["stream", "--model", "model.bpk"]);
+    command.args(args);
     command
 }
 

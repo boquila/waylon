@@ -1,6 +1,9 @@
 use super::{TrainOptions, byol::Target, ema::Ema, transfer};
 use crate::{
-    Device, ModelSpec, Result, artifact, dataset::Dataset, models::AudioNet,
+    Device, ModelSpec, Result,
+    artifact::{self, digest},
+    dataset::Dataset,
+    models::AudioNet,
     validation::ValidationOptions,
 };
 use anyhow::{Context, ensure};
@@ -33,7 +36,7 @@ pub struct Epoch {
     pub fitness: f64,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct State {
     pub spec: ModelSpec,
     pub data: PathBuf,
@@ -66,6 +69,10 @@ pub(super) struct State {
 }
 
 impl State {
+    pub(super) fn is_best(&self) -> bool {
+        self.best_epoch == self.history.len()
+    }
+
     fn epoch_f1_settings(&self) -> Option<ValidationOptions> {
         self.epoch_confidence.map(|confidence| ValidationOptions {
             confidence,
@@ -82,9 +89,9 @@ impl State {
 }
 
 #[derive(Serialize, Deserialize)]
-struct Manifest {
+struct Manifest<S = State> {
     version: u32,
-    state: State,
+    state: S,
     model_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ema_sha256: Option<String>,
@@ -143,66 +150,78 @@ fn hash_recording(hash: &mut Sha256, path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) use crate::artifact::digest;
-
-pub(super) fn optimizer(options: &TrainOptions) -> ModuleOptimizer {
-    AdamWConfig::new()
-        .with_epsilon(1e-8)
-        .with_weight_decay(options.weight_decay)
-        .init()
+/// The live graph and all weights that must advance and resume with it.
+pub(super) struct Trainer {
+    pub model: AudioNet,
+    pub ema: Option<Ema>,
+    pub target: Option<Target>,
+    pub optimizer: ModuleOptimizer,
 }
 
-pub(super) fn save(
-    root: &Path,
-    also_best: bool,
-    state: &State,
-    net: &AudioNet,
-    ema: Option<&Ema>,
-    target: Option<&Target>,
-    optimizer: &ModuleOptimizer,
-) -> Result<()> {
-    ensure!(state.options.ema == ema.is_some(), "inconsistent EMA state");
+impl Trainer {
+    // The epoch loop moves this through a scoped closure and each optimizer step.
+    // Keep up to three graphs off the small Windows main stack in debug builds.
+    pub fn new(model: AudioNet, options: &TrainOptions) -> Box<Self> {
+        Box::new(Self {
+            target: options.byol().then(|| Target::new(&model)),
+            model,
+            ema: None,
+            optimizer: AdamWConfig::new()
+                .with_epsilon(1e-8)
+                .with_weight_decay(options.weight_decay)
+                .init(),
+        })
+    }
+
+    pub fn snapshot(&self) -> AudioNet {
+        self.ema
+            .as_ref()
+            .map_or(&self.model, |e| &e.0)
+            .inference_snapshot()
+    }
+}
+
+pub(super) fn save(run: &Path, state: &State, trainer: &Trainer) -> Result<()> {
     ensure!(
-        state.options.byol() == target.is_some(),
+        state.options.ema == trainer.ema.is_some(),
+        "inconsistent EMA state"
+    );
+    ensure!(
+        state.options.byol() == trainer.target.is_some(),
         "inconsistent BYOL target"
     );
-    let dir = root.parent().context("missing checkpoint parent")?;
-    fs::create_dir_all(dir)?;
+    let dir = run.join("checkpoints");
+    fs::create_dir_all(&dir)?;
     let stage = tempfile::Builder::new()
         .prefix(".staging-")
-        .tempdir_in(dir)?;
-    let model = stage.path().join(MODEL);
+        .tempdir_in(&dir)?;
     let opt = stage.path().join(OPTIMIZER);
     // Raw parameters and optimizer slots use the same persistent Burn parameter IDs.
-    let store = |path: &Path, format: &str| {
-        BurnpackStore::from_file(path)
+    let save_net = |net: &AudioNet, file: &str, format: &str| {
+        let path = stage.path().join(file);
+        let mut store = BurnpackStore::from_file(&path)
             .metadata("waylon.format", format)
-            .with_to_adapter(artifact::FiniteWeights)
+            .with_to_adapter(artifact::FiniteWeights);
+        net.save_into(&mut store)?;
+        digest(&path)
     };
-    net.save_into(&mut store(&model, "waylon-training-v1"))?;
-    let ema_sha256 = if let Some(average) = ema {
-        let path = stage.path().join(EMA);
-        average.0.save_into(&mut store(&path, "waylon-ema-v1"))?;
-        Some(digest(&path)?)
-    } else {
-        None
-    };
-    let target_sha256 = if let Some(target) = target {
-        let path = stage.path().join(TARGET);
-        // Flush the target's independent normalization buffers.
-        target
-            .0
-            .valid()
-            .save_into(&mut store(&path, "waylon-target-v1"))?;
-        Some(digest(&path)?)
-    } else {
-        None
-    };
-    optimizer.to_record().save(&opt)?;
+    let model_sha256 = save_net(&trainer.model, MODEL, "waylon-training-v1")?;
+    let ema_sha256 = trainer
+        .ema
+        .as_ref()
+        .map(|ema| save_net(&ema.0, EMA, "waylon-ema-v1"))
+        .transpose()?;
+    // Flush the target's independent normalization buffers.
+    let target_sha256 = trainer
+        .target
+        .as_ref()
+        .map(|target| save_net(&target.0.valid(), TARGET, "waylon-target-v1"))
+        .transpose()?;
+    trainer.optimizer.to_record().save(&opt)?;
     let manifest = Manifest {
         version: VERSION,
-        state: state.clone(),
-        model_sha256: digest(&model)?,
+        state,
+        model_sha256,
         ema_sha256,
         target_sha256,
         optimizer_sha256: digest(&opt)?,
@@ -214,12 +233,11 @@ pub(super) fn save(
     // Both names refer to this same epoch. Serialize, download device tensors
     // and hash each payload just once. Use independent files so a later edit
     // to "last" can never corrupt the retained best checkpoint.
-    let best = if also_best {
-        Some(stage_copy(stage.path(), dir, &state.options)?)
-    } else {
-        None
-    };
-    commit(root, stage)?;
+    let best = state
+        .is_best()
+        .then(|| stage_copy(stage.path(), &dir, &state.options))
+        .transpose()?;
+    commit(&dir.join("last"), stage)?;
     if let Some(best) = best {
         commit(&dir.join("best"), best)?;
     }
@@ -259,7 +277,7 @@ fn best_manifest(path: &Path, state: &State) -> Result<Manifest> {
 
 /// Recover a prior winner even when the validation log was not backed up.
 pub(super) fn best_f1_settings(path: &Path, state: &State) -> Result<Option<ValidationOptions>> {
-    if state.best_epoch == state.history.len() {
+    if state.is_best() {
         return Ok(state.epoch_f1_settings());
     }
     Ok(best_manifest(path, state)?.state.epoch_f1_settings())
@@ -417,6 +435,10 @@ fn read_payload(path: &Path, expected: &str, name: &str) -> Result<burn_pack::By
     Ok(bytes)
 }
 
+fn load_net(net: &mut AudioNet, bytes: burn_pack::Bytes) -> Result<()> {
+    artifact::check_applied(net.load_from(&mut BurnpackStore::from_bytes(Some(bytes)))?)
+}
+
 fn load_raw(path: &Path, device: &Device, manifest: &Manifest) -> Result<AudioNet> {
     let state = &manifest.state;
     let bytes = read_payload(
@@ -427,24 +449,11 @@ fn load_raw(path: &Path, device: &Device, manifest: &Manifest) -> Result<AudioNe
     let mut net = state
         .options
         .init_model(&state.spec, state.source_classes, device)?;
-    artifact::check_applied(net.load_from(&mut BurnpackStore::from_bytes(Some(bytes)))?)?;
+    load_net(&mut net, bytes)?;
     Ok(net)
 }
 
-fn load_average(path: &Path, hash: &str, net: &mut AudioNet) -> Result<()> {
-    let bytes = read_payload(&path.join(EMA), hash, "EMA")?;
-    artifact::check_applied(net.load_from(&mut BurnpackStore::from_bytes(Some(bytes)))?)
-}
-
-pub(super) struct Restored {
-    pub state: State,
-    pub model: AudioNet,
-    pub ema: Option<Ema>,
-    pub target: Option<Target>,
-    pub optimizer: ModuleOptimizer,
-}
-
-pub(super) fn load(path: &Path, device: &Device) -> Result<Restored> {
+pub(super) fn load(path: &Path, device: &Device) -> Result<(State, Box<Trainer>)> {
     let manifest = read_manifest(path)?;
     let mut model = load_raw(path, device, &manifest)?;
     let state = &manifest.state;
@@ -453,27 +462,19 @@ pub(super) fn load(path: &Path, device: &Device) -> Result<Restored> {
         state.spec.architecture,
         state.options.train_backbone,
     )?;
-    let target = if let Some(hash) = &manifest.target_sha256 {
+    // Build the target after restoring stage freezing and parameter IDs.
+    let mut trainer = Trainer::new(model, &state.options);
+    if let Some(hash) = &manifest.target_sha256 {
         let bytes = read_payload(&path.join(TARGET), hash, "BYOL target")?;
-        // Copy stage freezing and parameter IDs from the restored online model.
-        let mut target = Target::new(&model);
-        artifact::check_applied(
-            target
-                .0
-                .load_from(&mut BurnpackStore::from_bytes(Some(bytes)))?,
-        )?;
-        Some(target)
-    } else {
-        None
-    };
-    let ema = if let Some(hash) = &manifest.ema_sha256 {
+        let target = trainer.target.as_mut().context("missing BYOL target")?;
+        load_net(&mut target.0, bytes)?;
+    }
+    if let Some(hash) = &manifest.ema_sha256 {
         // Clone the restored graph to keep running-buffer IDs in sync.
-        let mut average = Ema::new(&model);
-        load_average(path, hash, &mut average.0)?;
-        Some(average)
-    } else {
-        None
-    };
+        let mut average = Ema::new(&trainer.model);
+        load_net(&mut average.0, read_payload(&path.join(EMA), hash, "EMA")?)?;
+        trainer.ema = Some(average);
+    }
     let bytes = read_payload(
         &path.join(OPTIMIZER),
         &manifest.optimizer_sha256,
@@ -481,14 +482,8 @@ pub(super) fn load(path: &Path, device: &Device) -> Result<Restored> {
     )?;
     let record = OptimizerRecord::from_bytes(bytes)?;
     ensure!(!record.is_empty(), "checkpoint has no optimizer state");
-    let optimizer = optimizer(&manifest.state.options).try_load_record(record)?;
-    Ok(Restored {
-        state: manifest.state,
-        model,
-        ema,
-        target,
-        optimizer,
-    })
+    trainer.optimizer = trainer.optimizer.try_load_record(record)?;
+    Ok((manifest.state, trainer))
 }
 
 /// Read only the weights used for validation and deployment.
@@ -496,7 +491,7 @@ pub(super) fn load_for_inference(path: &Path, device: &Device) -> Result<(State,
     let manifest = read_manifest(path)?;
     let model = if let Some(hash) = &manifest.ema_sha256 {
         let mut net = manifest.state.spec.init(device)?.for_inference();
-        load_average(path, hash, &mut net)?;
+        load_net(&mut net, read_payload(&path.join(EMA), hash, "EMA")?)?;
         net
     } else {
         load_raw(path, device, &manifest)?
@@ -562,7 +557,7 @@ mod tests {
         fs::create_dir(&last)?;
         let path = last.join(OPTIMIZER);
         fs::write(&path, b"old")?;
-        let hash = artifact::digest(&path)?;
+        let hash = digest(&path)?;
         let bytes = read_payload(&path, &hash, "optimizer")?;
         fs::rename(&last, dir.path().join("previous"))?;
         fs::create_dir(&last)?;

@@ -1,12 +1,9 @@
 #![cfg(all(feature = "onnx", feature = "training"))]
 
 mod common;
-use burn_store::{ModuleSnapshot, SafetensorsStore};
 use common::Project;
 use std::fs;
-use waylon::{
-    Device, ModelId, ModelSpec, ModelTask, OnnxExportOptions, Result, export_onnx, pack_weights_to,
-};
+use waylon::{Device, ModelId, ModelSpec, ModelTask, OnnxExportOptions, Result, export_onnx};
 
 #[test]
 #[ignore = "runs the exporter with uv or WAYLON_PYTHON"]
@@ -30,17 +27,7 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
             assert!(odd.contains("n_bins: 47") && odd.contains("compression: pcen"));
             fs::write(&path, odd)?;
         }
-        p.run(&[
-            "train",
-            "--architecture",
-            arch,
-            "--data",
-            "demo/data.yaml",
-            "--epochs",
-            "1",
-            "--workers",
-            "2",
-        ]);
+        p.train(arch, "demo/data.yaml", &["--epochs", "1", "--workers", "2"]);
         let args = [
             "export",
             "--model",
@@ -174,15 +161,7 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
 #[ignore = "runs the exporter with uv or WAYLON_PYTHON"]
 fn deployment_profiles_preserve_verified_outputs_and_external_weights() -> Result<()> {
     let p = Project::demo("tag");
-    p.run(&[
-        "train",
-        "--architecture",
-        "ds-cnn",
-        "--data",
-        "demo",
-        "--epochs",
-        "1",
-    ]);
+    p.train("ds-cnn", "demo", &["--epochs", "1"]);
     let args = [
         "export",
         "--model",
@@ -217,9 +196,7 @@ fn deployment_profiles_preserve_verified_outputs_and_external_weights() -> Resul
     assert_eq!(fs::read_dir(p.path().join("out"))?.count(), 2);
 
     fs::write(&path, "other contents")?;
-    let failed = p.invoke(&args);
-    assert!(!failed.status.success());
-    assert!(String::from_utf8_lossy(&failed.stderr).contains("different contents"));
+    p.reject(&args, "different contents");
     assert_eq!(fs::read_to_string(path)?, "other contents");
     assert_eq!(original, fs::read(output)?);
 
@@ -246,8 +223,7 @@ fn deployment_profiles_preserve_verified_outputs_and_external_weights() -> Resul
 #[ignore = "builds full native encoders and runs the ONNX checker and runtime"]
 fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
     let dir = tempfile::tempdir()?;
-    let device = Device::flex();
-    device.seed(42);
+    Device::flex().seed(42);
     for (id, task) in [
         (ModelId::Cnn6, ModelTask::Tag),
         (ModelId::MobileNetV1, ModelTask::Tag),
@@ -270,14 +246,9 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
             spec.prototypes = 3;
         }
         let base = dir.path().join(format!("{id}-{task}"));
-        let manifest = base.with_extension("json");
-        let weights = base.with_extension("safetensors");
         let model = base.with_extension("bpk");
         let output = base.with_extension("onnx");
-        fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-        spec.init(&device)?
-            .save_into(&mut SafetensorsStore::from_file(&weights))?;
-        let imported = pack_weights_to(id, &weights, &manifest, &model)?;
+        let imported = common::pack_model(&model, &spec)?;
         assert!(imported.tensors > 10);
         assert_eq!(ModelSpec::from_burnpack(&model)?, spec);
         let report = export_onnx(

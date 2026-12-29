@@ -20,21 +20,20 @@ fn rows(file: impl AsRef<Path>) -> Result<Vec<Value>> {
 #[test]
 fn resume_trims_step_and_validation_logs_to_the_checkpoint() -> Result<()> {
     let p = Project::demo("tag");
-    p.run(&[
-        "train",
-        "--architecture",
+    p.train(
         "tiny-cnn",
-        "--data",
         "demo",
-        "--epochs",
-        "1",
-        "--val-confidence",
-        "0.4",
-        "--batch",
-        "7",
-        "--accumulation",
-        "2",
-    ]);
+        &[
+            "--epochs",
+            "1",
+            "--val-confidence",
+            "0.4",
+            "--batch",
+            "7",
+            "--accumulation",
+            "2",
+        ],
+    );
     let original = p.path().join("runs/train");
     let csv = fs::read(original.join("results.csv"))?;
     let environment: Value = serde_json::from_slice(&fs::read(original.join("environment.json"))?)?;
@@ -115,24 +114,23 @@ fn resume_trims_step_and_validation_logs_to_the_checkpoint() -> Result<()> {
 fn selected_metric_tracks_one_training_trajectory_and_survives_resume() -> Result<()> {
     let p = Project::demo("segment");
     let run = |select: &str, name: &str, epochs: &str| {
-        p.run(&[
-            "train",
-            "--architecture",
+        p.train(
             "tiny-cnn",
-            "--data",
             "demo",
-            "--epochs",
-            epochs,
-            "--name",
-            name,
-            "--seed",
-            "12",
-            "--median-frames",
-            "3",
-            "--select",
-            select,
-            "--json",
-        ])
+            &[
+                "--epochs",
+                epochs,
+                "--name",
+                name,
+                "--seed",
+                "12",
+                "--median-frames",
+                "3",
+                "--select",
+                select,
+                "--json",
+            ],
+        )
     };
     run("auto", "default", "3");
     let log = run("best-f1", "events", "1");
@@ -258,37 +256,30 @@ fn custom_metrics_are_checked_before_training() -> Result<()> {
         .find(|e| e["event"] == "epoch")
         .unwrap();
     assert_eq!(epoch["fitness"], epoch["metrics"]["macro_f1"]);
-    let output = p.invoke(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo/train",
-        "--select",
-        "macro-f1",
-        "--dry-run",
-    ]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("validation split"));
+    p.reject(
+        &[
+            "train",
+            "--architecture",
+            "tiny-cnn",
+            "--data",
+            "demo/train",
+            "--select",
+            "macro-f1",
+            "--dry-run",
+        ],
+        "validation split",
+    );
     Ok(())
 }
 
 #[test]
 fn checkpoint_only_resume_recovers_the_winning_validation_settings() -> Result<()> {
     let p = Project::demo("tag");
-    p.run(&[
-        "train",
-        "--architecture",
+    p.train(
         "tiny-cnn",
-        "--data",
         "demo",
-        "--epochs",
-        "1",
-        "--val-confidence",
-        "0.9",
-        "--batch",
-        "7",
-    ]);
+        &["--epochs", "1", "--val-confidence", "0.9", "--batch", "7"],
+    );
     let run = p.path().join("restored");
     fs::create_dir(&run)?;
     fs::rename(
@@ -344,28 +335,18 @@ fn task_specific_training_flags_are_checked_on_config_and_resume() -> Result<()>
         ("--val-confidence", "0.4"),
         ("--temperature", "0.3"),
     ] {
-        let output = p.invoke(&[&train[..], &[flag, value]].concat());
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains(flag));
+        p.reject(&[&train[..], &[flag, value]].concat(), flag);
     }
     fs::write(
         p.path().join("invalid.yaml"),
         "architecture: tiny-cnn\ndata: demo\ntraining:\n  val_iou: 0.6\n",
     )?;
-    let output = p.invoke(&["train", "--config", "invalid.yaml", "--batch", "-1"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--val-iou"));
+    p.reject(
+        &["train", "--config", "invalid.yaml", "--batch", "-1"],
+        "--val-iou",
+    );
     assert!(!p.path().join("runs").exists());
-    p.run(&[
-        "pretrain",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--temperature",
-        "0.3",
-        "--dry-run",
-    ]);
+    p.pretrain("tiny-cnn", "demo", &["--temperature", "0.3", "--dry-run"]);
     p.run(
         &[
             &train[..],
@@ -385,24 +366,17 @@ fn task_specific_training_flags_are_checked_on_config_and_resume() -> Result<()>
     let mut state: Value = serde_json::from_slice(&fs::read(&manifest)?)?;
     state["state"]["options"]["temperature"] = 0.3.into();
     fs::write(manifest, serde_json::to_vec(&state)?)?;
-    let output = p.invoke(&["train", "--resume", checkpoint, "--epochs", "2"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--temperature"));
+    p.reject(
+        &["train", "--resume", checkpoint, "--epochs", "2"],
+        "--temperature",
+    );
     Ok(())
 }
 
 #[test]
 fn checkpoint_only_resume_leaves_unobserved_metrics_empty() -> Result<()> {
     let p = Project::demo("classify");
-    p.run(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--epochs",
-        "1",
-    ]);
+    p.train("tiny-cnn", "demo", &["--epochs", "1"]);
     let run = p.path().join("runs/train");
     for name in ["events.jsonl", "validation.jsonl", "results.csv"] {
         fs::remove_file(run.join(name))?;

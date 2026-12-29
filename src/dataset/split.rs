@@ -1,3 +1,4 @@
+use self::Destination::{Test, Train, Val};
 use super::{Recording, manifest, transform};
 use crate::{ModelTask, Result};
 use anyhow::{Context, ensure};
@@ -12,15 +13,23 @@ use std::{
 
 /// Target fractions of the original **training** recordings. Groups remain
 /// indivisible, so the realized proportions can differ from these targets.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, clap::Args)]
 #[serde(default, deny_unknown_fields)]
 pub struct SplitOptions {
+    /// Fraction of training recordings to reserve for validation.
+    #[arg(long, default_value_t = Self::default().val)]
     pub val: f64,
+    /// Fraction of training recordings to reserve for testing.
+    #[arg(long, default_value_t = Self::default().test)]
     pub test: f64,
+    /// Seed for shuffling groups with equal priority.
+    #[arg(long, default_value_t = Self::default().seed)]
     pub seed: u64,
-    /// Copy the audio files. By default the CSVs reference the source files.
+    /// Copy the audio files. By default the CSVs reference the originals.
+    #[arg(long)]
     pub copy: bool,
-    /// Only compute the new split counts.
+    /// Preview the resulting split sizes without writing any files.
+    #[arg(long)]
     pub dry_run: bool,
 }
 
@@ -65,9 +74,9 @@ pub fn split(
     let assignments = partition(&data.train, &index.groups, data.class_names.len(), options)?;
     for (recording, destination) in std::mem::take(&mut data.train).into_iter().zip(assignments) {
         match destination {
-            0 => data.train.push(recording),
-            1 => data.val.push(recording),
-            _ => data.test.push(recording),
+            Train => data.train.push(recording),
+            Val => data.val.push(recording),
+            Test => data.test.push(recording),
         }
     }
     let report = PartitionReport {
@@ -82,16 +91,22 @@ pub fn split(
     };
     if !options.dry_run {
         transform::write_output(output, |stage| {
-            transform::write_dataset(
-                stage,
-                &index,
-                report.task,
-                options.copy,
-                transform::Clips::Whole,
-            )
+            let audio = if options.copy {
+                transform::AudioOutput::Copy
+            } else {
+                transform::AudioOutput::Reference
+            };
+            transform::write_dataset(stage, &index, report.task, audio)
         })?;
     }
     Ok(report)
+}
+
+#[derive(Clone, Copy)]
+enum Destination {
+    Train,
+    Val,
+    Test,
 }
 
 #[derive(Default)]
@@ -101,12 +116,51 @@ struct Group {
     labels: BTreeMap<usize, usize>,
 }
 
+impl Group {
+    fn assign(&self, assignment: &mut [Destination], to: Destination) {
+        for &index in &self.records {
+            assignment[index] = to;
+        }
+    }
+}
+
+struct Allocation {
+    destination: Destination,
+    goal: usize,
+    size: usize,
+    counts: Vec<usize>,
+}
+
+impl Allocation {
+    fn add(&mut self, group: &Group) {
+        self.size += group.records.len();
+        for (&id, &amount) in &group.labels {
+            self.counts[id] += amount;
+        }
+    }
+
+    // Change in squared error for split size and class counts. Scaling each
+    // error by its target count gives rare classes influence.
+    fn cost(&self, group: &Group, totals: &[usize], n: usize) -> f64 {
+        let goal = self.goal as f64;
+        let size = change(self.size, group.records.len(), goal);
+        let labels: f64 = group
+            .labels
+            .iter()
+            .map(|(&id, &amount)| {
+                change(self.counts[id], amount, totals[id] as f64 * goal / n as f64)
+            })
+            .sum();
+        size + labels / group.labels.len() as f64
+    }
+}
+
 fn partition(
     records: &[Recording],
     groups: &BTreeMap<PathBuf, String>,
     classes: usize,
     options: SplitOptions,
-) -> Result<Vec<usize>> {
+) -> Result<Vec<Destination>> {
     let n = records.len();
     let fraction = options.val + options.test;
     ensure!(
@@ -115,7 +169,6 @@ fn partition(
     );
     let count = |ratio: f64| ((ratio * n as f64).round() as usize).max(usize::from(ratio > 0.0));
     let (val, test) = (count(options.val), count(options.test));
-    let goal = [n.saturating_sub(val + test).max(1), val, test];
     let mut group_ids = HashMap::new();
     let mut units: Vec<Group> = Vec::new();
     let mut totals = vec![0; classes + 1];
@@ -143,28 +196,24 @@ fn partition(
     // Randomize equal choices, then secure coverage for training. Prefer
     // groups covering multiple labels and avoid taking large groups early.
     units.shuffle(&mut ChaCha8Rng::seed_from_u64(options.seed));
-    units.sort_by_key(|u| {
-        (
-            Reverse(u.labels.keys().filter(|&&id| id < classes).count()),
-            u.records.len(),
-        )
-    });
-    let mut assignment = vec![0; n];
-    let mut sizes = [0usize; 3];
-    let mut counts = vec![[0usize; 3]; classes + 1];
+    units.sort_by_key(|u| (Reverse(u.labels.range(..classes).count()), u.records.len()));
+    let allocation = |destination, goal| Allocation {
+        destination,
+        goal,
+        size: 0,
+        counts: vec![0; classes + 1],
+    };
+    let mut train = allocation(Train, n.saturating_sub(val + test).max(1));
     let mut reserved = Vec::new();
     let mut remaining = Vec::new();
     for unit in &units {
-        if sizes[0] == 0
+        if train.size == 0
             || unit
                 .labels
-                .keys()
-                .any(|&id| id < classes && counts[id][0] == 0)
+                .range(..classes)
+                .any(|(&id, _)| train.counts[id] == 0)
         {
-            sizes[0] += unit.records.len();
-            for (&id, &amount) in &unit.labels {
-                counts[id][0] += amount;
-            }
+            train.add(unit);
             reserved.push(unit);
         } else {
             remaining.push(unit);
@@ -173,19 +222,20 @@ fn partition(
     // Later groups can make an earlier reservation redundant. For example,
     // reserving AB, AC and BD still leaves AB eligible for validation.
     for unit in reserved {
-        let redundant = sizes[0] > unit.records.len()
+        if train.size > unit.records.len()
             && unit
                 .labels
-                .iter()
-                .all(|(&id, &amount)| id == classes || counts[id][0] > amount);
-        if redundant {
-            sizes[0] -= unit.records.len();
+                .range(..classes)
+                .all(|(&id, &amount)| train.counts[id] > amount)
+        {
+            train.size -= unit.records.len();
             for (&id, &amount) in &unit.labels {
-                counts[id][0] -= amount;
+                train.counts[id] -= amount;
             }
             remaining.push(unit);
         }
     }
+    let mut assignment = vec![Train; n];
     let held_out = usize::from(val > 0) + usize::from(test > 0);
     // A minimal training cover need not be the smallest one. If it leaves
     // only one group, look for a pair that can instead be held out together.
@@ -193,14 +243,12 @@ fn partition(
         && remaining.len() == 1
         && let Some(pair) = held_out_pair(&units, &totals)
     {
-        let mut destinations = [1, 2];
+        let mut destinations = [Val, Test];
         if (pair[0].records.len() > pair[1].records.len()) != (val > test) {
             destinations.swap(0, 1);
         }
         for (unit, split) in pair.into_iter().zip(destinations) {
-            for &index in &unit.records {
-                assignment[index] = split;
-            }
+            unit.assign(&mut assignment, split);
         }
         return Ok(assignment);
     }
@@ -209,36 +257,22 @@ fn partition(
         "too few independent groups for the requested splits while keeping every training class. Add recordings or request fewer held-out splits"
     );
 
-    // Assign large groups first. For each candidate, compare the change in
-    // squared error for the split size and its class counts. Scale each error
-    // by the target count to give rare classes influence.
+    // Place large groups first, reserving a group for each still-empty split.
+    let mut splits = [train, allocation(Val, val), allocation(Test, test)];
     remaining.sort_by_key(|u| Reverse(u.records.len()));
     let len = remaining.len();
     for (i, unit) in remaining.into_iter().enumerate() {
-        let missing = (1..3).filter(|&s| goal[s] > 0 && sizes[s] == 0).count();
-        let cost = |s: usize| {
-            let size = change(sizes[s], unit.records.len(), goal[s] as f64);
-            let label_cost: f64 = unit
-                .labels
-                .iter()
-                .map(|(&id, &amount)| {
-                    let expected = totals[id] as f64 * goal[s] as f64 / n as f64;
-                    change(counts[id][s], amount, expected)
-                })
-                .sum();
-            size + label_cost / unit.labels.len() as f64
-        };
-        let split = (0..3)
-            .filter(|&s| sizes[s] < goal[s] && (len - i > missing || sizes[s] == 0))
-            .min_by(|&a, &b| cost(a).total_cmp(&cost(b)))
+        let missing = splits.iter().filter(|s| s.goal > 0 && s.size == 0).count();
+        let best = splits
+            .iter_mut()
+            .filter(|s| s.size < s.goal && (len - i > missing || s.size == 0))
+            .min_by(|a, b| {
+                a.cost(unit, &totals, n)
+                    .total_cmp(&b.cost(unit, &totals, n))
+            })
             .context("no eligible split for recording group")?;
-        sizes[split] += unit.records.len();
-        for &index in &unit.records {
-            assignment[index] = split;
-        }
-        for (&id, &amount) in &unit.labels {
-            counts[id][split] += amount;
-        }
+        best.add(unit);
+        unit.assign(&mut assignment, best.destination);
     }
     Ok(assignment)
 }

@@ -23,14 +23,7 @@ impl AudioNet {
     /// Only call on the predictor's own inference graph. Training, teacher and
     /// export graphs require the original parameters and normalization buffers.
     pub(crate) fn prepare_for_inference(&mut self) {
-        self.encoder.ast.fold();
-        self.encoder.compact.fold();
-        self.encoder.mobilenet.fold();
-        self.encoder.fmn.fold();
-        self.encoder.efficientnet.fold();
-        self.encoder.efficientnet_v2.fold();
-        self.encoder.efficientnet_dual.fold();
-        self.encoder.yolo11.fold();
+        self.encoder.fold();
         self.detector.fold();
     }
 }
@@ -108,8 +101,12 @@ fn split_pointwise(conv: &Conv2d, x: &Tensor<4>) -> Option<Tensor<4>> {
 }
 
 pub(super) trait Fold {
-    fn fold(&mut self);
+    fn fold(&mut self) {}
 }
+
+// Keep CNN6 and Net2d normalization explicit, as in their reference graphs.
+impl Fold for super::Cnn6 {}
+impl Fold for super::Net2d {}
 
 impl<T: Fold> Fold for Option<T> {
     fn fold(&mut self) {

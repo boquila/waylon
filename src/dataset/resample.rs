@@ -73,17 +73,11 @@ pub fn resample(
         }
     } else {
         transform::write_output(output, |stage| {
-            let write = |record: &Recording, stage: &Path, id: &str| {
-                let file = format!("{id}.wav");
-                report.process(record, frontend, Some(&stage.join(&file)))?;
-                Ok(file)
-            };
-            transform::write_mapped(
+            transform::write_dataset(
                 stage,
                 &index,
                 data.task,
-                transform::Clips::Whole,
-                Some(write),
+                transform::AudioOutput::Resample(&mut report),
             )
         })?;
     }
@@ -91,7 +85,7 @@ pub fn resample(
 }
 
 impl ResampleReport {
-    fn process(
+    pub(super) fn process(
         &mut self,
         record: &Recording,
         frontend: Option<&AudioConfig>,

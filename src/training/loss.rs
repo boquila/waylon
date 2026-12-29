@@ -1,13 +1,10 @@
 use super::{
     TrainOptions,
+    checkpoint::Trainer,
     data::{Batch, FrameLabels, Targets},
     distill::Teacher,
 };
-use crate::{
-    ModelId, ModelSpec, ModelTask, Result,
-    dataset::Event,
-    models::{AudioNet, Output},
-};
+use crate::{ModelId, ModelSpec, ModelTask, Result, dataset::Event, models::Output};
 use anyhow::{Context, ensure};
 use burn::tensor::{
     Tensor, TensorData,
@@ -17,12 +14,16 @@ use burn::tensor::{
 mod yolo11;
 
 pub(super) fn loss(
-    net: &AudioNet,
+    trainer: &Trainer,
     batch: Batch,
     spec: &ModelSpec,
     options: &TrainOptions,
     teacher: Option<&Teacher>,
 ) -> Result<Tensor<1>> {
+    let net = &trainer.model;
+    if let Some(target) = &trainer.target {
+        return target.loss(net, batch.input);
+    }
     if options.self_distill_after.is_some() {
         let aux = net
             .auxiliary
@@ -209,9 +210,7 @@ fn contrastive(z: Tensor<2>, temperature: f32) -> Result<Tensor<1>> {
         "contrastive batches require at least two pairs"
     );
     let device = z.device();
-    let norm = z.clone().square().sum_dim(1).clamp_min(1e-12).sqrt();
-    let z = z / norm;
-    let scores = z.clone().matmul(z.transpose()) / temperature - Tensor::eye(n, &device) * 1e6;
+    let scores = super::cosine_similarities(z) / temperature - Tensor::eye(n, &device) * 1e6;
     let mut pairs = vec![0f32; n * n];
     for i in 0..n {
         pairs[n * i + (i ^ 1)] = 1.;

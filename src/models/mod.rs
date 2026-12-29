@@ -21,6 +21,7 @@ pub(crate) mod yolo11;
 
 use crate::{ModelId, ModelTask, Result};
 use anyhow::ensure;
+use ast::Ast;
 use burn::{
     module::Module,
     nn::{Dropout, DropoutConfig, LayerNorm, Linear, LinearConfig},
@@ -32,7 +33,12 @@ use burn::{
 use cnn6::Cnn6;
 use compact::{Compact, Detector};
 use efficientnet::{EfficientNet, PrototypeHead, Variant};
+use efficientnet_dual::EfficientNetDual;
 use efficientnet_v2::{EfficientNetV2, MultiHead};
+use fmn::FrameMobileNet;
+use mobilenet::MobileNetV1;
+use net2d::Net2d;
+use yolo11::Yolo11;
 
 fn batch_norm(norm: &burn::nn::BatchNorm, input: Tensor<4>) -> Tensor<4> {
     #[cfg(feature = "training")]
@@ -56,23 +62,6 @@ pub(crate) enum Family {
 }
 
 impl ModelId {
-    pub(crate) const fn family(self) -> Family {
-        match self {
-            Self::TinyCnn | Self::DsCnn | Self::ResNet => Family::Compact,
-            Self::AstTiny => Family::Ast(ast::Variant::Tiny),
-            Self::AstBase => Family::Ast(ast::Variant::Base),
-            Self::Cnn6 => Family::Cnn6,
-            Self::MobileNetV1 => Family::MobileNetV1,
-            Self::Mn04 | Self::Mn10 | Self::Fmn04 | Self::Fmn10 => Family::MobileNetV3,
-            Self::Net2d => Family::Net2d,
-            Self::Yolo11n | Self::Yolo11s => Family::Yolo11,
-            Self::EfficientNetB0 => Family::EfficientNet(Variant::B0),
-            Self::EfficientNetB3 => Family::EfficientNet(Variant::B3),
-            Self::EfficientNetV2S => Family::EfficientNetV2S,
-            Self::EfficientNetDual => Family::EfficientNetDual,
-        }
-    }
-
     /// Number of floats in the representation of one audio window.
     pub fn embedding_dim(self) -> usize {
         match self.family() {
@@ -128,15 +117,7 @@ impl ModelId {
     }
 
     pub(crate) fn check_shape(self, bins: usize, frames: usize) -> Result<()> {
-        let minimum = |min_bins, min_frames| -> Result<()> {
-            ensure!(
-                bins >= min_bins && frames >= min_frames,
-                "{self} needs at least {min_bins} frequency bins and {min_frames} frames, got {bins} × {frames}"
-            );
-            Ok(())
-        };
-        let grid = [bins, frames];
-        match self.family() {
+        let [min_bins, min_frames] = match self.family() {
             Family::Ast(_) => {
                 ensure!(
                     bins >= ast::PATCH && frames >= ast::PATCH,
@@ -148,134 +129,93 @@ impl ModelId {
                     patches <= 4096,
                     "{self} grid exceeds 4096 patches. Shorten the analysis window"
                 );
+                return Ok(());
             }
-            Family::EfficientNetDual => ensure!(
-                grid == [192, 511],
-                "{self} expects 192 frequency bins × 511 frames"
-            ),
-            Family::MobileNetV3 => ensure!(
-                grid == [128, 1000],
-                "{self} expects 128 mel bands × 1000 frames"
-            ),
-            Family::Yolo11 => {
-                ensure!(grid == [256, 256], "{self} expects a 256 × 256 spectrogram")
+            Family::EfficientNetDual | Family::MobileNetV3 | Family::Yolo11 | Family::Net2d => {
+                let [rows, cols] = self.default_input_size();
+                ensure!(
+                    [bins, frames] == [rows, cols],
+                    "{self} expects a {rows} × {cols} spectrogram, got {bins} × {frames}"
+                );
+                return Ok(());
             }
-            Family::Net2d => ensure!(
-                grid == [128, 500],
-                "{self} expects 128 frequency bins × 500 frames"
-            ),
             Family::EfficientNetV2S => {
-                ensure!(bins == 224, "{self} expects 224 rows");
-                minimum(32, 8)?;
+                let rows = self.audio_config().n_bins;
+                ensure!(bins == rows, "{self} expects {rows} rows");
+                [32, 8]
             }
-            Family::Cnn6 => minimum(16, 16)?,
-            Family::MobileNetV1 => minimum(1, 1)?,
-            Family::EfficientNet(_) => minimum(3, 3)?,
-            Family::Compact => minimum(32, 8)?,
-        }
+            Family::Cnn6 => [16, 16],
+            Family::MobileNetV1 => [1, 1],
+            Family::EfficientNet(_) => [3, 3],
+            Family::Compact => [32, 8],
+        };
+        ensure!(
+            bins >= min_bins && frames >= min_frames,
+            "{self} needs at least {min_bins} frequency bins and {min_frames} frames, got {bins} × {frames}"
+        );
         Ok(())
     }
 }
 
-/// A spatial encoder and its architecture-specific pooling operation.
-// Burn field names are tensor paths. Set just one family and keep the rest
-// pointer-sized so training, EMA and resume fit on the stack.
-#[derive(Module, Debug)]
-pub struct Encoder {
-    ast: Option<Box<ast::Ast>>,
-    compact: Option<Box<Compact>>,
-    cnn6: Option<Box<Cnn6>>,
-    mobilenet: Option<Box<mobilenet::MobileNetV1>>,
-    fmn: Option<Box<fmn::FrameMobileNet>>,
-    efficientnet: Option<Box<EfficientNet>>,
-    efficientnet_dual: Option<Box<efficientnet_dual::EfficientNetDual>>,
-    efficientnet_v2: Option<Box<EfficientNetV2>>,
-    pub(crate) net2d: Option<Box<net2d::Net2d>>,
-    pub(crate) yolo11: Option<Box<yolo11::Yolo11>>,
+// Each family chooses a checkpoint path, constructor and spatial forward method.
+macro_rules! encoders {
+    (
+        new($id:ident, [$bins:ident, $frames:ident], $classes:ident, $device:ident);
+        $($family:pat => $key:ident: $model:ident($($arg:expr),*).$spatial:ident;)+
+    ) => {
+        /// A spatial encoder and its architecture-specific pooling operation.
+        /// Construct through [`AudioNet::new`] to check the input and head together.
+        #[derive(Module, Debug)]
+        #[non_exhaustive]
+        #[allow(non_camel_case_types, reason = "Burn uses variant names as checkpoint paths")]
+        pub enum Encoder {
+            $(#[doc(hidden)] #[non_exhaustive] $key(Box<$model>),)+
+        }
+
+        impl Encoder {
+            fn new($id: ModelId, [$bins, $frames]: [usize; 2], $classes: usize, $device: &Device) -> Self {
+                match $id.family() {
+                    $($family => Self::$key(Box::new($model::new($($arg),*))),)+
+                }
+            }
+
+            pub fn spatial(&self, x: Tensor<4>) -> Tensor<4> {
+                match self { $(Self::$key(model) => model.$spatial(x),)+ }
+            }
+
+            #[cfg(feature = "training")]
+            fn freeze_first(&mut self, count: usize) {
+                match self { $(Self::$key(model) => model.freeze_first(count),)+ }
+            }
+        }
+
+        impl fold::Fold for Encoder {
+            fn fold(&mut self) {
+                match self { $(Self::$key(model) => model.fold(),)+ }
+            }
+        }
+    };
+}
+
+encoders! {
+    new(id, [bins, frames], classes, device);
+    Family::Compact => compact: Compact(id, device).forward;
+    Family::Ast(v) => ast: Ast(v, bins, frames, device).spatial;
+    Family::Cnn6 => cnn6: Cnn6(bins, device).forward;
+    Family::MobileNetV1 => mobilenet: MobileNetV1(device).forward;
+    Family::MobileNetV3 => fmn: FrameMobileNet(id, device).forward;
+    Family::Net2d => net2d: Net2d(classes, device).spatial;
+    Family::Yolo11 => yolo11: Yolo11(id, classes, device).spatial;
+    Family::EfficientNet(v) => efficientnet: EfficientNet(v, device).forward;
+    Family::EfficientNetV2S => efficientnet_v2: EfficientNetV2(device).forward;
+    Family::EfficientNetDual => efficientnet_dual: EfficientNetDual(device).forward;
 }
 
 impl Encoder {
-    fn new(id: ModelId, [bins, frames]: [usize; 2], classes: usize, device: &Device) -> Self {
-        let mut encoder = Self {
-            ast: None,
-            compact: None,
-            cnn6: None,
-            mobilenet: None,
-            fmn: None,
-            efficientnet: None,
-            efficientnet_dual: None,
-            efficientnet_v2: None,
-            net2d: None,
-            yolo11: None,
-        };
-        match id.family() {
-            Family::Compact => encoder.compact = Some(Box::new(Compact::new(id, device))),
-            Family::Ast(variant) => {
-                encoder.ast = Some(Box::new(ast::Ast::new(variant, bins, frames, device)))
-            }
-            Family::Cnn6 => encoder.cnn6 = Some(Box::new(Cnn6::new(bins, device))),
-            Family::MobileNetV1 => {
-                encoder.mobilenet = Some(Box::new(mobilenet::MobileNetV1::new(device)))
-            }
-            Family::MobileNetV3 => {
-                encoder.fmn = Some(Box::new(fmn::FrameMobileNet::new(id, device)))
-            }
-            Family::Net2d => encoder.net2d = Some(Box::new(net2d::Net2d::new(classes, device))),
-            Family::Yolo11 => {
-                encoder.yolo11 = Some(Box::new(yolo11::Yolo11::new(id, classes, device)))
-            }
-            Family::EfficientNet(variant) => {
-                encoder.efficientnet = Some(Box::new(EfficientNet::new(variant, device)))
-            }
-            Family::EfficientNetV2S => {
-                encoder.efficientnet_v2 = Some(Box::new(EfficientNetV2::new(device)))
-            }
-            Family::EfficientNetDual => {
-                encoder.efficientnet_dual =
-                    Some(Box::new(efficientnet_dual::EfficientNetDual::new(device)))
-            }
-        }
-        encoder
-    }
-
-    pub fn spatial(&self, x: Tensor<4>) -> Tensor<4> {
-        if let Some(model) = &self.ast {
-            return model.encode(x).0;
-        }
-        if let Some(model) = &self.efficientnet_dual {
-            return model.forward(x);
-        }
-        if let Some(model) = &self.mobilenet {
-            return model.forward(x);
-        }
-        if let Some(model) = &self.fmn {
-            return model.forward(x);
-        }
-        if let Some(model) = &self.efficientnet_v2 {
-            return model.forward(x);
-        }
-        if let Some(net) = &self.net2d {
-            return net.spatial(x);
-        }
-        if let Some(net) = &self.yolo11 {
-            return net.spatial(x);
-        }
-        if let Some(cnn) = &self.compact {
-            return cnn.forward(x);
-        }
-        if let Some(cnn) = &self.cnn6 {
-            return cnn.forward(x);
-        }
-        self.efficientnet
-            .as_ref()
-            .expect("encoder variant")
-            .forward(x)
-    }
-
     /// Return the patch grid and pooled embedding in one forward pass.
     /// Transformers pool the special tokens separately from patch tokens.
     pub fn encode(&self, x: Tensor<4>) -> (Tensor<4>, Tensor<2>) {
-        if let Some(model) = &self.ast {
+        if let Self::ast(model) = self {
             return model.encode(x);
         }
         let spatial = self.spatial(x);
@@ -284,26 +224,20 @@ impl Encoder {
     }
 
     pub(crate) fn pool(&self, spatial: Tensor<4>) -> Tensor<2> {
-        if let Some(model) = &self.efficientnet_dual {
-            return model.pool(spatial);
+        match self {
+            Self::compact(_) => Compact::pool(spatial),
+            Self::cnn6(model) => model.pool(spatial),
+            Self::efficientnet_dual(model) => model.pool(spatial),
+            Self::efficientnet_v2(model) => model.pool(spatial),
+            _ => spatial.mean_dims(&[2, 3]).flatten(1, 3),
         }
-        if let Some(model) = &self.efficientnet_v2 {
-            return model.pool(spatial);
-        }
-        if let Some(cnn) = &self.cnn6 {
-            return cnn.pool(spatial);
-        }
-        if self.compact.is_some() {
-            return Compact::pool(spatial);
-        }
-        spatial.mean_dims(&[2, 3]).flatten(1, 3)
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<2> {
-        if let Some(model) = &self.ast {
-            return model.pooled(x);
+        match self {
+            Self::ast(model) => model.pooled(x),
+            _ => self.pool(self.spatial(x)),
         }
-        self.pool(self.spatial(x))
     }
 }
 
@@ -343,6 +277,8 @@ pub enum Output {
     Dense(Tensor<4>),
     Embeddings(Tensor<2>),
 }
+
+type Encoded = (Tensor<4>, Tensor<2>);
 
 impl AudioNet {
     #[cfg(feature = "training")]
@@ -422,7 +358,7 @@ impl AudioNet {
                     net.classifier_dropout = Some(DropoutConfig::new(0.2).init());
                     net.classifier = Some(fmn::linear(width, classes, device));
                 } else {
-                    if net.encoder.ast.is_some() {
+                    if matches!(net.encoder, Encoder::ast(_)) {
                         net.classifier_norm = Some(ast::norm(dim, device));
                     }
                     net.classifier = Some(linear());
@@ -434,7 +370,7 @@ impl AudioNet {
             }
             ModelTask::Detect => {
                 // Net2d and YOLO11 include their own detection heads.
-                if net.encoder.compact.is_some() {
+                if matches!(net.encoder, Encoder::compact(_)) {
                     net.detector = Some(Detector::new(id, classes, device));
                 }
             }
@@ -450,70 +386,51 @@ impl AudioNet {
 
     /// Run the task head without retaining intermediate features.
     pub fn forward(&self, input: Tensor<4>) -> Output {
-        self.run(input, None)
+        self.run(input, false).1
     }
 
     /// Return the task output, spatial grid and pooled vector in one pass.
     pub fn forward_with_features(&self, input: Tensor<4>) -> (Output, Tensor<4>, Tensor<2>) {
-        let mut features = None;
-        let output = self.run(input, Some(&mut |x, pooled| features = Some((x, pooled))));
+        let (features, output) = self.run(input, true);
         let (grid, embedding) = features.expect("all encoders expose features");
         (output, grid, embedding)
     }
 
-    fn run(
-        &self,
-        input: Tensor<4>,
-        mut capture: Option<&mut dyn FnMut(Tensor<4>, Tensor<2>)>,
-    ) -> Output {
-        let mut spatial_only = |x: &Tensor<4>| {
-            if let Some(capture) = capture.as_deref_mut() {
-                capture(x.clone(), self.encoder.pool(x.clone()));
+    fn run(&self, input: Tensor<4>, capture: bool) -> (Option<Encoded>, Output) {
+        // Dense heads use only the grid. Pool it only when features were requested.
+        let spatial = |x: &Tensor<4>| capture.then(|| (x.clone(), self.encoder.pool(x.clone())));
+        let frames = |grid| self.frame_logits(self.frame_features(grid));
+        match (&self.encoder, &self.detector, &self.prototypes) {
+            (Encoder::net2d(model), _, _) => {
+                let grid = model.spatial(input);
+                (spatial(&grid), Output::Dense(model.head(grid)))
             }
-        };
-        if let Some(model) = &self.encoder.net2d {
-            let grid = model.spatial(input);
-            spatial_only(&grid);
-            return Output::Dense(model.head(grid));
-        }
-        if let Some(model) = &self.encoder.yolo11 {
-            let (raw, grid) = model.forward(input);
-            spatial_only(&grid);
-            return Output::Dense(raw);
-        }
-        if let Some(head) = &self.detector {
-            let pyramid = self
-                .encoder
-                .compact
-                .as_ref()
-                .expect("dense backbone")
-                .pyramid(input);
-            spatial_only(&pyramid[2]);
-            return Output::Dense(head.forward(pyramid));
-        }
-        if let Some(head) = &self.prototypes {
-            let grid = self.encoder.spatial(input);
-            spatial_only(&grid);
-            return Output::Logits(head.forward(grid));
-        }
-        if self.temporal {
-            if let Some(capture) = capture {
+            (Encoder::yolo11(model), _, _) => {
+                let (raw, grid) = model.forward(input);
+                (spatial(&grid), Output::Dense(raw))
+            }
+            (Encoder::compact(model), Some(head), _) => {
+                let pyramid = model.pyramid(input);
+                (spatial(&pyramid[2]), Output::Dense(head.forward(pyramid)))
+            }
+            (_, _, Some(head)) => {
+                let grid = self.encoder.spatial(input);
+                (spatial(&grid), Output::Logits(head.forward(grid)))
+            }
+            _ if !capture && self.temporal => (None, frames(self.encoder.spatial(input))),
+            _ if !capture && self.multihead.is_none() => {
+                (None, self.forward_embedding(self.encoder.forward(input)))
+            }
+            _ => {
                 let (grid, embedding) = self.encoder.encode(input);
-                capture(grid.clone(), embedding);
-                return self.frame_logits(self.frame_features(grid));
+                let features = capture.then(|| (grid.clone(), embedding.clone()));
+                let output = match &self.multihead {
+                    Some(head) => Output::Logits(head.forward(grid, embedding)),
+                    None if self.temporal => frames(grid),
+                    None => self.forward_embedding(embedding),
+                };
+                (features, output)
             }
-            return self.frame_logits(self.frame_features(self.encoder.spatial(input)));
-        }
-        if self.multihead.is_none() && capture.is_none() {
-            return self.forward_embedding(self.encoder.forward(input));
-        }
-        let (grid, embedding) = self.encoder.encode(input);
-        if let Some(capture) = capture {
-            capture(grid.clone(), embedding.clone());
-        }
-        match &self.multihead {
-            Some(head) => Output::Logits(head.forward(grid, embedding)),
-            None => self.forward_embedding(embedding),
         }
     }
 
@@ -534,7 +451,7 @@ impl AudioNet {
         // Keep the compact encoders' four frequency bands at every time step.
         // Other backbones project one vector per column of the feature grid.
         let [_, _, bins, frames] = grid.dims();
-        if self.encoder.compact.is_some() {
+        if matches!(self.encoder, Encoder::compact(_)) {
             burn::tensor::module::adaptive_avg_pool2d(grid, [Compact::BANDS, frames])
         } else if bins == 1 {
             grid
@@ -556,10 +473,7 @@ impl AudioNet {
         } else if self.multihead.is_some() || self.prototypes.is_some() {
             self.encoder.spatial(input)
         } else {
-            self.encoder
-                .forward(input)
-                .unsqueeze_dim::<3>(2)
-                .unsqueeze_dim(3)
+            self.encoder.forward(input).unsqueeze_dims(&[2, 3])
         }
     }
 
@@ -594,6 +508,35 @@ mod tests {
     use clap::ValueEnum;
 
     #[test]
+    fn encoder_checkpoint_paths_round_trip() -> Result<()> {
+        use ModelTask::{Detect, Tag};
+        use burn_store::{BurnpackStore, ModuleSnapshot};
+
+        // Select one historical tensor per family, leaving large weights lazy.
+        for &id in ModelId::value_variants() {
+            let key = match id.family() {
+                Family::Compact => "compact.stages.0.project.conv.weight",
+                Family::Ast(_) => "ast.cls_token",
+                Family::Cnn6 => "cnn6.mel_norm.gamma",
+                Family::MobileNetV1 => "mobilenet.layers.0.conv.weight",
+                Family::MobileNetV3 => "fmn.stem.conv.weight",
+                Family::Net2d => "net2d.down.0.conv.weight",
+                Family::Yolo11 => "yolo11.model_0.conv.weight",
+                Family::EfficientNet(_) => "efficientnet.stem.conv.weight",
+                Family::EfficientNetV2S => "efficientnet_v2.stem.conv.weight",
+                Family::EfficientNetDual => "efficientnet_dual.magnitude_scaling",
+            };
+            let path = format!("encoder.{key}");
+            let task = if id.supports(Tag) { Tag } else { Detect };
+            let model = || AudioNet::new(id, task, 2, id.default_input_size(), 0, &Device::flex());
+            let mut store = BurnpackStore::from_bytes(None).with_full_path(&path);
+            model()?.save_into(&mut store)?;
+            assert_eq!(model()?.load_from(&mut store)?.applied, [path], "{id}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn small_graphs_support_odd_window_shapes() {
         let device = Device::flex();
         for id in [ModelId::TinyCnn, ModelId::DsCnn, ModelId::ResNet] {
@@ -604,14 +547,17 @@ mod tests {
                 let (output, grid, embedding) = net.forward_with_features(input);
                 assert_eq!(grid.dims(), [2, id.embedding_dim() / 4, 4, 4]);
                 assert_eq!(embedding.dims(), [2, id.embedding_dim()]);
-                match output {
-                    Output::Logits(x) => assert_eq!(x.dims(), [2, 3]),
-                    Output::Frames(x) => assert_eq!(x.dims(), [2, 4, 3]),
-                    Output::Dense(x) => assert_eq!(x.dims(), [2, 7, 16, 18]),
-                    Output::Embeddings(x) => {
+                match (task, output) {
+                    (ModelTask::Classify | ModelTask::Tag, Output::Logits(x)) => {
+                        assert_eq!(x.dims(), [2, 3])
+                    }
+                    (ModelTask::Segment, Output::Frames(x)) => assert_eq!(x.dims(), [2, 4, 3]),
+                    (ModelTask::Detect, Output::Dense(x)) => assert_eq!(x.dims(), [2, 7, 16, 18]),
+                    (ModelTask::Embeddings, Output::Embeddings(x)) => {
                         assert_eq!(x.dims(), [2, id.embedding_dim()]);
                         assert_eq!(net.project(x).unwrap().dims(), [2, 128]);
                     }
+                    _ => panic!("{id} returned the wrong output for {task}"),
                 }
             }
         }

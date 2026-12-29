@@ -28,10 +28,6 @@ impl Ema {
     }
 }
 
-pub(super) fn snapshot(model: &AudioNet, ema: Option<&Ema>) -> AudioNet {
-    ema.map_or(model, |average| &average.0).inference_snapshot()
-}
-
 /// Self-supervised targets estimate their own normalization statistics.
 pub(super) fn update_trainable<M: Module>(target: &mut M, online: &M, decay: f32) -> Result<()> {
     *target = blend(target.clone(), online, decay, true)?;

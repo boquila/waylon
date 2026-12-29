@@ -100,6 +100,7 @@ impl Tile<'_> {
 
 pub(super) struct Loader<'a> {
     spec: &'a ModelSpec,
+    options: &'a TrainOptions,
     records: &'a [Recording],
     /// Only finite detector probes reorder sources and cache partial recordings.
     /// Each selected cache slot maps to (recording, resampled start).
@@ -109,13 +110,11 @@ pub(super) struct Loader<'a> {
     pub(super) remaining_pcm_mb: usize,
     cached: Option<probe::Features>,
     entries: Vec<Index>,
+    /// Number of spectrograms per example, including both contrastive views.
+    views: usize,
     balanced_draws: usize,
     background: Option<Storage>,
     frontend: Frontend,
-    augment: &'a AugmentConfig,
-    bag_size: usize,
-    seed: u64,
-    self_distill_after: Option<usize>,
     pool: rayon::ThreadPool,
 }
 
@@ -158,12 +157,20 @@ impl Batch<TensorData> {
     }
 }
 
-struct Example {
+struct Example<F = Vec<f32>> {
     sources: Vec<usize>,
-    features: Vec<f32>,
+    features: F,
     labels: Vec<f32>,
     events: Vec<Event>,
     frames: Option<FrameLabels>,
+}
+
+// Mix both directions from the original values, without cloning either bag.
+fn mix_pair(a: &mut [f32], b: &mut [f32], weight: f32) {
+    let mix = |x, y| x * weight + (1. - weight) * y;
+    for (x, y) in a.iter_mut().zip(b) {
+        (*x, *y) = (mix(*x, *y), mix(*y, *x));
+    }
 }
 
 /// Cache what fits. Repeated random access needs a seekable spill file.
@@ -268,12 +275,6 @@ fn stream_crop(
     Ok(crop)
 }
 
-fn crop(samples: &[f32], start: usize, size: usize) -> Vec<f32> {
-    let mut data = samples[start..(start + size).min(samples.len())].to_vec();
-    data.resize(size, 0.);
-    data
-}
-
 fn read_samples(path: &TempPath, start: usize, out: &mut [f32]) -> Result<()> {
     let mut file = std::fs::File::open(path)?;
     file.seek(SeekFrom::Start(start as u64 * 4))?;
@@ -341,15 +342,19 @@ impl<'a> Loader<'a> {
         let mut space = options.cache_mb.saturating_mul(SAMPLES_PER_MIB);
         let localized = matches!(spec.task, ModelTask::Detect | ModelTask::Segment);
         let tiled = localized || spec.task == ModelTask::Embeddings;
-        let bag_size = options.bag_size;
+        let views = if spec.task == ModelTask::Embeddings {
+            2
+        } else {
+            options.bag_size
+        };
         ensure!(
-            bag_size > 0
-                && bag_size
+            views > 0
+                && views
                     <= (isize::MAX as usize / size_of::<f32>())
                         / cfg.n_bins
                         / cfg.frames()
                         / options.batch_size,
-            "bag-size exceeds the maximum batch size for this frontend"
+            "maximum batch size exceeded for this frontend. Reduce --batch or --bag-size"
         );
         let frontend = Frontend::new(cfg.clone())?;
         let probes = if localized && limit != usize::MAX {
@@ -371,7 +376,7 @@ impl<'a> Loader<'a> {
             };
             // A whole short clip can be decoded on demand. A partial probe
             // must keep its exact span, even when the RAM budget is zero.
-            let spill = (tiled || bag_size > 1).then_some(if span.is_none() { size } else { 0 });
+            let spill = (tiled || views > 1).then_some(if span.is_none() { size } else { 0 });
             let (cached, info) = cache_pcm(&rec.path, cfg.sample_rate, &mut space, spill, span)?;
             if localized {
                 rec.validate_info(info, cfg)?;
@@ -407,6 +412,7 @@ impl<'a> Loader<'a> {
             .build()?;
         Ok(Self {
             spec,
+            options,
             // Secondary mixture sources must come from the same prefix.
             records: if spans.is_empty() {
                 &records[..storage.len()]
@@ -419,12 +425,9 @@ impl<'a> Loader<'a> {
             cached: None,
             balanced_draws: (entries.len() as f64 * f64::from(options.balance)).round() as usize,
             entries,
+            views,
             background,
             frontend,
-            augment: &options.augment,
-            bag_size,
-            seed: options.seed,
-            self_distill_after: options.self_distill_after,
             pool,
         })
     }
@@ -435,7 +438,7 @@ impl<'a> Loader<'a> {
 
     pub fn order(&self, epoch: usize) -> Vec<usize> {
         let mut order: Vec<_> = (0..self.len()).collect();
-        let mut random = rng(self.seed, epoch, u64::MAX);
+        let mut random = rng(self.options.seed, epoch, u64::MAX);
         if self.balanced_draws < order.len() {
             order.shuffle(&mut random);
         }
@@ -475,29 +478,25 @@ impl<'a> Loader<'a> {
         order
     }
 
-    fn sample(&self, entry: &Index, rng: &mut impl Rng) -> Result<Vec<f32>> {
+    fn sample(
+        &self,
+        recording: usize,
+        start: Option<usize>,
+        rng: &mut impl Rng,
+    ) -> Result<Vec<f32>> {
         let cfg = &self.spec.audio;
         let size = cfg.window_samples();
-        let mut start = |length: usize| {
-            entry
-                .start
-                .unwrap_or_else(|| rng.random_range(0..=length.saturating_sub(size)))
-        };
-        Ok(match &self.storage[entry.recording] {
-            Storage::Memory(samples) => crop(samples, start(samples.len()), size),
-            Storage::Source(len) => {
-                // A partial detector span is always cached in RAM or on disk.
-                debug_assert!(self.spans.is_empty());
-                let rec = &self.records[entry.recording];
-                stream_crop(rec, cfg.sample_rate, *len, start(*len), size)?
-            }
-            Storage::Disk(path, len) => {
-                let offset = start(*len);
-                let mut samples = vec![0.; size];
-                read_samples(path, offset, &mut samples[..size.min(len - offset)])?;
-                samples
-            }
-        })
+        let storage = &self.storage[recording];
+        let len = storage.len();
+        let start = start.unwrap_or_else(|| rng.random_range(0..=len.saturating_sub(size)));
+        if matches!(storage, Storage::Source(_)) {
+            // A partial detector span is always cached in RAM or on disk.
+            debug_assert!(self.spans.is_empty());
+            return stream_crop(&self.records[recording], cfg.sample_rate, len, start, size);
+        }
+        let mut samples = vec![0.; size];
+        storage.copy_samples(start, &mut samples[..size.min(len - start)])?;
+        Ok(samples)
     }
 
     /// Map a dense training tile to the recording and real source bounds,
@@ -524,7 +523,9 @@ impl<'a> Loader<'a> {
     }
 
     fn warmup(&self, epoch: usize) -> bool {
-        self.self_distill_after.is_some_and(|end| epoch <= end)
+        self.options
+            .self_distill_after
+            .is_some_and(|end| epoch <= end)
     }
 
     fn mark_labels(&self, recording: usize, labels: &mut [f32]) {
@@ -535,34 +536,40 @@ impl<'a> Loader<'a> {
 
     #[cfg(test)]
     fn example(&self, index: usize, epoch: usize) -> Result<Example> {
-        self.example_at(index, epoch, index)
+        let cfg = &self.spec.audio;
+        let features = vec![0.; self.views * cfg.n_bins * cfg.frames()];
+        self.example_at(index, epoch, index, features)
     }
 
-    fn example_at(&self, index: usize, epoch: usize, stream: usize) -> Result<Example> {
-        let mut rng = rng(self.seed, epoch, stream as u64);
+    fn example_at<F: AsMut<[f32]>>(
+        &self,
+        index: usize,
+        epoch: usize,
+        stream: usize,
+        mut features: F,
+    ) -> Result<Example<F>> {
+        let mut rng = rng(self.options.seed, epoch, stream as u64);
+        let augment = &self.options.augment;
         let entry = &self.entries[index];
         let cfg = &self.spec.audio;
         let starts_for = |item: &Index, rng: &mut ChaCha8Rng| {
             bag_starts(
                 self.storage[item.recording].len(),
                 cfg.window_samples(),
-                self.bag_size,
+                self.options.bag_size,
                 rng,
             )
         };
         let starts = starts_for(entry, &mut rng);
         let mut samples = self.sample(
-            &Index {
-                recording: entry.recording,
-                start: starts.first().copied().or(entry.start),
-            },
+            entry.recording,
+            starts.first().copied().or(entry.start),
             &mut rng,
         )?;
         // Pair whole bags so a recording's tags never refer to a third
         // source absent from the model input. Overlay keeps both hard
         // targets, as in https://arxiv.org/abs/2508.04665 (section 2.1).
-        let overlay = self
-            .augment
+        let overlay = augment
             .overlay_pair(index, self.len(), &mut rng)
             .map(|(i, weight)| (&self.entries[i], weight));
         let mut paired_starts = overlay
@@ -579,7 +586,7 @@ impl<'a> Loader<'a> {
             }
         }
         if self.warmup(epoch) {
-            let mixture = if self.augment == &AugmentConfig::disabled() {
+            let mixture = if augment == &AugmentConfig::disabled() {
                 vec![(entry.recording, 1.)]
             } else {
                 super::pretraining::mixture(entry.recording, self.records.len(), &mut rng)
@@ -590,13 +597,7 @@ impl<'a> Loader<'a> {
                     *sample *= mixture[0].1;
                 }
                 for &(recording, weight) in &mixture[1..] {
-                    let other = self.sample(
-                        &Index {
-                            recording,
-                            start: None,
-                        },
-                        &mut rng,
-                    )?;
+                    let other = self.sample(recording, None, &mut rng)?;
                     for (dst, src) in samples.iter_mut().zip(other) {
                         *dst += weight * src;
                     }
@@ -620,18 +621,16 @@ impl<'a> Loader<'a> {
             }
         }
         let mut frames = None;
-        let mut view = |mut data: Vec<f32>, rng: &mut ChaCha8Rng| -> Result<Vec<f32>> {
+        let mut slots = features
+            .as_mut()
+            .chunks_exact_mut(cfg.n_bins * cfg.frames());
+        let mut view = |mut data: Vec<f32>, rng: &mut ChaCha8Rng| -> Result<()> {
             if let Some((other, weight)) = overlay {
-                let clip = self.sample(
-                    &Index {
-                        recording: other.recording,
-                        start: paired_starts.next().or(other.start),
-                    },
-                    rng,
-                )?;
+                let clip =
+                    self.sample(other.recording, paired_starts.next().or(other.start), rng)?;
                 blend(&mut data, &clip, weight);
             }
-            let timing = self.augment.waveform_with_timing(
+            let timing = augment.waveform_with_timing(
                 &mut data,
                 &mut events,
                 cfg.sample_rate,
@@ -660,7 +659,7 @@ impl<'a> Loader<'a> {
                     .map_or([0., 0.], |s| [s.start_time, s.end_time]);
                 frames = Some(FrameLabels { valid, intervals });
             }
-            if self.augment.speed > 0. {
+            if augment.speed > 0. {
                 // A shifted pitch may leave a detector's narrower passband.
                 events.retain_mut(|event| {
                     event.low_freq = event.low_freq.max(cfg.f_min);
@@ -668,30 +667,21 @@ impl<'a> Loader<'a> {
                     event.low_freq < event.high_freq
                 });
             }
-            let mut features = self.frontend.extract(&data)?;
-            self.augment
-                .spectrogram(&mut features, cfg.n_bins, cfg.frames(), rng);
-            Ok(features)
+            let slot = slots.next().context("missing training feature slot")?;
+            self.frontend.extract_into(&data, slot)?;
+            augment.spectrogram(slot, cfg.n_bins, cfg.frames(), rng);
+            Ok(())
         };
-        let features = if self.spec.task == ModelTask::Embeddings {
+        if self.spec.task == ModelTask::Embeddings {
             // Adjacent rows are independent augmented views of the same crop.
-            let mut first = view(samples.clone(), &mut rng)?;
-            first.extend(view(samples, &mut rng)?);
-            first
-        } else {
-            let mut features = view(samples, &mut rng)?;
-            for start in starts.into_iter().skip(1) {
-                let clip = self.sample(
-                    &Index {
-                        recording: entry.recording,
-                        start: Some(start),
-                    },
-                    &mut rng,
-                )?;
-                features.extend(view(clip, &mut rng)?);
-            }
-            features
-        };
+            view(samples.clone(), &mut rng)?;
+        }
+        view(samples, &mut rng)?;
+        for start in starts.into_iter().skip(1) {
+            let clip = self.sample(entry.recording, Some(start), &mut rng)?;
+            view(clip, &mut rng)?;
+        }
+        debug_assert_eq!(slots.len(), 0);
         Ok(Example {
             sources,
             features,
@@ -708,9 +698,9 @@ impl<'a> Loader<'a> {
         scope: &'s std::thread::Scope<'s, 'env>,
         order: &'env [usize],
         epoch: usize,
-        size: usize,
-        prefetch: usize,
     ) -> impl Iterator<Item = Result<Batch<TensorData>>> + 's {
+        let size = self.options.batch_size;
+        let prefetch = self.options.prefetch;
         let chunks = order.chunks(size).enumerate();
         let queue = if prefetch == 0 || chunks.len() <= 1 {
             None
@@ -753,61 +743,53 @@ impl<'a> Loader<'a> {
                 offset + i
             }
         };
+        // Each worker writes its bag or pair directly in the final batch.
+        let cfg = &self.spec.audio;
+        let shape = [ids.len() * self.views, 1, cfg.n_bins, cfg.frames()];
+        let width = self.views * cfg.n_bins * cfg.frames();
+        let mut features = vec![0.; ids.len() * width];
+        let slots = features.par_chunks_exact_mut(width);
         let mut rows = self.pool.install(|| {
-            ids.par_iter()
+            slots
+                .zip_eq(ids)
                 .enumerate()
-                .map(|(i, &id)| self.example_at(id, epoch, stream(i)))
+                .map(|(i, (row, &id))| self.example_at(id, epoch, stream(i), row))
                 .collect::<Result<Vec<_>>>()
         })?;
-        if self.augment.mixup > 0. {
-            let mut rng = rng(self.seed, epoch, u64::MAX - 1 - stream(0) as u64);
+        let mixup = self.options.augment.mixup;
+        if mixup > 0. {
+            let mut rng = rng(self.options.seed, epoch, u64::MAX - 1 - stream(0) as u64);
             for [a, b] in rows.as_chunks_mut::<2>().0 {
-                if rng.random_bool(f64::from(self.augment.mixup)) {
+                if rng.random_bool(f64::from(mixup)) {
                     let weight = rng.random_range(0.5..1.);
-                    let original = a.features.clone();
-                    let labels = a.labels.clone();
-                    blend(&mut a.features, &b.features, weight);
-                    blend(&mut a.labels, &b.labels, weight);
-                    blend(&mut b.features, &original, weight);
-                    blend(&mut b.labels, &labels, weight);
+                    mix_pair(a.features, b.features, weight);
+                    mix_pair(&mut a.labels, &mut b.labels, weight);
                 }
             }
         }
-        let cfg = &self.spec.audio;
-        let count = ids.len()
-            * if self.spec.task == ModelTask::Embeddings {
-                2
-            } else {
-                self.bag_size
-            };
-        let shape = [count, 1, cfg.n_bins, cfg.frames()];
-        let mut features = Vec::with_capacity(count * cfg.n_bins * cfg.frames());
-        let labels = || Vec::with_capacity(ids.len() * self.spec.class_names.len());
-        let mut targets = match self.spec.task {
-            ModelTask::Classify if self.warmup(epoch) => Targets::Warmup {
-                labels: labels(),
-                sources: Vec::with_capacity(ids.len()),
-            },
-            ModelTask::Classify | ModelTask::Tag => Targets::Labels(labels()),
-            ModelTask::Detect => Targets::Events(Vec::with_capacity(ids.len())),
-            ModelTask::Segment => Targets::Frames(Vec::with_capacity(ids.len())),
+        let targets = match self.spec.task {
+            ModelTask::Classify | ModelTask::Tag => {
+                let mut labels = Vec::with_capacity(ids.len() * self.spec.class_names.len());
+                for row in &rows {
+                    labels.extend_from_slice(&row.labels);
+                }
+                if self.warmup(epoch) {
+                    Targets::Warmup {
+                        labels,
+                        sources: rows.into_iter().map(|row| row.sources).collect(),
+                    }
+                } else {
+                    Targets::Labels(labels)
+                }
+            }
+            ModelTask::Detect => Targets::Events(rows.into_iter().map(|row| row.events).collect()),
+            ModelTask::Segment => Targets::Frames(
+                rows.into_iter()
+                    .map(|row| row.frames.context("missing segmentation labels"))
+                    .collect::<Result<_>>()?,
+            ),
             ModelTask::Embeddings => Targets::Pairs,
         };
-        for example in rows {
-            features.extend(example.features);
-            match &mut targets {
-                Targets::Labels(labels) => labels.extend(example.labels),
-                Targets::Warmup { labels, sources } => {
-                    labels.extend(example.labels);
-                    sources.push(example.sources);
-                }
-                Targets::Events(events) => events.push(example.events),
-                Targets::Frames(frames) => {
-                    frames.push(example.frames.context("missing segmentation labels")?);
-                }
-                Targets::Pairs => {}
-            }
-        }
         Ok(Batch {
             input: TensorData::new(features, shape),
             encoded: false,
@@ -819,15 +801,17 @@ impl<'a> Loader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Audio, ModelId};
+    use crate::{Audio, ModelId, dataset::Dataset};
+
+    fn demo(task: ModelTask) -> Result<(tempfile::TempDir, Dataset)> {
+        let dir = tempfile::tempdir()?;
+        let path = crate::dataset::demo(dir.path().join("clips"), task)?;
+        Ok((dir, Dataset::load(path)?))
+    }
 
     #[test]
     fn background_shares_the_pcm_budget_and_disk_replays_the_same_draws() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let data = crate::dataset::Dataset::load(crate::dataset::demo(
-            dir.path().join("clips"),
-            ModelTask::Classify,
-        )?)?;
+        let (dir, data) = demo(ModelTask::Classify)?;
         let mut spec = ModelSpec::new(ModelId::TinyCnn, data.task, data.class_names);
         spec.audio = data.audio.unwrap();
         let path = dir.path().join("noise.wav");
@@ -862,11 +846,7 @@ mod tests {
 
     #[test]
     fn warmup_keeps_source_ids_only_through_the_last_supervised_epoch() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let data = crate::dataset::Dataset::load(crate::dataset::demo(
-            dir.path().join("clips"),
-            ModelTask::Classify,
-        )?)?;
+        let (_dir, data) = demo(ModelTask::Classify)?;
         let spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Classify, data.class_names);
         let options = TrainOptions {
             self_distill_after: Some(2),
@@ -887,12 +867,20 @@ mod tests {
     }
 
     #[test]
+    fn embedding_batch_limit_accounts_for_both_views() {
+        let spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Embeddings, vec![]);
+        let cfg = &spec.audio;
+        let options = TrainOptions {
+            batch_size: isize::MAX as usize / size_of::<f32>() / cfg.n_bins / cfg.frames(),
+            ..Default::default()
+        };
+        let error = Loader::new(&[], &spec, &options).err().unwrap();
+        assert!(error.to_string().contains("maximum batch size"));
+    }
+
+    #[test]
     fn balancing_interpolates_between_shuffled_recordings_and_classes() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut data = crate::dataset::Dataset::load(crate::dataset::demo(
-            dir.path().join("clips"),
-            ModelTask::Classify,
-        )?)?;
+        let (_dir, mut data) = demo(ModelTask::Classify)?;
         let records = &mut data.train[..12];
         for (i, record) in records.iter_mut().enumerate() {
             record.labels = vec![usize::from(i == 0)];
@@ -927,11 +915,7 @@ mod tests {
 
     #[test]
     fn balanced_tags_keep_background_and_independent_reproducible_draws() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let mut data = crate::dataset::Dataset::load(crate::dataset::demo(
-            dir.path().join("tags"),
-            ModelTask::Tag,
-        )?)?;
+        let (_dir, mut data) = demo(ModelTask::Tag)?;
         let records = &mut data.train[..12];
         for record in records.iter_mut() {
             record.labels.clear();
@@ -944,6 +928,7 @@ mod tests {
                 balance: 1.,
                 workers,
                 batch_size,
+                prefetch,
                 ..Default::default()
             };
             let loader = Loader::new(records, &spec, &options)?;
@@ -951,7 +936,7 @@ mod tests {
             let mut positive = Vec::new();
             std::thread::scope(|scope| -> Result<()> {
                 let mut ids = order.iter();
-                for batch in loader.batches(scope, &order, 7, batch_size, prefetch) {
+                for batch in loader.batches(scope, &order, 7) {
                     let batch = batch?;
                     let features = batch.input.try_to_vec::<f32>()?;
                     let width = spec.audio.n_bins * spec.audio.frames();
@@ -1012,9 +997,7 @@ mod tests {
 
     #[test]
     fn overlay_blends_every_crop_before_the_frontend_and_keeps_both_tags() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = crate::dataset::demo(dir.path().join("tags"), ModelTask::Tag)?;
-        let dataset = crate::dataset::Dataset::load(path)?;
+        let (_dir, dataset) = demo(ModelTask::Tag)?;
         let records = &dataset.train[..2];
         let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Tag, dataset.class_names);
         spec.audio = dataset.audio.unwrap();
@@ -1040,6 +1023,43 @@ mod tests {
             assert_eq!(example.labels, [1., 1.]);
             assert_eq!(example.features, expected);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_bags_match_serial_draws_and_preserve_the_unpaired_row() -> Result<()> {
+        let (_dir, data) = demo(ModelTask::Tag)?;
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, data.task, data.class_names);
+        spec.audio = data.audio.unwrap();
+        spec.audio.window_size = 0.08;
+        spec.audio.stride = 0.08;
+        let mut options = TrainOptions {
+            workers: 2,
+            bag_size: 3,
+            ..Default::default()
+        };
+        options.augment.mixup = 1.;
+        let loader = Loader::new(&data.train[..3], &spec, &options)?;
+        let order = [2, 0, 1];
+        let [a, b, c] = order.map(|id| loader.example(id, 3).unwrap());
+        let mut random = rng(options.seed, 3, u64::MAX - 1 - order[0] as u64);
+        assert!(random.random_bool(1.));
+        let weight = random.random_range(0.5..1.);
+        let expected = |mut a: Vec<f32>, mut b: Vec<f32>, c: Vec<f32>| {
+            let first = a.clone();
+            blend(&mut a, &b, weight);
+            blend(&mut b, &first, weight);
+            [a, b, c].concat()
+        };
+        let batch = loader.prepare(&order, 3)?;
+        let Targets::Labels(labels) = batch.targets else {
+            panic!("missing tags")
+        };
+        assert_eq!(labels, expected(a.labels, b.labels, c.labels));
+        assert_eq!(
+            batch.input.try_to_vec::<f32>()?,
+            expected(a.features, b.features, c.features)
+        );
         Ok(())
     }
 

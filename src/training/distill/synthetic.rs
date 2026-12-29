@@ -164,14 +164,14 @@ fn synthesize(
     let cfg = frontend.config();
     let shape = [batch, 1, cfg.n_bins, cfg.frames()];
     let mut rows = Vec::new();
-    rows.try_reserve_exact(
-        shape
-            .into_iter()
-            .try_fold(1usize, usize::checked_mul)
-            .context("batch too large")?,
-    )?;
+    let len = shape
+        .into_iter()
+        .try_fold(1usize, usize::checked_mul)
+        .context("batch too large")?;
+    rows.try_reserve_exact(len)?;
+    rows.resize(len, 0.);
     let mut samples = vec![0.; cfg.window_samples()];
-    for i in 0..batch {
+    for (i, row) in rows.chunks_exact_mut(cfg.n_bins * cfg.frames()).enumerate() {
         let gain = 10f32.powf(-3. * (i as f32 + rng.random::<f32>()) / batch as f32);
         let level = if method == Method::Noise { 1. } else { 0.15 };
         for sample in &mut samples {
@@ -180,7 +180,7 @@ fn synthesize(
         if method != Method::Noise {
             sweep(cfg, &mut samples, rng);
         }
-        rows.extend(frontend.extract(&samples)?);
+        frontend.extract_into(&samples, row)?;
     }
     Ok(Tensor::from_data(TensorData::new(rows, shape), device))
 }

@@ -66,18 +66,6 @@ impl AudioConfig {
     }
 }
 
-pub(super) fn validate(cfg: &AudioConfig) -> Result<()> {
-    let expected = AudioConfig {
-        stride: cfg.stride,
-        ..AudioConfig::efficientnet_dual()
-    };
-    ensure!(
-        *cfg == expected,
-        "dual-power needs two 96-band mel grids at 48 kHz"
-    );
-    Ok(())
-}
-
 #[derive(Clone)]
 pub(super) struct Dual {
     pub(super) upper: Band,

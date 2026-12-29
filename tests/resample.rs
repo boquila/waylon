@@ -102,9 +102,7 @@ fn preview_reports_lost_bandwidth_and_rejects_unrepresentable_events() -> Result
             .contains("Nyquist")
     );
     assert!(!p.path().join("result").exists());
-    let blocked = p.invoke(&args);
-    assert!(!blocked.status.success());
-    assert!(String::from_utf8_lossy(&blocked.stderr).contains("Nyquist"));
+    p.reject(&args, "Nyquist");
     assert!(!p.path().join("result").exists());
     assert_eq!(fs::read_dir(p.path())?.count(), 1);
     args[5] = "12000";

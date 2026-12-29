@@ -1,8 +1,9 @@
-use burn_store::{ModuleSnapshot, SafetensorsStore};
-use std::{fs, path::Path, process::Command};
+mod common;
+
+use std::{fs, path::Path};
 use waylon::{
-    Audio, Device, Model, ModelId, ModelSpec, ModelTask, Predictor, Result, SearchMatch,
-    SearchOptions, SearchQuery, features::Compression, pack_weights_to, recording_paths,
+    Audio, Device, Model, ModelTask, Predictor, Result, SearchMatch, SearchOptions, SearchQuery,
+    features::Compression, recording_paths,
 };
 
 const RATE: u32 = 16000;
@@ -13,24 +14,11 @@ fn model(root: &Path) -> Result<Model> {
 }
 
 fn seeded_model(root: &Path, seed: u64) -> Result<Model> {
-    let weights = root.join("weights.safetensors");
-    let manifest = root.join("model.json");
     let output = root.join("model.bpk");
-    let mut spec = ModelSpec::new(
-        ModelId::TinyCnn,
-        ModelTask::Classify,
-        vec!["a".into(), "b".into()],
-    );
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.32;
-    spec.audio.n_bins = 32;
+    let mut spec = common::tiny_spec(ModelTask::Classify, &["a", "b"], 0.32);
     spec.audio.compression = Compression::Pcen;
-    let device = Device::flex();
-    device.seed(seed);
-    spec.init(&device)?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    pack_weights_to(spec.architecture, weights, manifest, &output)?;
+    Device::flex().seed(seed);
+    common::pack_model(&output, &spec)?;
     Model::new(output)
 }
 
@@ -91,8 +79,8 @@ fn cli_predict_search_and_index_read_only_listed_recordings() -> Result<()> {
         "path,label\nsite/a.wav,low\nsite/a.wav,high\nmissing.wav,\n../a.wav,\n",
     )?;
     let run = |cmd, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
+        common::command(root)
+            .env_remove("RAYON_NUM_THREADS")
             .args([cmd, "--model", "model.bpk", "--device", "cpu", "--json"])
             .args(args)
             .output()
@@ -195,8 +183,7 @@ fn cli_ranks_across_folders_and_keeps_earlier_ties() -> Result<()> {
     assert!(grouped.iter().all(|hit| (hit.similarity - 1.).abs() < 1e-8));
     assert!(hits.iter().all(|hit| (hit.similarity - 1.).abs() < 1e-8));
     let run = |k: &str| {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
+        common::command(root)
             .args([
                 "search",
                 "--model",
@@ -313,8 +300,7 @@ fn feedback_balances_unequal_clips_and_recovers_diverse_matches() -> Result<()> 
     let cancel = SearchQuery::new(&negative).negative(&negative);
     assert!(store.search(cancel, options).is_err());
 
-    let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
-        .current_dir(root)
+    let output = common::command(root)
         .args([
             "search",
             "--model",
@@ -499,8 +485,7 @@ fn cli_index_paths_survive_directory_changes_and_reject_source_overrides() -> Re
     clip.write_wav(folder.join("c.wav"))?;
     fs::hard_link(folder.join("c.wav"), folder.join("a.wav"))?;
     let run = |cmd, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
+        common::command(root)
             .args([cmd, "--model", "model.bpk", "--json"])
             .args(args)
             .output()
@@ -536,8 +521,7 @@ fn cli_index_paths_survive_directory_changes_and_reject_source_overrides() -> Re
         expected.source.clone_from(&hit.source);
         assert_eq!(hit, &expected);
     }
-    let moved = Command::new(env!("CARGO_BIN_EXE_waylon"))
-        .current_dir(&folder)
+    let moved = common::command(&folder)
         .args([
             "search",
             "--model",
@@ -658,8 +642,7 @@ fn cli_skip_errors_omits_entire_recordings_and_keeps_source_order() -> Result<()
     Audio::new(clip.samples.repeat(8), RATE)?.write_wav(&broken)?;
     truncate(&broken)?;
     let run = |cmd, args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(root)
+        common::command(root)
             .args([cmd, "--model", "model.bpk", "--batch", "3", "--json"])
             .args(args)
             .output()

@@ -1,29 +1,9 @@
 mod common;
 
-use burn_store::{ModuleSnapshot, SafetensorsStore};
 use common::Project;
 use serde::Deserialize;
 use std::{fs, path::PathBuf};
-use waylon::{
-    Audio, Device, Embeddings, Model, ModelId, ModelSpec, ModelTask, Result, WindowOptions,
-    dataset::Dataset, pack_weights_to,
-};
-
-fn fixture() -> Result<(Project, Model)> {
-    let project = Project::demo("classify");
-    let root = project.path();
-    let weights = root.join("weights.safetensors");
-    let spec_file = root.join("spec.json");
-    let model_file = root.join("model.bpk");
-    let dataset = Dataset::load(root.join("demo"))?;
-    let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Classify, dataset.class_names);
-    spec.audio = dataset.audio.unwrap();
-    spec.init(&Device::flex())?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    fs::write(&spec_file, serde_json::to_vec(&spec)?)?;
-    pack_weights_to(ModelId::TinyCnn, weights, spec_file, &model_file)?;
-    Ok((project, Model::new(model_file)?))
-}
+use waylon::{Audio, Embeddings, ModelTask, Result, WindowOptions};
 
 #[derive(Deserialize)]
 struct Row {
@@ -33,7 +13,7 @@ struct Row {
 
 #[test]
 fn folder_windows_match_batched_api_and_skip_bad_files_atomically() -> Result<()> {
-    let (project, model) = fixture()?;
+    let (project, model) = Project::demo_model(ModelTask::Classify)?;
     let root = project.path();
     fs::create_dir_all(root.join("audio/nested"))?;
     let first = root.join("audio/a, α.wav");
@@ -104,64 +84,29 @@ fn folder_windows_match_batched_api_and_skip_bad_files_atomically() -> Result<()
 
 #[test]
 fn single_file_embeddings_keep_the_schema_with_and_without_patches() -> Result<()> {
-    let (project, model) = fixture()?;
+    let (project, model) = Project::demo_model(ModelTask::Classify)?;
     let source = "demo/val/low/000.wav";
-    let mut args = vec![
-        "predict",
-        "--model",
-        "model.bpk",
-        "--source",
-        source,
-        "--json",
-        "--embeddings",
-    ];
-    for patches in [false, true] {
+    let predict = |options: &[&str]| {
+        let args = ["predict", "--model", "model.bpk", "--source", source];
+        project.run(&[&args[..], options].concat())
+    };
+    for (patches, flag) in [(false, "--embeddings"), (true, "--patch-embeddings")] {
+        let mut options = vec!["--json", "--embeddings"];
         if patches {
-            args.push("--patch-embeddings");
+            options.push(flag);
         }
-        let row: Embeddings = serde_json::from_str(&project.run(&args))?;
-        let flag = if patches {
-            "--patch-embeddings"
-        } else {
-            "--embeddings"
-        };
-        let implicit: Embeddings = serde_json::from_str(&project.run(&[
-            "predict",
-            "--model",
-            "model.bpk",
-            "--source",
-            source,
-            flag,
-        ]))?;
+        let row: Embeddings = serde_json::from_str(&predict(&options))?;
+        let implicit: Embeddings = serde_json::from_str(&predict(&[flag]))?;
         assert_eq!(implicit, row);
         assert_eq!(
             row,
             model.predict_embeddings(project.path().join(source), patches)?
         );
     }
-    let summary = project.run(&[
-        "predict",
-        "--model",
-        "model.bpk",
-        "--source",
-        source,
-        "--patch-embeddings",
-        "--plot",
-        "plot.svg",
-    ]);
+    let summary = predict(&["--patch-embeddings", "--plot", "plot.svg"]);
     assert!(summary.contains("1 window"));
     assert!(fs::read_to_string(project.path().join("plot.svg"))?.contains("1 window<"));
-    let quiet = project.run(&[
-        "predict",
-        "--model",
-        "model.bpk",
-        "--source",
-        source,
-        "--patch-embeddings",
-        "--quiet",
-        "--output",
-        "quiet.json",
-    ]);
+    let quiet = predict(&["--patch-embeddings", "--quiet", "--output", "quiet.json"]);
     assert!(quiet.is_empty());
     let output: Embeddings = serde_json::from_slice(&fs::read(project.path().join("quiet.json"))?)?;
     assert_eq!(

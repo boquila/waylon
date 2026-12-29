@@ -17,7 +17,7 @@ use burn::tensor::{
     Tensor,
     activation::{log_sigmoid, log_softmax},
 };
-use std::{collections::HashMap, path::Path};
+use std::path::Path;
 
 /// Check compatibility using only the two manifests. Window stride affects
 /// sampling between clips and can differ. The frontend for one clip must match.
@@ -65,17 +65,12 @@ fn class_order(teacher: &ModelSpec, student: &ModelSpec, temperature: f32) -> Re
     if student.class_names == teacher.class_names {
         return Ok(Vec::new());
     }
-    let ids: HashMap<_, _> = teacher
-        .class_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (name, i))
-        .collect();
+    let ids = artifact::class_indices(&teacher.class_names);
     student
         .class_names
         .iter()
         .map(|name| {
-            ids.get(name).copied().with_context(|| {
+            ids.get(name.as_str()).copied().with_context(|| {
                 format!("teacher lacks class {name:?}. Use pretraining for unrelated labels")
             })
         })
@@ -193,22 +188,17 @@ fn prediction_loss(student: Tensor<2>, teacher: Tensor<2>, t: f32, tags: bool) -
 }
 
 fn similarity_loss(student: Tensor<2>, teacher: Tensor<2>) -> Tensor<1> {
-    fn similarities(x: Tensor<2>) -> Tensor<2> {
-        let norm = x.clone().square().sum_dim(1).clamp_min(1e-12).sqrt();
-        let x = x / norm;
-        x.clone().matmul(x.transpose())
-    }
     let n = student.dims()[0];
     let identity = Tensor::eye(n, &student.device());
     let off_diagonal = identity.ones_like() - identity;
-    let delta = similarities(student) - similarities(teacher);
+    let delta = super::cosine_similarities(student) - super::cosine_similarities(teacher);
     (delta.square() * off_diagonal).sum() / (n * (n - 1)) as f32
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ModelId;
+    use crate::{ModelId, predictor::values};
     use burn::module::Param;
 
     fn spec(task: ModelTask, names: &[&str]) -> ModelSpec {
@@ -252,12 +242,7 @@ mod tests {
             let output = Tensor::zeros([1, 2], &d).require_grad();
             let loss = prediction_loss(output.clone(), target, 2., tags);
             assert!((loss.clone().into_scalar::<f32>() - expected).abs() < 1e-6);
-            let grad = output
-                .grad(&loss.backward())
-                .unwrap()
-                .into_data()
-                .try_to_vec::<f32>()
-                .unwrap();
+            let grad = values(output.grad(&loss.backward()).unwrap()).unwrap();
             let magnitude = if tags { 0.25 } else { 0.5 };
             assert!((grad[0] + magnitude).abs() < 1e-6 && (grad[1] - magnitude).abs() < 1e-6);
 
@@ -276,12 +261,7 @@ mod tests {
         let x = Tensor::from_data([[1., 0.], [1., 1.], [0., 0.]], &d).require_grad();
         let loss = similarity_loss(x.clone(), target);
         assert!((loss.clone().into_scalar::<f32>() - 1. / 6.).abs() < 1e-6);
-        let grad = x
-            .grad(&loss.backward())
-            .unwrap()
-            .into_data()
-            .try_to_vec::<f32>()
-            .unwrap();
+        let grad = values(x.grad(&loss.backward()).unwrap()).unwrap();
         assert!(grad.iter().all(|v| v.is_finite()) && grad.iter().any(|&v| v != 0.));
     }
 

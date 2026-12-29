@@ -4,7 +4,7 @@
 
 use super::{
     AugmentConfig, Batch, Device, FrameLabels, Loader, ModelTask, Result, Storage, Targets,
-    TensorData, TrainOptions,
+    TensorData,
 };
 use crate::{
     models::AudioNet,
@@ -23,7 +23,7 @@ pub(super) struct Features {
 impl Features {
     pub(super) fn batch(&self, loader: &Loader<'_>, ids: &[usize]) -> Batch<TensorData> {
         let [c, h, w] = self.shape;
-        let windows = ids.len() * loader.bag_size;
+        let windows = ids.len() * loader.options.bag_size;
         let mut features = Vec::with_capacity(windows * c * h * w);
         for &id in ids {
             features.extend_from_slice(&self.rows[id]);
@@ -49,15 +49,15 @@ impl Features {
 impl Loader<'_> {
     /// The training cache has already replaced all PCM at this point.
     /// Only share the remaining cache space when the encoder is fixed.
-    pub(in crate::training) fn validation_budget(&self, options: &TrainOptions) -> usize {
+    pub(in crate::training) fn validation_budget(&self) -> usize {
         let Some(features) = &self.cached else {
             return 0;
         };
         let used = features.rows.len()
-            * self.bag_size
+            * self.options.bag_size
             * features.shape.iter().product::<usize>()
             * size_of::<f32>();
-        options
+        self.options
             .cache_mb
             .saturating_mul(1024 * 1024)
             .saturating_sub(used)
@@ -67,23 +67,23 @@ impl Loader<'_> {
         &mut self,
         model: &AudioNet,
         device: &Device,
-        options: &TrainOptions,
         notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
     ) -> Result<()> {
+        let options = self.options;
         let limit = options.cache_mb.saturating_mul(1024 * 1024) / size_of::<f32>();
-        let windows = self.len().saturating_mul(self.bag_size);
+        let windows = self.len().saturating_mul(options.bag_size);
         let temporal = self.spec.task == ModelTask::Segment;
         let covered = self
             .spec
             .audio
             .window_samples()
-            .saturating_mul(self.bag_size);
+            .saturating_mul(options.bag_size);
         if options.train_backbone != BackboneTuning::Frozen
             || !matches!(
                 self.spec.task,
                 ModelTask::Classify | ModelTask::Tag | ModelTask::Segment
             )
-            || self.augment != &AugmentConfig::disabled()
+            || options.augment != AugmentConfig::disabled()
             || options.teacher.is_some()
             || windows.saturating_mul(self.spec.architecture.embedding_dim()) > limit
             || (!temporal && self.storage.iter().any(|s| s.len() > covered))
@@ -157,7 +157,7 @@ impl Loader<'_> {
                     frames[id] = labels;
                 }
             }
-            for (&id, values) in ids.iter().zip(batch.chunks_exact(width * self.bag_size)) {
+            for (&id, values) in ids.iter().zip(batch.chunks_exact(width * options.bag_size)) {
                 let source = self.entries[id].recording;
                 remaining[source] -= 1;
                 if remaining[source] == 0 {
@@ -165,7 +165,7 @@ impl Loader<'_> {
                 }
                 rows[id] = values.to_vec();
             }
-            seen += ids.len() * self.bag_size;
+            seen += ids.len() * options.bag_size;
             notify(TrainingEvent::Cache { seen, windows })?;
         }
         self.storage = Vec::new();

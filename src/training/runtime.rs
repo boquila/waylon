@@ -5,24 +5,22 @@ pub use super::{
     TrainingEvent, TrainingInitialization, TrainingRequest, ValidationSummary,
 };
 use super::{
-    byol::Target,
-    checkpoint::{self, Epoch, State},
+    checkpoint::{self, Epoch, State, Trainer},
     data::Loader,
-    ema::{self, Ema},
+    ema::Ema,
     evaluate::{RETRIEVAL_GROUP, evaluate, evaluate_with_cache, single_validation_window},
     loss, report, transfer,
 };
 use crate::{
     Device, ModelId, ModelSpec, ModelTask, PredictOptions, Predictor, Result, artifact,
     dataset::{Dataset, recording_id},
-    models::AudioNet,
     validation::ValidationOptions,
 };
 use anyhow::{Context, ensure};
 use burn::{
     module::Module,
-    optim::{GradientsAccumulator, GradientsParams, ModuleOptimizer},
-    tensor::{Transaction, read_sync},
+    optim::{GradientsAccumulator, GradientsParams},
+    tensor::{Tensor, Transaction, read_sync},
 };
 use std::{
     fs,
@@ -33,12 +31,48 @@ use std::{
 struct Run {
     state: State,
     dataset: Dataset,
-    model: AudioNet,
-    ema: Option<Ema>,
-    target: Option<Target>,
-    optimizer: ModuleOptimizer,
+    trainer: Box<Trainer>,
     root: PathBuf,
     previous_reports: Option<PathBuf>,
+}
+
+impl Trainer {
+    // Queue the unscaled GPU read before backpropagating the microbatch's
+    // contribution. A smaller final chunk must contribute proportionally.
+    fn backward(&self, loss: Tensor<1>, weight: f64) -> Result<(f64, GradientsParams)> {
+        let pending = Transaction::default()
+            .register(loss.clone())
+            .execute_async();
+        let weighted = if weight == 1. { loss } else { loss * weight };
+        let gradients = GradientsParams::from_grads(weighted.backward(), &self.model);
+        let value = read_sync(pending)?
+            .pop()
+            .context("missing training loss")?
+            .try_into_scalar::<f64>()?;
+        Ok((value, gradients))
+    }
+
+    // Initialize EMA only after lazy parameters materialize. Both target
+    // networks advance once per optimizer update, even with accumulation.
+    fn update(
+        mut self: Box<Self>,
+        lr: f64,
+        grads: GradientsParams,
+        step: usize,
+        ema: bool,
+    ) -> Result<Box<Self>> {
+        if ema && self.ema.is_none() {
+            self.ema = Some(Ema::new(&self.model));
+        }
+        self.model = self.optimizer.step(lr, self.model, grads);
+        if let Some(target) = &mut self.target {
+            target.update(&self.model)?;
+        }
+        if let Some(ema) = &mut self.ema {
+            ema.update(&self.model, step)?;
+        }
+        Ok(self)
+    }
 }
 
 fn new_run_path(parent: &Path, name: &str, dry_run: bool) -> Result<PathBuf> {
@@ -116,13 +150,7 @@ fn restore(
         "resume uses the checkpoint's audio settings"
     );
     ensure!(request.data.is_none(), "resume uses the saved data path");
-    let checkpoint::Restored {
-        mut state,
-        model,
-        ema,
-        target,
-        optimizer,
-    } = checkpoint::load(path, device)?;
+    let (mut state, trainer) = checkpoint::load(path, device)?;
     ensure!(
         !request.options.pretrain || state.spec.task == ModelTask::Embeddings,
         "pretrain --resume requires an embedding checkpoint"
@@ -138,26 +166,31 @@ fn restore(
         ),
     ] {
         ensure!(
-            file.as_deref().map(checkpoint::digest).transpose()? == *expected,
+            file.as_deref().map(artifact::digest).transpose()? == *expected,
             "the {name} has changed since this checkpoint"
         );
     }
     let last_epoch = state.history.len();
-    if state.options.validation_enabled && request.resume_overrides.no_val {
-        // The previous AP or accuracy cannot be compared to negative loss.
-        // The first completed epoch establishes a new selection baseline.
+    let regroup = state.spec.task == ModelTask::Embeddings
+        && state.retrieval_group_size != Some(RETRIEVAL_GROUP);
+    if state.options.validation_enabled && (request.resume_overrides.no_val || regroup) {
+        // A different validation objective needs a new selection baseline.
+        if !request.resume_overrides.no_val {
+            notify(TrainingEvent::Notice {
+                message: "Retrieval comparison groups changed. Starting a new validation baseline.",
+            })?;
+            state.retrieval_group_size = Some(RETRIEVAL_GROUP);
+        }
         state.best_epoch = 0;
         state.last_gain_epoch = 0;
-    } else if state.options.validation_enabled
-        && state.spec.task == ModelTask::Embeddings
-        && state.retrieval_group_size != Some(RETRIEVAL_GROUP)
-    {
-        notify(TrainingEvent::Notice {
-            message: "Retrieval comparison groups changed. Starting a new validation baseline.",
-        })?;
-        state.best_epoch = 0;
-        state.last_gain_epoch = 0;
-        state.retrieval_group_size = Some(RETRIEVAL_GROUP);
+    } else if state.last_gain_epoch == 0 {
+        // Older checkpoints predate the strict-gain counter.
+        let best = state.history[state.best_epoch - 1].fitness;
+        state.last_gain_epoch = state
+            .history
+            .iter()
+            .find(|e| e.fitness == best)
+            .map_or(state.best_epoch, |e| e.epoch);
     }
     request.resume_overrides.apply(&mut state.options);
     if let Some(total) = request.resume_epochs {
@@ -190,10 +223,7 @@ fn restore(
     };
     let mut run = Run {
         state,
-        model,
-        ema,
-        target,
-        optimizer,
+        trainer,
         dataset,
         root,
         previous_reports: Some(original.to_owned()),
@@ -214,7 +244,7 @@ fn restore_best(
     let historical = restored.with_file_name("best");
     // Saving commits last before best and its export. Finish that promotion
     // before another epoch can overwrite the only copy of the winning weights.
-    if state.best_epoch == state.history.len() {
+    if state.is_best() {
         checkpoint::retain_best(restored, &best, state)?;
     } else if historical.try_exists()? {
         checkpoint::retain_best(&historical, &best, state)?;
@@ -225,21 +255,12 @@ fn restore_best(
         state.best_epoch = state.history.len();
         state.last_gain_epoch = state.best_epoch;
         // Record the new baseline in last too, in case this resume is interrupted.
-        checkpoint::save(
-            &run.root.join("checkpoints/last"),
-            true,
-            state,
-            &run.model,
-            run.ema.as_ref(),
-            run.target.as_ref(),
-            &run.optimizer,
-        )?;
+        checkpoint::save(&run.root, state, &run.trainer)?;
     }
     if state.options.export_artifacts {
         let output = run.root.join("exports/best.bpk");
-        if state.best_epoch == state.history.len() {
-            let snapshot = ema::snapshot(&run.model, run.ema.as_ref());
-            artifact::save(&snapshot, &state.export_spec(), &output, true)?;
+        if state.is_best() {
+            artifact::save(&run.trainer.snapshot(), &state.export_spec(), &output, true)?;
         } else {
             export_weights(&best, &output, true)?;
         }
@@ -250,7 +271,7 @@ fn restore_best(
 fn initialize(
     request: &TrainingRequest,
     device: &Device,
-    benchmark: bool,
+    probe: bool,
     notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
 ) -> Result<Run> {
     if let TrainingInitialization::Resume(path) = &request.initialization {
@@ -348,8 +369,7 @@ fn initialize(
     spec.audio = options.audio.resolve(&spec.audio, source.is_some())?;
     if options.validation_enabled
         && task == ModelTask::Embeddings
-        && !request.dry_run
-        && !benchmark
+        && !probe
         && single_validation_window(&dataset, &spec.audio)?
     {
         notify(TrainingEvent::Notice {
@@ -372,11 +392,15 @@ fn initialize(
         transfer::transfer(&mut model, &spec, net, &old)?;
     }
     transfer::tune(&mut model, spec.architecture, options.train_backbone)?;
-    let target = options.byol().then(|| Target::new(&model));
-    let optimizer = checkpoint::optimizer(&options);
+    let trainer = Trainer::new(model, &options);
     // Probes never write checkpoint state. Keep them independent of the
     // full byte scans used to verify a resumable run or replay a report.
-    let probe = request.dry_run || benchmark;
+    let digest = |file: &Option<PathBuf>| {
+        file.as_deref()
+            .filter(|_| !probe)
+            .map(artifact::digest)
+            .transpose()
+    };
     let state = State {
         source_classes: dataset.train.len(),
         pretrained,
@@ -388,18 +412,8 @@ fn initialize(
             checkpoint::fingerprint(&dataset)?
         },
         data,
-        teacher_sha256: options
-            .teacher
-            .as_deref()
-            .filter(|_| !probe)
-            .map(checkpoint::digest)
-            .transpose()?,
-        background_sha256: options
-            .background
-            .as_deref()
-            .filter(|_| !probe)
-            .map(checkpoint::digest)
-            .transpose()?,
+        teacher_sha256: digest(&options.teacher)?,
+        background_sha256: digest(&options.background)?,
         options,
         history: vec![],
         best_epoch: 0,
@@ -407,19 +421,12 @@ fn initialize(
         last_gain_epoch: 0,
         retrieval_group_size: (task == ModelTask::Embeddings).then_some(RETRIEVAL_GROUP),
     };
-    let root = new_run_path(
-        &request.run_root,
-        &request.name,
-        request.dry_run || benchmark,
-    )?;
+    let root = new_run_path(&request.run_root, &request.name, probe)?;
     Ok(Run {
         state,
         dataset,
         root,
-        model,
-        ema: None,
-        target,
-        optimizer,
+        trainer,
         previous_reports: None,
     })
 }
@@ -505,6 +512,12 @@ pub fn benchmark_training(
         .context("missing training measurements")
 }
 
+enum Session {
+    Train(report::Report),
+    DryRun,
+    Benchmark(TrainingBenchmark),
+}
+
 fn train_inner(
     request: TrainingRequest,
     device: Device,
@@ -517,16 +530,14 @@ fn train_inner(
     );
     let started = Instant::now();
     let ad = device.clone().autodiff();
+    let probe = request.dry_run || step_limit.is_some();
     let Run {
         mut state,
         dataset,
-        mut model,
-        mut ema,
-        mut target,
-        mut optimizer,
+        mut trainer,
         root,
         previous_reports,
-    } = initialize(&request, &ad, step_limit.is_some(), notify)?;
+    } = initialize(&request, &ad, probe, notify)?;
     let options = &state.options;
     let teacher = options
         .teacher
@@ -535,12 +546,11 @@ fn train_inner(
             super::distill::Teacher::load(path, &state.spec, &device, options.teacher_temperature)
         })
         .transpose()?;
-    let limit = if request.dry_run {
-        options.batch_size
-    } else {
-        step_limit.map_or(usize::MAX, |steps| {
-            steps.saturating_mul(options.batch_size * options.accumulation)
-        })
+    let step_size = options.batch_size * options.accumulation;
+    let limit = match step_limit {
+        Some(steps) => steps.saturating_mul(step_size),
+        None if request.dry_run => options.batch_size,
+        None => usize::MAX,
     };
     let mut loader = Loader::with_limit(&dataset.train, &state.spec, options, limit)?;
     ensure!(
@@ -552,9 +562,10 @@ fn train_inner(
         .checked_mul(options.bag_size)
         .context("too many windows")?;
     let task = state.spec.task;
-    let mut benchmark = step_limit.map(|_| {
+    let mut session = if step_limit.is_some() {
+        device.sync()?;
         let cfg = &state.spec.audio;
-        TrainingBenchmark {
+        Session::Benchmark(TrainingBenchmark {
             model: state.spec.architecture,
             task,
             input_size: [cfg.n_bins, cfg.frames()],
@@ -565,48 +576,33 @@ fn train_inner(
             optimizer_steps_per_epoch: 0,
             epoch_ms: Vec::new(),
             losses: Vec::new(),
-        }
-    });
-    if benchmark.is_none() {
+        })
+    } else {
         notify(TrainingEvent::Start {
             architecture: state.spec.architecture,
             task,
             selection_metric: options.selection_metric(task),
             windows: windows_per_epoch,
             batch_size: options.batch_size,
-            parameters: model.num_params(),
+            parameters: trainer.model.num_params(),
             completed: state.history.len(),
             epochs: options.epochs,
             run_dir: &root,
         })?;
-    }
-    let mut reports = None;
-    if !request.dry_run && benchmark.is_none() {
-        loader.cache_frozen(&model, &device, options, notify)?;
-        reports = Some(report::begin(
-            &root,
-            previous_reports.as_deref(),
-            &state,
-            &device,
-        )?);
-    }
-    let mut validation_cache =
-        crate::predictor::ValidationCache::new(loader.validation_budget(options));
+        if request.dry_run {
+            Session::DryRun
+        } else {
+            loader.cache_frozen(&trainer.model, &device, notify)?;
+            Session::Train(report::begin(
+                &root,
+                previous_reports.as_deref(),
+                &state,
+                &device,
+            )?)
+        }
+    };
+    let mut validation_cache = crate::predictor::ValidationCache::new(loader.validation_budget());
     let mut steps = state.history.last().map_or(0, |e| e.optimizer_steps);
-    // A lower training loss can break a tie for best weights. Only an
-    // actual gain on validation resets patience, including across resumes.
-    if state.last_gain_epoch == 0 && state.best_epoch > 0 {
-        // Checkpoints written before this counter can recover it from history.
-        let best = state.history[state.best_epoch - 1].fitness;
-        state.last_gain_epoch = state
-            .history
-            .iter()
-            .find(|e| e.fitness == best)
-            .map_or(state.best_epoch, |e| e.epoch);
-    }
-    if benchmark.is_some() {
-        device.sync()?;
-    }
     for epoch in state.history.len() + 1..=options.epochs {
         let timer = Instant::now();
         let first_step = steps;
@@ -619,71 +615,47 @@ fn train_inner(
         ad.seed(options.seed.wrapping_add(epoch as u64));
         let mut loss_sum = 0.;
         let mut seen = 0;
-        model = std::thread::scope(|scope| -> Result<_> {
-            let depth = if request.dry_run { 0 } else { options.prefetch };
-            let mut batches = loader.batches(scope, &order, epoch, options.batch_size, depth);
-            for group in order.chunks(options.batch_size * options.accumulation) {
-                let accumulate = group.len() > options.batch_size;
-                let mut accum = GradientsAccumulator::<AudioNet>::new();
-                let mut direct = None;
-                for chunk in group.chunks(options.batch_size) {
+        trainer = std::thread::scope(|scope| -> Result<_> {
+            let mut batches = loader.batches(scope, &order, epoch);
+            for group in order.chunks(step_size) {
+                let mut backward = |count: usize| -> Result<_> {
                     let batch = batches
                         .next()
                         .context("missing training batch")??
                         .into_device(&ad);
-                    let loss = if let Some(target) = &target {
-                        target.loss(&model, batch.input)?
-                    } else {
-                        loss::loss(&model, batch, &state.spec, options, teacher.as_ref())?
-                    };
-                    // A transaction queues the GPU copy immediately. Single-tensor
-                    // reads can defer the actual copy until the bytes are used.
-                    let pending = Transaction::default()
-                        .register(loss.clone())
-                        .execute_async();
-                    let weighted = if accumulate {
-                        loss * (chunk.len() as f64 / group.len() as f64)
-                    } else {
-                        loss
-                    };
-                    let gradients = GradientsParams::from_grads(weighted.backward(), &model);
-                    let value = read_sync(pending)?
-                        .pop()
-                        .context("missing training loss")?
-                        .try_into_scalar::<f64>()?;
+                    let loss = loss::loss(&trainer, batch, &state.spec, options, teacher.as_ref())?;
+                    let (value, gradients) =
+                        trainer.backward(loss, count as f64 / group.len() as f64)?;
                     ensure!(
                         value.is_finite(),
                         "non-finite loss at epoch {epoch}, step {steps}"
                     );
-                    loss_sum += value * chunk.len() as f64;
-                    seen += chunk.len();
+                    loss_sum += value * count as f64;
+                    seen += count;
                     ensure!(
                         !gradients.is_empty(),
                         "training objective produced no gradients"
                     );
-                    if request.dry_run {
-                        notify(TrainingEvent::DryRun { loss: value })?;
-                        return Ok(model);
+                    Ok((value, gradients))
+                };
+                let gradients = if group.len() <= options.batch_size {
+                    // Avoid visiting every parameter twice for a single batch.
+                    let (loss, gradients) = backward(group.len())?;
+                    if matches!(session, Session::DryRun) {
+                        notify(TrainingEvent::DryRun { loss })?;
+                        return Ok(trainer);
                     }
-                    if accumulate {
-                        accum.accumulate(&model, gradients);
-                    } else {
-                        // Avoid visiting every parameter twice for a single batch.
-                        direct = Some(gradients);
+                    gradients
+                } else {
+                    let mut accum = GradientsAccumulator::new();
+                    for chunk in group.chunks(options.batch_size) {
+                        accum.accumulate(&trainer.model, backward(chunk.len())?.1);
                     }
-                }
-                if options.ema && ema.is_none() {
-                    ema = Some(Ema::new(&model));
-                }
-                model = optimizer.step(lr, model, direct.unwrap_or_else(|| accum.grads()));
+                    accum.grads()
+                };
                 steps += 1;
-                if let Some(target) = &mut target {
-                    target.update(&model)?;
-                }
-                if let Some(ema) = &mut ema {
-                    ema.update(&model, steps)?;
-                }
-                if let Some(reports) = &mut reports {
+                trainer = trainer.update(lr, gradients, steps, options.ema)?;
+                if let Session::Train(reports) = &mut session {
                     let event = TrainingEvent::Step {
                         epoch,
                         epochs: options.epochs,
@@ -697,23 +669,24 @@ fn train_inner(
                     notify(event)?;
                 }
             }
-            Ok(model)
+            Ok(trainer)
         })?;
-        if request.dry_run {
-            return Ok((root, None));
-        }
         let mean = loss_sum / seen as f64;
-        if let Some(stats) = &mut benchmark {
-            device.sync()?;
-            stats.epoch_ms.push(timer.elapsed().as_secs_f64() * 1000.);
-            stats.losses.push(mean);
-            stats.windows_per_epoch = seen * options.bag_size;
-            stats.batch_size = options.batch_size.min(seen);
-            stats.optimizer_steps_per_epoch = steps - first_step;
-            continue;
-        }
+        let reports = match &mut session {
+            Session::DryRun => return Ok((root, None)),
+            Session::Benchmark(stats) => {
+                device.sync()?;
+                stats.epoch_ms.push(timer.elapsed().as_secs_f64() * 1000.);
+                stats.losses.push(mean);
+                stats.windows_per_epoch = seen * options.bag_size;
+                stats.batch_size = options.batch_size.min(seen);
+                stats.optimizer_steps_per_epoch = steps - first_step;
+                continue;
+            }
+            Session::Train(reports) => reports,
+        };
         let training_seconds = timer.elapsed().as_secs_f64();
-        let snapshot = ema::snapshot(&model, ema.as_ref());
+        let snapshot = trainer.snapshot();
         let metrics = if options.validation_enabled {
             let predictor = Predictor::from_parts(
                 state.spec.clone(),
@@ -744,16 +717,15 @@ fn train_inner(
         // Warmup and distillation optimize different objectives. Without
         // validation, start comparing losses again at the phase boundary.
         let new_objective = metrics.is_none() && options.self_distill_after == Some(epoch - 1);
-        let gained = state.best_epoch == 0
-            || new_objective
-            || fitness > state.history[state.best_epoch - 1].fitness;
+        let best = state.best_epoch.checked_sub(1).map(|i| &state.history[i]);
+        let gained = new_objective || best.is_none_or(|b| fitness > b.fitness);
         if gained {
             state.last_gain_epoch = epoch;
         }
-        let improved = gained || {
-            let best = &state.history[state.best_epoch - 1];
-            fitness == best.fitness && mean < best.loss
-        };
+        // A lower loss can win a tie without resetting patience.
+        if gained || best.is_some_and(|b| fitness == b.fitness && mean < b.loss) {
+            state.best_epoch = epoch;
+        }
         state.history.push(Epoch {
             epoch,
             optimizer_steps: steps,
@@ -761,34 +733,18 @@ fn train_inner(
             loss: mean,
             fitness,
         });
-        if improved {
-            state.best_epoch = epoch;
-        }
         let stop = options.patience > 0 && epoch - state.last_gain_epoch >= options.patience;
         let end = epoch == options.epochs || stop;
-        let save = improved || end || epoch % options.checkpoint_interval == 0;
-        reports
-            .as_mut()
-            .context("missing training reports")?
-            .epoch(&root, &state, metrics.as_ref())?;
+        let save = state.is_best() || end || epoch.is_multiple_of(options.checkpoint_interval);
+        reports.epoch(&root, &state, metrics.as_ref())?;
         if save {
-            let checkpoints = root.join("checkpoints");
-            checkpoint::save(
-                &checkpoints.join("last"),
-                improved,
-                &state,
-                &model,
-                ema.as_ref(),
-                target.as_ref(),
-                &optimizer,
-            )
-            .context("writing training checkpoint")?;
+            checkpoint::save(&root, &state, &trainer).context("writing training checkpoint")?;
             if options.export_artifacts {
                 let exports = root.join("exports");
                 fs::create_dir_all(&exports)?;
                 let last = exports.join("last.bpk");
                 artifact::save(&snapshot, &state.export_spec(), &last, true)?;
-                if improved {
+                if state.is_best() {
                     let best = tempfile::NamedTempFile::new_in(&exports)?.into_temp_path();
                     fs::copy(&last, &best)?;
                     best.persist(exports.join("best.bpk"))?;
@@ -807,7 +763,10 @@ fn train_inner(
             break;
         }
     }
-    if let Some(reports) = &reports {
+    if let Session::Benchmark(stats) = session {
+        return Ok((root, Some(stats)));
+    }
+    if let Session::Train(reports) = session {
         let best_model = root.join("exports/best.bpk");
         reports.finish(&root, &state)?;
         notify(TrainingEvent::Finish {
@@ -820,7 +779,7 @@ fn train_inner(
             elapsed_seconds: started.elapsed().as_secs_f64(),
         })?;
     }
-    Ok((root, benchmark))
+    Ok((root, None))
 }
 
 fn rate(options: &TrainOptions, epoch: usize) -> f64 {

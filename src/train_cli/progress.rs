@@ -4,10 +4,57 @@ use waylon::{ModelTask, Result, training::TrainingEvent};
 
 /// Keep terminal updates off pipelines. JSON output is one complete record
 /// per line and never depends on the terminal refresh interval.
-pub(super) struct Output {
+pub(super) fn reporter(
     json: bool,
-    json_closed: bool,
     quiet: bool,
+    device: DeviceSelection,
+) -> impl FnMut(TrainingEvent<'_>) -> Result<()> {
+    use TrainingEvent::*;
+    enum Output {
+        Json,
+        Closed,
+        Quiet,
+        Text(Progress),
+    }
+    let mut output = if json {
+        Output::Json
+    } else if quiet {
+        Output::Quiet
+    } else {
+        Output::Text(Progress {
+            device,
+            terminal: io::stderr().is_terminal(),
+            metric: "",
+            last_refresh: 0.,
+        })
+    };
+    move |event| {
+        match (&mut output, event) {
+            (Output::Text(progress), event) => return progress.update(event),
+            (Output::Json, Step { .. } | Cache { .. }) => {}
+            (mode @ Output::Json, event) => {
+                // Losing the progress reader must never cancel the training job.
+                if !crate::print_json_line(&event)? {
+                    *mode = Output::Closed;
+                }
+            }
+            (
+                Output::Quiet,
+                Finish {
+                    run_dir,
+                    best_model,
+                    ..
+                },
+            ) => {
+                crate::stdout(|out| writeln!(out, "{}", best_model.unwrap_or(run_dir).display()))?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+struct Progress {
     terminal: bool,
     device: DeviceSelection,
     metric: &'static str,
@@ -26,19 +73,7 @@ fn duration(seconds: f64) -> String {
     }
 }
 
-impl Output {
-    pub fn new(json: bool, quiet: bool, device: DeviceSelection) -> Self {
-        Self {
-            json,
-            json_closed: false,
-            quiet,
-            device,
-            terminal: io::stderr().is_terminal(),
-            metric: "",
-            last_refresh: 0.,
-        }
-    }
-
+impl Progress {
     fn clear(&mut self) {
         if self.last_refresh > 0. {
             eprint!("\r{:78}\r", "");
@@ -46,29 +81,8 @@ impl Output {
         }
     }
 
-    pub fn update(&mut self, event: TrainingEvent<'_>) -> Result<()> {
+    fn update(&mut self, event: TrainingEvent<'_>) -> Result<()> {
         use TrainingEvent::*;
-        if self.json {
-            // Losing the progress reader must never cancel the training job.
-            if !self.json_closed && !matches!(event, Step { .. } | Cache { .. }) {
-                self.json_closed = !crate::stdout(|out| {
-                    serde_json::to_writer(&mut *out, &event)?;
-                    writeln!(out)
-                })?;
-            }
-            return Ok(());
-        }
-        if self.quiet {
-            if let Finish {
-                run_dir,
-                best_model,
-                ..
-            } = event
-            {
-                crate::stdout(|out| writeln!(out, "{}", best_model.unwrap_or(run_dir).display()))?;
-            }
-            return Ok(());
-        }
         match event {
             Notice { message } => eprintln!("{message}"),
             Cache { seen, windows } if seen == windows => {
@@ -179,7 +193,7 @@ impl Output {
     }
 }
 
-impl Drop for Output {
+impl Drop for Progress {
     fn drop(&mut self) {
         self.clear();
     }

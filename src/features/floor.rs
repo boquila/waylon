@@ -31,18 +31,6 @@ impl AudioConfig {
     }
 }
 
-pub(super) fn validate(cfg: &AudioConfig) -> Result<()> {
-    let expected = AudioConfig {
-        stride: cfg.stride,
-        ..AudioConfig::yolo11()
-    };
-    ensure!(
-        *cfg == expected,
-        "clip framing requires the YOLO11 log-floor preset (3 s at 32 kHz, 2048 FFT, 375 hop, 256 mel bins from 50 to 15000 Hz)"
-    );
-    Ok(())
-}
-
 // Periodic five-term flat-top window (scipy.signal.windows.flattop).
 pub(super) fn flattop(length: usize) -> Vec<f32> {
     (0..length)
