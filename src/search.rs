@@ -1,10 +1,13 @@
-use crate::{AudioSource, Predictor, Result, WindowOptions, audio::is_audio_path};
+use crate::{AudioSource, Predictor, Result, WindowEmbedding, WindowOptions, audio::is_audio_path};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+mod index;
+pub use index::SearchIndex;
 
 /// Settings for sound-by-example retrieval.
 #[derive(Clone, Copy, Debug)]
@@ -27,6 +30,16 @@ impl Default for SearchOptions {
     }
 }
 
+impl SearchOptions {
+    fn windows(self) -> WindowOptions {
+        WindowOptions {
+            batch: self.batch,
+            stride: self.stride,
+            ..Default::default()
+        }
+    }
+}
+
 /// A matching window in source seconds, excluding any padding.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SearchMatch {
@@ -35,6 +48,37 @@ pub struct SearchMatch {
     pub end_time: f32,
     /// Cosine similarity from -1 to 1.
     pub similarity: f64,
+}
+
+struct Ranking {
+    direction: Vec<f64>,
+    limit: usize,
+    hits: Vec<SearchMatch>,
+}
+
+impl Ranking {
+    fn consider(&mut self, source: &Path, window: &WindowEmbedding) {
+        let Some(similarity) = cosine(&self.direction, &window.embedding) else {
+            return;
+        };
+        let rank = self
+            .hits
+            .partition_point(|hit| hit.similarity >= similarity);
+        if rank < self.limit {
+            if self.hits.len() == self.limit {
+                self.hits.pop();
+            }
+            self.hits.insert(
+                rank,
+                SearchMatch {
+                    source: source.to_owned(),
+                    start_time: window.start_time,
+                    end_time: window.end_time,
+                    similarity,
+                },
+            );
+        }
+    }
 }
 
 impl Predictor {
@@ -47,12 +91,21 @@ impl Predictor {
         sources: impl IntoIterator<Item = impl AsRef<Path>>,
         options: SearchOptions,
     ) -> Result<Vec<SearchMatch>> {
+        let mut ranking = self.search_query(query, options)?;
+        self.visit_search_windows(sources, options, |source, window| {
+            ranking.consider(source, &window);
+            Ok(())
+        })?;
+        Ok(ranking.hits)
+    }
+
+    fn search_query<'a>(
+        &self,
+        query: impl Into<AudioSource<'a>>,
+        options: SearchOptions,
+    ) -> Result<Ranking> {
         ensure!(options.top_k > 0, "top-k must be positive");
-        let windows = WindowOptions {
-            batch: options.batch,
-            stride: options.stride,
-            ..Default::default()
-        };
+        let windows = options.windows();
         self.window_stride(windows)?;
 
         // Normalizing the sum yields the direction of the mean without
@@ -78,28 +131,22 @@ impl Predictor {
             *x /= norm;
         }
 
-        let mut best: Vec<SearchMatch> = Vec::new();
+        Ok(Ranking {
+            direction,
+            limit: options.top_k,
+            hits: Vec::new(),
+        })
+    }
+
+    fn visit_search_windows(
+        &self,
+        sources: impl IntoIterator<Item = impl AsRef<Path>>,
+        options: SearchOptions,
+        mut visit: impl FnMut(&Path, WindowEmbedding) -> Result<()>,
+    ) -> Result<()> {
         let mut scan = |paths: &[PathBuf]| {
-            self.visit_embeddings_batch(paths, windows, |id, window| {
-                let Some(similarity) = cosine(&direction, &window.embedding) else {
-                    return Ok(());
-                };
-                let rank = best.partition_point(|hit| hit.similarity >= similarity);
-                if rank < options.top_k {
-                    if best.len() == options.top_k {
-                        best.pop();
-                    }
-                    best.insert(
-                        rank,
-                        SearchMatch {
-                            source: paths[id].clone(),
-                            start_time: window.start_time,
-                            end_time: window.end_time,
-                            similarity,
-                        },
-                    );
-                }
-                Ok(())
+            self.visit_embeddings_batch(paths, options.windows(), |id, window| {
+                visit(&paths[id], window)
             })
         };
         // Fill a forward pass even when each recording contains just one window.
@@ -116,7 +163,7 @@ impl Predictor {
         if !group.is_empty() {
             scan(&group)?;
         }
-        Ok(best)
+        Ok(())
     }
 }
 

@@ -14,6 +14,15 @@ Choose new output paths. Open `plots/002.wav.svg` or read `results/002.wav.json`
 
 Use `--class low` to filter results. For classification and tagging, `--aggregate` ranks the whole recording.
 
+## Find similar sounds
+
+```console
+waylon index --model best.bpk --source recordings -o audio.wli
+waylon search --model best.bpk --query clip.wav --index audio.wli
+```
+
+Reuse the index for new queries. For one search, replace `--index audio.wli` with `--source recordings`.
+
 ## Rust
 
 Add `waylon = { path = "../waylon" }` under `[dependencies]` in a sibling crate.

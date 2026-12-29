@@ -180,9 +180,14 @@ enum Command {
   waylon predict --model best.bpk --source recording.wav --plot results.svg
   waylon predict --model best.bpk --source recordings --batch 8 --json")]
     Predict(predict_cli::PredictArgs),
-    /// Find windows that sound like a query clip.
+    /// Save window embeddings for repeated searches.
     #[command(after_help = "Example:
-  waylon search --model best.bpk --query clip.wav --source recordings --top-k 5")]
+  waylon index --model best.bpk --source recordings --output audio.wli")]
+    Index(search_cli::IndexArgs),
+    /// Find windows that sound like a query clip.
+    #[command(after_help = "Examples:
+  waylon search --model best.bpk --query clip.wav --source recordings --top-k 5
+  waylon search --model best.bpk --query clip.wav --index audio.wli")]
     Search(search_cli::SearchArgs),
     /// Measure inference or training speed and compare with a saved run.
     Bench(bench_cli::BenchArgs),
@@ -258,6 +263,7 @@ fn run(cmd: Command) -> Result<()> {
             }
         }
         Command::Predict(args) => args.run()?,
+        Command::Index(args) => args.run()?,
         Command::Search(args) => args.run()?,
         Command::Bench(args) => args.run()?,
         Command::CheckGpu { json } => catalog_cli::check_gpu(json)?,

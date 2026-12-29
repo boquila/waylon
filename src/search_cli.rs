@@ -8,25 +8,78 @@ use std::{
 use waylon::{Result, SearchOptions};
 
 #[derive(Debug, Args)]
-pub struct SearchArgs {
+struct EmbeddingArgs {
     #[arg(long)]
     model: PathBuf,
-    /// Clip to match.
-    #[arg(long)]
-    query: PathBuf,
-    /// Recordings or folders to search recursively.
-    #[arg(long, required = true, num_args = 1..)]
-    source: Vec<PathBuf>,
-    /// Maximum matches across all recordings.
-    #[arg(long, default_value = "5")]
-    top_k: NonZeroUsize,
     /// Source window spacing in seconds.
     #[arg(long)]
     stride: Option<f32>,
+    /// Maximum windows per forward pass.
     #[arg(long, default_value = "1")]
     batch: NonZeroUsize,
     #[command(flatten)]
     compute: InferenceDevice,
+}
+
+impl EmbeddingArgs {
+    fn load(self) -> Result<(waylon::Predictor, SearchOptions)> {
+        let model = self.compute.load(self.model, Default::default())?;
+        let options = SearchOptions {
+            batch: self.batch.get(),
+            stride: self.stride,
+            ..Default::default()
+        };
+        Ok((model, options))
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct IndexArgs {
+    #[command(flatten)]
+    embed: EmbeddingArgs,
+    /// Recordings or folders to index recursively.
+    #[arg(long, required = true, num_args = 1..)]
+    source: Vec<PathBuf>,
+    /// New .wli file.
+    #[arg(short, long)]
+    output: PathBuf,
+    #[arg(long)]
+    json: bool,
+}
+
+impl IndexArgs {
+    pub fn run(self) -> Result<()> {
+        let (model, options) = self.embed.load()?;
+        let windows = model.index(self.source, &self.output, options)?;
+        if self.json {
+            println!(
+                "{}",
+                serde_json::json!({"output": self.output, "windows": windows})
+            );
+        } else {
+            println!("Indexed {windows} windows in {}", self.output.display());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Args)]
+#[command(group(clap::ArgGroup::new("collection").args(["source", "index"]).required(true)))]
+pub struct SearchArgs {
+    #[command(flatten)]
+    embed: EmbeddingArgs,
+    /// Clip to match.
+    #[arg(long)]
+    query: PathBuf,
+    /// Recordings or folders to search recursively.
+    #[arg(long, num_args = 1..)]
+    source: Vec<PathBuf>,
+    /// Search an existing .wli file without reading the source recordings.
+    #[arg(long, conflicts_with = "stride")]
+    index: Option<PathBuf>,
+    /// Maximum matches across all recordings.
+    #[arg(long, default_value = "5")]
+    top_k: NonZeroUsize,
     /// Print a JSON array in descending similarity order.
     #[arg(long)]
     json: bool,
@@ -34,13 +87,12 @@ pub struct SearchArgs {
 
 impl SearchArgs {
     pub fn run(self) -> Result<()> {
-        let model = self.compute.load(self.model, Default::default())?;
-        let options = SearchOptions {
-            batch: self.batch.get(),
-            stride: self.stride,
-            top_k: self.top_k.get(),
+        let (model, mut options) = self.embed.load()?;
+        options.top_k = self.top_k.get();
+        let matches = match self.index {
+            Some(path) => model.open_index(path)?.search(self.query, options)?,
+            None => model.search(self.query, self.source, options)?,
         };
-        let matches = model.search(self.query, self.source, options)?;
         let mut out = io::stdout().lock();
         if self.json {
             serde_json::to_writer(&mut out, &matches)?;

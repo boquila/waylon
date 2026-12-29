@@ -9,6 +9,10 @@ const RATE: u32 = 16000;
 const WINDOW: usize = 5120;
 
 fn model(root: &Path) -> Result<Model> {
+    seeded_model(root, 42)
+}
+
+fn seeded_model(root: &Path, seed: u64) -> Result<Model> {
     let weights = root.join("weights.safetensors");
     let manifest = root.join("model.json");
     let output = root.join("model.bpk");
@@ -22,7 +26,7 @@ fn model(root: &Path) -> Result<Model> {
     spec.audio.n_bins = 32;
     spec.audio.compression = Compression::Pcen;
     let device = Device::flex();
-    device.seed(42);
+    device.seed(seed);
     spec.init(&device)?
         .save_into(&mut SafetensorsStore::from_file(&weights))?;
     fs::write(&manifest, serde_json::to_vec(&spec)?)?;
@@ -164,5 +168,126 @@ fn query_mean_and_overlapping_source_windows_match_direct_cosines() -> Result<()
     ] {
         assert!(model.search(&query, [&source], bad).is_err());
     }
+    Ok(())
+}
+
+#[test]
+fn repeated_index_search_matches_direct_windows_when_recordings_are_offline() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let model = model(root)?;
+    let clip = root.join("high tone.wav");
+    let silence = root.join("silence.wav");
+    let query = Audio::new([tone(0.7), tone(0.12)].concat(), RATE)?;
+    Audio::new([tone(0.7), tone(0.12)[..577].to_vec()].concat(), RATE)?.write_wav(&clip)?;
+    Audio::new(vec![0.; WINDOW], RATE)?.write_wav(&silence)?;
+    let options = SearchOptions {
+        batch: 3,
+        stride: Some(0.16),
+        top_k: 8,
+    };
+    let expected = model.search(&query, [&clip, &silence], options)?;
+    let path = root.join("indexes/audio.wli");
+    assert_eq!(model.index([&clip, &silence], &path, options)?, 3);
+    fs::remove_file(clip)?;
+    fs::remove_file(silence)?;
+    let loaded = Model::new_from_bytes(fs::read(root.join("model.bpk"))?)?;
+    let mut index = loaded.open_index(path)?;
+    assert_eq!(index.windows(), 3);
+    assert_eq!(index.stride_samples(), 2560);
+    assert_eq!(expected.len(), 2);
+    assert!(index.search(&query, options).is_err());
+    let options = SearchOptions {
+        stride: None,
+        ..options
+    };
+    assert_eq!(index.search(&query, options)?, expected);
+    let one = SearchOptions {
+        top_k: 1,
+        ..options
+    };
+    assert_eq!(index.search(&query, one)?, expected[..1]);
+    Ok(())
+}
+
+#[test]
+fn index_refuses_mismatched_weights_corruption_and_incomplete_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let model = model(root)?;
+    let clip = root.join("a.wav");
+    Audio::new(tone(0.25), RATE)?.write_wav(&clip)?;
+    let path = root.join("source.wli");
+    let options = SearchOptions::default();
+    let missing = root.join("missing.wav");
+    assert!(model.index([&clip, &missing], &path, options).is_err());
+    assert!(!path.exists());
+    assert_eq!(model.index([&clip], &path, options)?, 1);
+    let bytes = fs::read(&path)?;
+    assert!(model.index([&clip], &path, options).is_err());
+    assert_eq!(fs::read(&path)?, bytes);
+    let other = tempfile::tempdir()?;
+    let changed = seeded_model(other.path(), 17)?;
+    assert_eq!(model.spec(), changed.spec());
+    assert!(changed.open_index(&path).is_err());
+    for pos in [0, bytes.len() / 2, bytes.len() - 1] {
+        let mut damaged = bytes.clone();
+        damaged[pos] ^= 1;
+        fs::write(&path, damaged)?;
+        assert!(model.open_index(&path).is_err());
+    }
+    fs::write(&path, &bytes[..bytes.len() - 1])?;
+    assert!(model.open_index(&path).is_err());
+    Ok(())
+}
+
+#[test]
+fn cli_index_keeps_relative_paths_and_ties_and_rejects_source_overrides() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    model(root)?;
+    let clip = Audio::new(tone(0.3), RATE)?;
+    clip.write_wav(root.join("query.wav"))?;
+    let folder = root.join("audio");
+    fs::create_dir(&folder)?;
+    clip.write_wav(folder.join("b.wav"))?;
+    clip.write_wav(folder.join("a.wav"))?;
+    let run = |cmd, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(root)
+            .args([cmd, "--model", "model.bpk", "--json"])
+            .args(args)
+            .output()
+    };
+    let made = run("index", &["--source", "audio", "-o", "audio.wli"])?;
+    assert!(
+        made.status.success(),
+        "{}",
+        String::from_utf8_lossy(&made.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&made.stdout)?;
+    assert_eq!(report["windows"], 2);
+    let direct = run("search", &["--query", "query.wav", "--source", "audio"])?;
+    assert!(direct.status.success());
+    let indexed = run("search", &["--query", "query.wav", "--index", "audio.wli"])?;
+    assert!(
+        indexed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&indexed.stderr)
+    );
+    assert_eq!(direct.stdout, indexed.stdout);
+    let hits: Vec<SearchMatch> = serde_json::from_slice(&indexed.stdout)?;
+    assert_eq!(hits[0].source, Path::new("audio").join("a.wav"));
+    for (flag, value) in [("--source", "audio"), ("--stride", "0.16")] {
+        assert!(
+            !run(
+                "search",
+                &["--query", "query.wav", "--index", "audio.wli", flag, value]
+            )?
+            .status
+            .success()
+        );
+    }
+    assert!(!run("search", &["--query", "query.wav"])?.status.success());
     Ok(())
 }
