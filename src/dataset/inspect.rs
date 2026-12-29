@@ -196,8 +196,8 @@ impl DatasetReport {
     }
 }
 
-/// Inspect a dataset or one split table. Standalone `val` and `test` CSVs and
-/// TSVs keep their split. Other table names count as training data.
+/// Inspect a dataset or one split table. Standalone validation and test
+/// tables keep their split. Other table names count as training data.
 /// Verification decodes the audio and checks event bounds.
 pub fn inspect(
     path: impl AsRef<Path>,

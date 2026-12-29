@@ -34,7 +34,7 @@ pub struct TrainArgs {
     /// Resume last in place, or set --name or --project to start a new run.
     #[arg(long, value_name = "DIR", conflicts_with = "audio_input")]
     resume: Option<PathBuf>,
-    /// Dataset YAML or audio folders.
+    /// Dataset YAML, training CSV or TSV, or audio folder.
     #[arg(long, required_unless_present_any = ["resume", "config"], conflicts_with = "resume")]
     data: Option<PathBuf>,
     /// Total epochs, including any resumed epochs.
@@ -399,7 +399,7 @@ pub struct ValArgs {
         requires = "data"
     )]
     pretrained: Option<ModelId>,
-    /// Dataset YAML, dataset directory, or a standalone val or test folder, CSV or TSV.
+    /// Dataset YAML or directory, or a val/test folder, CSV or TSV.
     #[arg(long, conflicts_with = "checkpoint")]
     data: Option<PathBuf>,
     /// Training checkpoint directory. Uses its saved dataset and defaults.

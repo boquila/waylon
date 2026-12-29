@@ -7,15 +7,8 @@ use waylon::{ModelId, ModelTask, Result, dataset};
 #[derive(Debug, Args)]
 #[command(after_help = "Examples:
   waylon data demo --out-dir demo
-  waylon data --path demo/data.yaml
-  waylon data inspect --path sounds/data.yaml --verify-audio --check
-  waylon data inspect --path events/val.csv --check
-  waylon data split --path clips --val 0.2 --test 0.1 --out-dir splits
-  waylon data convert --path events/data.yaml --to classify --out-dir clips
-  waylon data convert --path events --to segment --out-dir intervals
-  waylon data convert --path events/data.yaml --to tag --window-size 3 --out-dir tags
-  waylon data convert --path events --to detect --architecture yolo11n --out-dir fitted
-  waylon data resample --path clips/data.yaml --sample-rate 32000 --out-dir resampled")]
+  waylon data inspect --path demo --verify-audio --check
+  waylon data split --path labels.csv --out-dir splits")]
 pub struct DataArgs {
     /// Print machine-readable results.
     #[arg(long, global = true)]
@@ -30,7 +23,7 @@ pub struct DataArgs {
 
 #[derive(Debug, Args, Default)]
 struct Source {
-    /// Dataset YAML or directory. Inspection also accepts a CSV or TSV.
+    /// Dataset YAML, folder, CSV or TSV.
     #[arg(long, visible_alias = "data", value_name = "DATASET")]
     path: Option<PathBuf>,
 }
@@ -73,6 +66,8 @@ enum DataCommand {
         task: ModelTask,
     },
     /// Partition training recordings by class and group, preserving existing held-out files.
+    #[command(after_help = "Example:
+  waylon data split --path clips --val 0.2 --test 0.1 --out-dir splits")]
     Split {
         #[command(flatten)]
         source: Source,
@@ -96,6 +91,8 @@ enum DataCommand {
         dry_run: bool,
     },
     /// Resample every recording to mono WAV while keeping labels and splits.
+    #[command(after_help = "Example:
+  waylon data resample --path clips --sample-rate 32000 --out-dir mono")]
     Resample {
         #[command(flatten)]
         source: Source,
@@ -110,6 +107,11 @@ enum DataCommand {
         dry_run: bool,
     },
     /// Crop events, keep their times, aggregate tags, fit bands or remove labels.
+    #[command(after_help = "Examples:
+  waylon data convert --path events.csv --to classify --out-dir clips
+  waylon data convert --path events --to segment --out-dir intervals
+  waylon data convert --path events --to tag --window-size 3 --out-dir tags
+  waylon data convert --path events --to detect --architecture yolo11n --out-dir fitted")]
     Convert {
         #[command(flatten)]
         source: Source,
@@ -145,7 +147,7 @@ pub fn run(args: DataArgs) -> Result<()> {
         source
             .path
             .or_else(|| args.source.path.clone())
-            .context("set --path DATASET.yaml or run waylon data demo --out-dir demo")
+            .context("set --path to a dataset or run waylon data demo --out-dir demo")
     };
     let command = args.command.unwrap_or(DataCommand::Inspect {
         source: Source::default(),

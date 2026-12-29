@@ -220,9 +220,10 @@ fn initialize(
     if let TrainingInitialization::Resume(path) = &request.initialization {
         return restore(path, request, device, notify);
     }
-    let data = fs::canonicalize(request.data.as_ref().context("missing --data")?)
-        .context("locating dataset")?;
-    let dataset = Dataset::for_training(&data, request.options.pretrain)?;
+    let input = request.data.as_ref().context("missing --data")?;
+    // The supplied name may identify a held-out table even through a symlink.
+    let dataset = Dataset::for_training(input, request.options.pretrain)?;
+    let data = fs::canonicalize(input).context("locating dataset")?;
     let mut options = request.options.clone();
     if let Some(bg) = &mut options.background {
         *bg = fs::canonicalize(&*bg).context("locating noise recording")?;

@@ -220,11 +220,11 @@ pub struct Dataset {
 }
 
 impl Dataset {
-    /// Resolve a manifest, class folders or unlabeled audio, validate labels and
-    /// reject files or recording groups shared by different splits.
+    /// Resolve a manifest, training CSV or TSV, class folders or unlabeled audio.
+    /// Reject files or recording groups shared by different splits.
     ///
-    /// Without a manifest, files directly in the training directory select
-    /// embedding pretraining. Otherwise, immediate subdirectories name classes.
+    /// Table columns and distinct labels per recording determine the task.
+    /// Use a YAML manifest to specify the task or class order explicitly.
     /// Use [`inspect`] with `verify_audio = true` to also decode every file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Ok(manifest::load(path.as_ref())?.disjoint()?.dataset)
@@ -248,15 +248,21 @@ impl Dataset {
         let path = path.as_ref();
         let mode = manifest::Mode::Train { pretrain };
         let dataset = manifest::load_with_mode(path, mode)?.disjoint()?.dataset;
-        // A stray WAV next to class folders must not silently switch a
-        // supervised CLI run to a contrastive objective.
-        ensure!(
-            pretrain
-                || dataset.task != ModelTask::Embeddings
-                || path.is_file()
-                || manifest::directory_manifest(path).is_some(),
-            "found audio outside class folders. Move it into a class folder or use pretrain for unlabeled audio"
-        );
+        // Implicit inputs must not silently switch a supervised run to pretraining.
+        if !pretrain && dataset.task == ModelTask::Embeddings {
+            let path = path.canonicalize()?;
+            if path.is_file() {
+                ensure!(
+                    manifest::delimiter(&path).is_none(),
+                    "unlabeled table. Add a label column or use pretrain"
+                );
+            } else {
+                ensure!(
+                    manifest::directory_manifest(&path).is_some(),
+                    "found audio outside class folders. Move it into a class folder or use pretrain for unlabeled audio"
+                );
+            }
+        }
         Ok(dataset)
     }
 

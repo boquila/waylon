@@ -217,6 +217,7 @@ fn recording_tags_keep_multiple_labels_and_blank_negatives() -> Result<()> {
     assert!(fs::read_to_string(root.join("tags.csv"))?.contains("\na.wav,,\n"));
     fs::write(root.join("data.yaml"), "task: tag\ntrain: tags.csv\n")?;
     let data = Dataset::load(root)?;
+    assert_eq!(Dataset::load(root.join("tags.csv"))?, data);
     assert_eq!(data.class_names, ["a,b", "c"]);
     assert!(data.train[0].labels.is_empty());
     assert_eq!(data.train[1].labels, [0, 1]);
@@ -334,6 +335,67 @@ fn cli_include_empty_keeps_valid_negatives_and_skips_decoder_failures() -> Resul
             .success()
     );
     assert!(!root.join("out.json").exists());
+
+    // Review the exported negative alongside a manually annotated call.
+    clip(&root.join("call.wav"))?;
+    let mut reviewed = all;
+    reviewed.extend_from_slice(b"call.wav,call,0.1,0.3,1\n");
+    fs::write(root.join("events.csv"), reviewed)?;
+    for args in [
+        &[
+            "data",
+            "inspect",
+            "--path",
+            "events.csv",
+            "--check",
+            "--verify-audio",
+        ][..],
+        &[
+            "data",
+            "split",
+            "--path",
+            "events.csv",
+            "--out-dir",
+            "split",
+        ],
+        &[
+            "data",
+            "convert",
+            "--path",
+            "events.csv",
+            "--to",
+            "classify",
+            "--out-dir",
+            "clips",
+        ],
+        #[cfg(feature = "training")]
+        &[
+            "train",
+            "--model",
+            "best.bpk",
+            "--data",
+            "events.csv",
+            "--batch",
+            "2",
+            "--dry-run",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(root)
+            .env("RAYON_NUM_THREADS", "2")
+            .args(args)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{args:?} {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let split = Dataset::load(root.join("split"))?;
+    assert_eq!(split.task, ModelTask::Segment);
+    assert_eq!(split.train[0].intervals.len(), 1);
+    assert!(split.val[0].labels.is_empty());
+    assert_eq!(Dataset::load(root.join("clips"))?.train.len(), 1);
     Ok(())
 }
 
@@ -498,6 +560,7 @@ fn cli_exports_nested_recordings_and_converts_reviewed_raven_tables() -> Result<
         "task: detect\ntrain: csv/trip/a.wav.csv\n",
     )?;
     let csv = Dataset::load(root)?;
+    assert_eq!(Dataset::load(root.join("csv/trip/a.wav.csv"))?, csv);
     // Simulate deleting every selection for one recording in Raven.
     Prediction::Detections(vec![])
         .write_raven(fs::File::create(root.join("tables/b.wav.selections.txt"))?)?;

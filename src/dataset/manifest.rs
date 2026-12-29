@@ -1,9 +1,10 @@
 use super::{Dataset, Event, Interval, Issue, Recording};
-use crate::{ModelTask, Result, audio::is_audio_path, features::AudioConfig};
+use crate::{ModelTask, Result, audio::is_audio_path, features::AudioConfig, validation::Split};
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    ffi::OsStr,
     fs,
     path::{Path, PathBuf},
 };
@@ -153,7 +154,7 @@ pub(super) enum Mode {
     Validate(ModelTask),
 }
 
-fn delimiter(path: &Path) -> Option<u8> {
+pub(super) fn delimiter(path: &Path) -> Option<u8> {
     let ext = path.extension()?;
     if ext.eq_ignore_ascii_case("csv") {
         Some(b',')
@@ -164,14 +165,44 @@ fn delimiter(path: &Path) -> Option<u8> {
     }
 }
 
-fn standalone(path: &Path, name: &str, task: ModelTask) -> Result<(PathBuf, Manifest)> {
+fn held_out(name: &OsStr) -> Option<Split> {
+    match name.to_str()?.to_ascii_lowercase().as_str() {
+        "val" | "valid" | "validation" => Some(Split::Val),
+        "test" | "testing" => Some(Split::Test),
+        _ => None,
+    }
+}
+
+// A symlink must not turn a held-out split into implicit training data.
+fn standalone_split(
+    requested: Option<&OsStr>,
+    resolved: Option<&OsStr>,
+    mode: Mode,
+) -> Result<Option<Split>> {
+    let name = requested.and_then(held_out);
+    let target = resolved.and_then(held_out);
+    ensure!(
+        name.is_none() || target.is_none() || name == target,
+        "conflicting split names. Specify splits in data.yaml"
+    );
+    let split = name.or(target);
+    if let Some(split) = split {
+        ensure!(
+            !matches!(mode, Mode::Train { .. }),
+            "{split} is a held-out split. Provide training data or data.yaml"
+        );
+    }
+    Ok(split)
+}
+
+fn standalone(path: &Path, split: Option<Split>, task: ModelTask) -> Result<(PathBuf, Manifest)> {
     let source = || Sources::One(path.to_owned());
     let manifest = Manifest {
         task,
         path: ".".into(),
-        train: (!matches!(name, "val" | "test")).then(source),
-        val: (name == "val").then(source),
-        test: (name == "test").then(source),
+        train: split.is_none().then(source),
+        val: (split == Some(Split::Val)).then(source),
+        test: (split == Some(Split::Test)).then(source),
         names: None,
         nc: None,
         audio: None,
@@ -182,38 +213,108 @@ fn standalone(path: &Path, name: &str, task: ModelTask) -> Result<(PathBuf, Mani
     ))
 }
 
-fn read(path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifest)> {
+// Ignore empty class folders and unrelated output directories beside held-out splits.
+fn unassigned_audio(root: &Path) -> Result<bool> {
+    let mut pending = vec![root.to_owned()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            if entry.file_type()?.is_dir() {
+                if dir == root && held_out(&entry.file_name()).is_some() {
+                    continue;
+                }
+                pending.push(entry.path());
+            } else if is_audio_path(entry.path()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+fn folders(path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifest)> {
+    let (mut train, mut val, mut test) = (None, None, None);
+    for entry in fs::read_dir(&path)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let slot = match held_out(&name) {
+            Some(Split::Val) => &mut val,
+            Some(Split::Test) => &mut test,
+            None if name.eq_ignore_ascii_case("train") => &mut train,
+            None => continue,
+        };
+        if entry.path().is_dir() {
+            if kind.is_symlink() && name.eq_ignore_ascii_case("train") {
+                ensure!(
+                    entry
+                        .path()
+                        .canonicalize()?
+                        .file_name()
+                        .and_then(held_out)
+                        .is_none(),
+                    "train/ points to a held-out split. Specify splits in data.yaml"
+                );
+            }
+            ensure!(
+                slot.is_none(),
+                "multiple directories for the same split. Specify data.yaml"
+            );
+            *slot = Some(entry.path());
+        }
+    }
+    if train.is_none() {
+        if val.is_none() && test.is_none() {
+            train = Some(path.clone());
+        } else {
+            ensure!(
+                !matches!(mode, Mode::Train { .. }) && !unassigned_audio(&path)?,
+                "found held-out folders without train/. Put training recordings in train/ or specify splits in data.yaml"
+            );
+        }
+    }
+    let first = train
+        .as_ref()
+        .or(val.as_ref())
+        .or(test.as_ref())
+        .context("no dataset split")?;
+    let task = match mode {
+        Mode::Validate(task) if train.is_none() => task,
+        // Sites, dates and speakers may differ between splits.
+        Mode::Train { pretrain: true } | Mode::Validate(ModelTask::Embeddings) => {
+            ModelTask::Embeddings
+        }
+        _ => folder_task(first)?,
+    };
+    let manifest = Manifest {
+        task,
+        path: ".".into(),
+        train: train.map(Sources::One),
+        val: val.map(Sources::One),
+        test: test.map(Sources::One),
+        names: None,
+        nc: None,
+        audio: None,
+    };
+    Ok((path, manifest))
+}
+
+fn read(requested: &Path, path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifest)> {
     let path = if path.is_dir() {
         if let Some(yaml) = directory_manifest(&path) {
             yaml
-        } else if let Mode::Validate(task) = mode
-            && !path.join("train").is_dir()
-            && let Some(name @ ("val" | "test")) = path.file_name().and_then(|n| n.to_str())
+        } else if let Some(split) = standalone_split(requested.file_name(), path.file_name(), mode)?
         {
-            return standalone(&path, name, task);
-        } else {
-            let source = |name: &str| path.join(name).is_dir().then(|| Sources::One(name.into()));
-            let organized = path.join("train").is_dir();
-            let train = if organized { "train" } else { "." };
-            let manifest = Manifest {
-                task: if matches!(
-                    mode,
-                    Mode::Train { pretrain: true } | Mode::Validate(ModelTask::Embeddings)
-                ) {
-                    // Sites, dates and speakers may differ between splits.
-                    ModelTask::Embeddings
-                } else {
-                    folder_task(&path.join(train))?
-                },
-                path: ".".into(),
-                train: Some(Sources::One(train.into())),
-                val: source("val").filter(|_| organized),
-                test: source("test").filter(|_| organized),
-                names: None,
-                nc: None,
-                audio: None,
+            let task = match mode {
+                Mode::Validate(task) => task,
+                _ => folder_task(&path)?,
             };
-            return Ok((path, manifest));
+            return standalone(&path, Some(split), task);
+        } else {
+            return folders(path, mode);
         }
     } else {
         path
@@ -274,38 +375,33 @@ pub(super) fn load(path: &Path) -> Result<Index> {
     load_with_mode(path, Mode::Train { pretrain: false })
 }
 
-pub(super) fn load_with_mode(path: &Path, mode: Mode) -> Result<Index> {
-    let path = fs::canonicalize(path)
-        .with_context(|| format!("cannot open dataset {}", path.display()))?;
+pub(super) fn load_with_mode(requested: &Path, mode: Mode) -> Result<Index> {
+    let path = fs::canonicalize(requested)
+        .with_context(|| format!("cannot open dataset {}", requested.display()))?;
     if !path.is_file() || delimiter(&path).is_none() {
         ensure!(
             !matches!(mode, Mode::Inspect(Some(_))),
             "--task applies only to a standalone CSV or TSV"
         );
-        let (root, manifest) = read(path, mode)?;
+        let (root, manifest) = read(requested, path, mode)?;
         return index(root, manifest, mode);
     }
 
     // Never pass split rows to the YAML parser or treat training data as held out.
-    let name = path
-        .file_stem()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default();
+    let split = standalone_split(requested.file_stem(), path.file_stem(), mode)?;
     let task = match mode {
-        Mode::Inspect(None) => infer_task(table_reader(&path, true)?.headers()?),
+        Mode::Train { .. } | Mode::Inspect(None) => {
+            infer_task(table_reader(&path, true)?.headers()?)
+        }
         Mode::Inspect(Some(task)) => Some(task),
-        Mode::Validate(task) if matches!(name, "val" | "test") => Some(task),
+        Mode::Validate(task) if split.is_some() => Some(task),
         Mode::Validate(_) => bail!(
             "for validation pass data.yaml or a split named val.csv, test.csv, val.tsv or test.tsv"
-        ),
-        Mode::Train { .. } => bail!(
-            "pass data.yaml for a full dataset or run waylon data inspect --path \"{}\"",
-            path.display()
         ),
     };
     // A singular label column can describe either task. Parse as tags so the
     // normal loader can group repeated rows before counting distinct labels.
-    let (root, manifest) = standalone(&path, name, task.unwrap_or(ModelTask::Tag))?;
+    let (root, manifest) = standalone(&path, split, task.unwrap_or(ModelTask::Tag))?;
     let mut index = index(root, manifest, mode)?;
     if task.is_none()
         && index

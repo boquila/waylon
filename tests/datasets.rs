@@ -388,6 +388,7 @@ fn inspect_infers_clip_tasks_and_accepts_explicit_tags() -> Result<()> {
     wav(&tmp.path().join("a.wav"))?;
     fs::write(&csv, "path,label\na.wav,click\na.wav,click\n")?;
     assert_eq!(inspect(&csv, false, 1)?.task, ModelTask::Classify);
+    assert_eq!(Dataset::load(&csv)?.task, ModelTask::Classify);
     let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
         .args(["data", "inspect", "--task", "tag", "--json", "--path"])
         .arg(&csv)
@@ -401,6 +402,9 @@ fn inspect_infers_clip_tasks_and_accepts_explicit_tags() -> Result<()> {
     let report = inspect(&csv, false, 1)?;
     assert_eq!(report.task, ModelTask::Tag);
     assert_eq!((report.totals.recordings, report.totals.labels), (1, 2));
+    let data = Dataset::load(&csv)?;
+    assert_eq!(data.task, ModelTask::Tag);
+    assert_eq!(data.train[0].labels, [0, 1]);
     let options = InspectOptions {
         task: Some(ModelTask::Classify),
         ..Default::default()
@@ -408,6 +412,190 @@ fn inspect_infers_clip_tasks_and_accepts_explicit_tags() -> Result<()> {
     assert!(inspect_with_options(&csv, options).is_err());
     fs::write(&csv, "path,labels\na.wav,click\n")?;
     assert_eq!(inspect(&csv, false, 1)?.task, ModelTask::Tag);
+    assert_eq!(Dataset::load(&csv)?.task, ModelTask::Tag);
+    fs::write(&csv, "path,class_id\na.wav,0\n")?;
+    assert!(format!("{:#}", Dataset::load(&csv).unwrap_err()).contains("names table in data.yaml"));
+    Ok(())
+}
+
+#[test]
+fn standalone_dcase_table_keeps_paths_groups_and_backgrounds() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    for name in ["a", "b", "c", "test"] {
+        wav(&root.join(format!("{name}.wav")))?;
+    }
+    let list = root.join("annotations");
+    fs::create_dir(&list)?;
+    let tsv = list.join("events.TSV");
+    fs::write(
+        &tsv,
+        "filename\tonset\toffset\tevent_label\tgroup\n\
+         ../a.wav\t0.2\t0.5\tz\tnorth\n\
+         ../a.wav\t0.1\t0.4\ta\tnorth\n\
+         ../b.wav\t0.3\t0.6\ta\tnorth\n\
+         ../c.wav\t0.1\t0.2\tz\tsouth\n\
+         ../test.wav\n",
+    )?;
+    let data = Dataset::load(&tsv)?;
+    assert_eq!(data.task, ModelTask::Segment);
+    assert_eq!(data.class_names, ["a", "z"]);
+    assert_eq!(data.train[0].intervals.len(), 2);
+    assert!(data.train[3].labels.is_empty());
+    fs::write(
+        root.join("data.yaml"),
+        "task: segment\ntrain: annotations/events.TSV\n",
+    )?;
+    assert_eq!(data, Dataset::load(root)?);
+    #[cfg(feature = "training")]
+    for pretrain in [false, true] {
+        assert_eq!(data, Dataset::for_training(&tsv, pretrain)?);
+    }
+    let report = split(&tsv, root.join("split"), SplitOptions::default())?;
+    let split = Dataset::load(report.manifest)?;
+    assert_eq!(split.class_names, data.class_names);
+    assert!(!split.val.is_empty());
+    assert!(split.train.contains(&data.train[0]));
+    assert!(split.train.contains(&data.train[1]));
+    assert_eq!(split.train.len() + split.val.len(), 4);
+    let crops = convert(&tsv, ModelTask::Classify, root.join("crops"), 0., false)?;
+    assert_eq!((crops.output_recordings, crops.skipped_backgrounds), (4, 1));
+    assert_eq!(Dataset::load(crops.manifest)?.class_names, data.class_names);
+    Ok(())
+}
+
+#[test]
+fn standalone_unlabeled_lists_require_explicit_pretraining() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("test.wav"))?;
+    let csv = root.join("contest.csv");
+    fs::write(&csv, "path,group\ntest.wav,site\n")?;
+    let data = Dataset::load(&csv)?;
+    assert_eq!(data.task, ModelTask::Embeddings);
+    assert_eq!(data.train.len(), 1);
+    #[cfg(feature = "training")]
+    {
+        assert_eq!(Dataset::for_training(&csv, true)?, data);
+        assert!(
+            Dataset::for_training(&csv, false)
+                .unwrap_err()
+                .to_string()
+                .contains("pretrain")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn held_out_folders_and_tables_are_never_implicit_training_data() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let out = root.join("resplit");
+    for (name, split_name) in [
+        ("val", "val"),
+        ("Valid", "val"),
+        ("VALIDATION", "val"),
+        ("test", "test"),
+        ("Testing", "test"),
+    ] {
+        let folder = root.join(name);
+        wav(&folder.join("call/a.wav"))?;
+        let table = root.join(format!("{name}.CSV"));
+        fs::write(&table, format!("path,label\n{name}/call/a.wav,call\n"))?;
+        for path in [&folder, &table] {
+            let report = inspect(path, false, 1)?;
+            assert_eq!(report.splits[split_name].recordings, 1);
+            let data = Dataset::for_validation(path, ModelTask::Tag)?;
+            assert!(data.train.is_empty());
+            assert_eq!(data.task, ModelTask::Tag);
+            assert!(Dataset::load(path).is_err());
+            assert!(split(path, &out, SplitOptions::default()).is_err());
+            assert!(convert(path, ModelTask::Embeddings, &out, 0., false).is_err());
+            #[cfg(feature = "training")]
+            for pretrain in [false, true] {
+                assert!(Dataset::for_training(path, pretrain).is_err());
+            }
+        }
+    }
+    assert!(!out.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn held_out_split_names_survive_symlinks_in_both_directions() -> Result<()> {
+    use std::os::unix::fs::symlink;
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("test/call/a.wav"))?;
+    for (name, alias, split) in [
+        ("events.csv", "val.csv", "val"),
+        ("test.csv", "train.csv", "test"),
+    ] {
+        fs::write(root.join(name), "path,labels\ntest/call/a.wav,call\n")?;
+        let link = root.join(alias);
+        symlink(root.join(name), &link)?;
+        assert_eq!(inspect(&link, false, 1)?.splits[split].recordings, 1);
+        assert!(Dataset::load(&link).is_err());
+        #[cfg(feature = "training")]
+        {
+            let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
+                .args(["train", "--architecture", "tiny-cnn", "--dry-run", "--data"])
+                .arg(&link)
+                .output()?;
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("held-out"));
+        }
+    }
+    let nested = root.join("nested");
+    fs::create_dir(&nested)?;
+    symlink(root.join("test"), nested.join("train"))?;
+    assert!(Dataset::load(&nested).is_err());
+    assert!(Dataset::load(nested.join("train")).is_err());
+    Ok(())
+}
+
+#[test]
+fn roots_with_only_held_out_splits_keep_their_classes() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("val/low/a.wav"))?;
+    wav(&root.join("test/high/b.wav"))?;
+    fs::create_dir_all(root.join("runs/empty"))?;
+    let data = Dataset::for_validation(root, ModelTask::Classify)?;
+    assert!(data.train.is_empty());
+    assert_eq!(data.class_names, ["high", "low"]);
+    assert_eq!(data.val[0].labels, [1]);
+    assert_eq!(data.test[0].labels, [0]);
+    let report = inspect(root, false, 1)?;
+    assert_eq!(report.splits.len(), 2);
+    assert_eq!(report.splits["val"].recordings, 1);
+    assert_eq!(report.splits["test"].recordings, 1);
+    assert!(Dataset::load(root).is_err());
+    assert!(split(root, root.join("resplit"), SplitOptions::default()).is_err());
+
+    wav(&root.join("contest/new.wav"))?;
+    for err in [
+        Dataset::load(root).unwrap_err(),
+        inspect(root, false, 1).unwrap_err(),
+        Dataset::for_validation(root, ModelTask::Classify).unwrap_err(),
+    ] {
+        let message = err.to_string();
+        assert!(
+            message.contains("train/") && message.contains("data.yaml"),
+            "{message}"
+        );
+    }
+    // Explicit training data removes ambiguity. Split aliases stay held out.
+    fs::rename(root.join("val"), root.join("validation"))?;
+    wav(&root.join("train/high/c.wav"))?;
+    wav(&root.join("train/low/d.wav"))?;
+    let data = Dataset::load(root)?;
+    assert_eq!(
+        (data.train.len(), data.val.len(), data.test.len()),
+        (2, 1, 1)
+    );
     Ok(())
 }
 
@@ -418,7 +606,7 @@ fn dataset_loaders_never_quote_split_rows_as_yaml_errors() -> Result<()> {
         let table = tmp.path().join(format!("train.{ext}"));
         fs::write(
             &table,
-            format!("path{sep}label\nprivate_recording.wav{sep}click\n"),
+            format!("path{sep}label{sep}confidence\nprivate_recording.wav{sep}click{sep}2\n"),
         )?;
         for error in [
             Dataset::load(&table).unwrap_err(),
@@ -427,7 +615,10 @@ fn dataset_loaders_never_quote_split_rows_as_yaml_errors() -> Result<()> {
             Dataset::for_training(&table, false).unwrap_err(),
         ] {
             let message = format!("{error:#}");
-            assert!(message.contains("data.yaml"), "{message}");
+            assert!(
+                message.contains("data.yaml") || message.contains("confidence must be"),
+                "{message}"
+            );
             assert!(!message.contains("private_recording.wav"), "{message}");
             assert!(!message.contains("invalid dataset YAML"), "{message}");
         }

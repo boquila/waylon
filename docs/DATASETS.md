@@ -17,9 +17,9 @@ waylon data inspect --path sounds --check-duplicates --check
 waylon train --architecture tiny-cnn --data sounds --epochs 30
 ```
 
-Put unlabeled recordings directly in a folder. `data.yaml` overrides folder defaults.
+For pretraining, put unlabeled recordings in a folder. A `data.yaml` file overrides inferred splits and labels.
 
-For evaluation alone, pass `--data val` or `--data val.csv`. A validation YAML can omit `train`.
+Reserve `val` and `test` for evaluation. Pass `--data val` or `--data val.csv` to evaluate one split.
 
 ## Timed events
 
@@ -63,4 +63,6 @@ waylon data convert --path events --to detect --architecture yolo11n --out-dir f
 waylon data resample --path events --sample-rate 32000 --out-dir mono
 ```
 
-`classify` crops events. `tag` labels clips by overlap. `detect` clips annotations to the detector’s frequency range. Preview with `--dry-run`.
+`classify` crops events. `tag` labels clips by overlap. `detect` clips boxes to the frequency range. Preview with `--dry-run`.
+
+Use a reviewed CSV or TSV directly with `--data` or `--path`. For example, `waylon data split --path labels.csv --out-dir splits`.
