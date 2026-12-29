@@ -3,7 +3,6 @@
 use super::{WeightSource, import_weights};
 use crate::{Model, ModelId, Result, artifact};
 use anyhow::{Context, ensure};
-use sha2::{Digest, Sha256};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -33,7 +32,8 @@ fn directory() -> Result<PathBuf> {
 impl ModelId {
     /// Download the default pretrained weights once and return the native
     /// artifact path. Set `WAYLON_CACHE` to override the user's cache directory.
-    /// The first call needs `uv` or `WAYLON_PYTHON`. Later calls work offline.
+    /// The first call needs `WAYLON_TOOLS` and either `uv` or `WAYLON_PYTHON`.
+    /// A verified cache hit needs no scripts or interpreter.
     pub fn pretrained_weights(self) -> Result<PathBuf> {
         self.pretrained_weights_in(directory()?)
     }
@@ -58,13 +58,8 @@ impl ModelId {
             self.has_pretrained_weights(),
             "no download for {self}. Run 'waylon models --pretrained' for downloads"
         );
-        // A new release URL, digest or mapping must invalidate the old conversion.
-        let mut hash = Sha256::new();
-        for (_, code) in self.converter_files()? {
-            hash.update(code);
-        }
-        let fingerprint = format!("{:x}", hash.finalize());
-        Ok(format!("{self}-{}", &fingerprint[..16]))
+        // Key by release so reading cached weights never requires the optional tools.
+        Ok(format!("{self}-{}", env!("CARGO_PKG_VERSION")))
     }
 }
 

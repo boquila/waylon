@@ -1,7 +1,7 @@
 [project]
 name = "waylon-tools"
 version = "0.0.0"
-# The converter tests share one environment. Embedded scripts declare their own.
+# The converter tests share one environment. Standalone scripts declare their own.
 requires-python = "==3.13.*"
 dependencies = [
     "h5py>=3.11,<4",

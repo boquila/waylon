@@ -8,11 +8,8 @@ license = "AGPL-3.0-only"
 keywords = ["audio", "burn", "inference", "training", "spectrogram"]
 categories = ["multimedia::audio", "science"]
 include = [
-    "/src/**", "/tests/**", "/examples/**", "/docs/**",
-    "/tools/converters/*.py", "/tools/onnx/*.py",
-    "/tools/benchmark/*.py", "/tools/powdermill/*.py", "/tools/spoken_digits/*.py",
-    "/tools/powdermill/*.yaml", "/tools/*/README.md",
-    "/README.md", "/AGENTS.md", "/LICENSE", "/Burn.toml", "/Cargo.toml", "/Cargo.lock",
+    "/src/**/*.rs", "/tests/**/*.rs", "/tests/fixtures/short.ogg", "/examples/**/*.rs",
+    "/docs/*.md", "/docs/*.svg", "/docs/*.png", "/README.md", "/LICENSE", "/Burn.toml",
 ]
 
 [features]

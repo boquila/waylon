@@ -61,9 +61,11 @@ waylon train --architecture efficientnet-b3 --data sounds --self-distill-after 2
 
 ## Field recordings
 
-[Train on Powdermill](../tools/powdermill/README.md) to tag, detect or time bird calls.
+[Train on Powdermill](https://github.com/boquila/waylon/blob/main/tools/powdermill/README.md) to tag, detect or time bird calls.
 
 ## Spoken digits
+
+Run from the root of a [Waylon checkout](https://github.com/boquila/waylon).
 
 ```console
 uv run tools/spoken_digits/prepare.py --out-dir digits
@@ -73,4 +75,4 @@ waylon val --model runs/digits/exports/best.bpk --data digits --split test --bat
 
 [Free Spoken Digit Dataset](https://github.com/Jakobovski/free-spoken-digit-dataset) (CC BY-SA 4.0). Four training speakers. Validation and test use different speakers, 500 clips each.
 
-Mean top-1 across seeds 42, 7 and 123 was **97.0% validation** and **93.0% test**. Omit `--device gpu` for CPU training. [Try 40 labels](../tools/spoken_digits/README.md).
+Mean top-1 across seeds 42, 7 and 123 was **97.0% validation** and **93.0% test**. Omit `--device gpu` for CPU training. [Try 40 labels](https://github.com/boquila/waylon/blob/main/tools/spoken_digits/README.md).

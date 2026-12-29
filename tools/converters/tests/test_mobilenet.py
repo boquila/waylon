@@ -74,7 +74,10 @@ class Conversion(unittest.TestCase):
             (root / "classes.csv").write_text("id,name\n0,one\n1,two\n", encoding="utf-8")
 
             def run(*args):
-                return json.loads(subprocess.check_output([executable, *args, "--json"], cwd=root))
+                env = dict(os.environ, WAYLON_TOOLS=str(Path(__file__).resolve().parents[2]))
+                return json.loads(
+                    subprocess.check_output([executable, *args, "--json"], cwd=root, env=env)
+                )
 
             report = run(
                 "pack-weights",

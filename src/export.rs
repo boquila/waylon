@@ -1,7 +1,7 @@
 //! Translate an inference artifact to a checked standalone waveform graph.
 //!
-//! Only the export step invokes Python. A local Python interpreter may be
-//! specified to use an existing environment without network access.
+//! Set `WAYLON_TOOLS` to the absolute path of the matching checkout's `tools/`
+//! directory. The exporter uses `uv` or an existing Python environment.
 
 use std::{
     collections::BTreeMap,
@@ -53,10 +53,10 @@ pub struct OnnxExportOptions {
     /// Rebuild the graph and require identical serialized bytes.
     #[arg(long)]
     pub reproducible: bool,
-    /// Preserve the tensor snapshot, scripts and reference outputs for inspection.
+    /// Preserve the tensor snapshot and reference outputs for inspection.
     #[arg(long)]
     pub keep_intermediate: bool,
-    /// Existing interpreter with numpy, onnx, onnxruntime and safetensors.
+    /// Interpreter for the WAYLON_TOOLS exporter with numpy, onnx, onnxruntime and safetensors.
     /// When absent, try WAYLON_PYTHON, then uv with inline dependencies.
     #[arg(long)]
     pub python: Option<PathBuf>,
@@ -217,30 +217,6 @@ fn snapshot(
     Ok(detector)
 }
 
-fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
-    // The embedded source and its filename in the staged package must agree.
-    macro_rules! scripts {
-        ($($name:literal),+ $(,)?) => {
-            $(fs::write(dir.join($name), include_str!(concat!("../tools/onnx/", $name)))?;)+
-        };
-    }
-    scripts![
-        "convert.py",
-        "deployment.py",
-        "frontend.py",
-        "compact.py",
-        "mobilenet.py",
-        "transformer.py",
-        "efficientnet_dual.py",
-        "efficientnet.py",
-        "net2d.py",
-        "yolo11.py",
-        "detection.py",
-    ];
-    let script = crate::python::script(python, &dir.join("convert.py"))?;
-    crate::python::run(script, "ONNX conversion or verification")
-}
-
 /// Export a complete waveform model. The checked graph is staged beside
 /// the destination so a failure leaves any previous export untouched.
 pub fn export_onnx(
@@ -272,6 +248,7 @@ pub fn export_onnx(
         );
     }
     let predictor = Predictor::for_export(model.as_ref())?;
+    let exporter = crate::python::script(options.python.as_deref(), "onnx/convert.py")?;
     let parent = crate::paths::create_parent(output)?;
     let mut staging = tempfile::Builder::new()
         .prefix(".waylon-export-")
@@ -283,7 +260,7 @@ pub fn export_onnx(
     let dir = staging.path();
     let detector = snapshot(dir, &predictor, &options)?;
     drop(predictor);
-    convert(dir, options.python.as_deref())?;
+    crate::python::run(exporter, dir, "ONNX conversion or verification")?;
     let mut errors = serde_json::from_slice(&fs::read(dir.join("errors.json"))?)?;
     if let Some(detector) = detector {
         detector.verify(dir, &options, &mut errors)?;

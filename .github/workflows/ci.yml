@@ -60,6 +60,15 @@ jobs:
       - name: Inference only
         if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features
+      - name: Build the crate without repository tools
+        if: runner.os == 'Linux'
+        run: |
+          cargo package --locked
+          files=$(tar -tzf target/package/waylon-*.crate)
+          if grep -E '/tools/|[.]py[ciow]?$|/(pyproject[.]toml|uv[.]lock)$' <<< "$files"; then
+            echo 'Python tools must stay out of the Rust package.' >&2
+            exit 1
+          fi
       - name: Check platform GPU backend
         if: runner.os != 'Linux'
         run: cargo clippy --locked --all-features --all-targets -- -D warnings
