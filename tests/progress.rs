@@ -148,6 +148,39 @@ fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
 }
 
 #[test]
+fn legacy_embedding_resume_starts_a_comparable_retrieval_history() -> Result<()> {
+    let p = Project::demo("embeddings");
+    p.run(&[
+        "pretrain",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+        "--batch",
+        "3",
+    ]);
+    let last = "runs/train/checkpoints/last";
+    let path = p.path().join(last).join("manifest.json");
+    let mut previous: Value = serde_json::from_slice(&fs::read(&path)?)?;
+    let state = previous["state"].as_object_mut().unwrap();
+    assert_eq!(state.remove("retrieval_group_size").unwrap(), 8);
+    state.remove("last_gain_epoch");
+    fs::write(&path, serde_json::to_vec(&previous)?)?;
+    let events = records(&p.run(&["train", "--resume", last, "--epochs", "2", "--json"]));
+    assert_eq!(events[0]["event"], "notice");
+    assert!(events[0]["message"].as_str().unwrap().contains("Retrieval"));
+    let resumed: Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(resumed["state"]["best_epoch"], 2);
+    assert_eq!(resumed["state"]["last_gain_epoch"], 2);
+    assert_eq!(resumed["state"]["retrieval_group_size"], 8);
+    let next = records(&p.run(&["train", "--resume", last, "--epochs", "3", "--json"]));
+    assert_eq!(next[0]["event"], "start");
+    Ok(())
+}
+
+#[test]
 fn validation_ties_do_not_reset_patience_across_resume() -> Result<()> {
     let p = Project::demo("classify");
     // Give the two classes identical validation audio. Every epoch must

@@ -8,7 +8,7 @@ use super::{
     checkpoint::{self, Epoch, State},
     data::Loader,
     ema::{self, Ema},
-    evaluate::evaluate,
+    evaluate::{RETRIEVAL_GROUP, evaluate},
     loss, report, transfer,
 };
 use crate::{
@@ -79,7 +79,12 @@ fn check_background(options: &TrainOptions, dataset: &Dataset) -> Result<()> {
     Ok(())
 }
 
-fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Run> {
+fn restore(
+    path: &Path,
+    request: &TrainingRequest,
+    device: &Device,
+    notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
+) -> Result<Run> {
     ensure!(
         request.options.audio.is_empty(),
         "resume uses the checkpoint's audio settings"
@@ -119,6 +124,17 @@ fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Ru
         // The previous AP or accuracy cannot be compared to negative loss.
         // The first completed epoch establishes a new selection baseline.
         state.best_epoch = 0;
+        state.last_gain_epoch = 0;
+    } else if state.options.validation_enabled
+        && state.spec.task == ModelTask::Embeddings
+        && state.retrieval_group_size != Some(RETRIEVAL_GROUP)
+    {
+        notify(TrainingEvent::Notice {
+            message: "Retrieval comparison groups changed. Starting a new validation baseline.",
+        })?;
+        state.best_epoch = 0;
+        state.last_gain_epoch = 0;
+        state.retrieval_group_size = Some(RETRIEVAL_GROUP);
     }
     request.resume_overrides.apply(&mut state.options);
     if let Some(total) = request.resume_epochs {
@@ -173,7 +189,7 @@ fn initialize(
     notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
 ) -> Result<Run> {
     if let TrainingInitialization::Resume(path) = &request.initialization {
-        return restore(path, request, device);
+        return restore(path, request, device, notify);
     }
     let data = fs::canonicalize(request.data.as_ref().context("missing --data")?)
         .context("locating dataset")?;
@@ -306,6 +322,8 @@ fn initialize(
         options,
         history: vec![],
         best_epoch: 0,
+        last_gain_epoch: 0,
+        retrieval_group_size: (task == ModelTask::Embeddings).then_some(RETRIEVAL_GROUP),
     };
     let root = new_run_path(
         &request.run_root,
@@ -476,6 +494,7 @@ fn train_inner(
                     message: "Previous best checkpoint missing. Using the restored epoch as the new baseline.",
                 })?;
                 state.best_epoch = state.history.len();
+                state.last_gain_epoch = state.best_epoch;
             }
             checkpoint::save(
                 &root.join("checkpoints/best"),
@@ -501,12 +520,14 @@ fn train_inner(
     let mut steps = state.history.last().map_or(0, |e| e.optimizer_steps);
     // A lower training loss can break a tie for best weights. Only an
     // actual gain on validation resets patience, including across resumes.
-    let mut last_gain = state.best_epoch;
-    if options.validation_enabled && last_gain > 0 {
-        let best = state.history[last_gain - 1].fitness;
-        if let Some(first) = state.history.iter().find(|e| e.fitness == best) {
-            last_gain = first.epoch;
-        }
+    if state.last_gain_epoch == 0 && state.best_epoch > 0 {
+        // Checkpoints written before this counter can recover it from history.
+        let best = state.history[state.best_epoch - 1].fitness;
+        state.last_gain_epoch = state
+            .history
+            .iter()
+            .find(|e| e.fitness == best)
+            .map_or(state.best_epoch, |e| e.epoch);
     }
     if benchmark.is_some() {
         device.sync()?;
@@ -622,7 +643,7 @@ fn train_inner(
             || new_objective
             || fitness > state.history[state.best_epoch - 1].fitness;
         if gained {
-            last_gain = epoch;
+            state.last_gain_epoch = epoch;
         }
         let improved = gained || {
             let best = &state.history[state.best_epoch - 1];
@@ -638,7 +659,7 @@ fn train_inner(
         if improved {
             state.best_epoch = epoch;
         }
-        let stop = options.patience > 0 && epoch - last_gain >= options.patience;
+        let stop = options.patience > 0 && epoch - state.last_gain_epoch >= options.patience;
         let end = epoch == options.epochs || stop;
         let save = improved || end || epoch % options.checkpoint_interval == 0;
         report::epoch(&root, &state, metrics.as_ref())?;

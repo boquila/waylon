@@ -7,6 +7,7 @@ use crate::{
     validation::{self, ValidationOptions},
 };
 use anyhow::ensure;
+use burn::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
@@ -50,8 +51,12 @@ impl fmt::Display for ValidationSummary {
     }
 }
 
-/// For self-supervision, find each view's partner among other views in the
-/// same held-out batch. Use a fixed order and seed at every epoch.
+/// The comparison set defines the metric independently of the compute batch.
+pub(super) const RETRIEVAL_GROUP: usize = 8;
+
+/// For self-supervision, retrieve each view's partner in a fixed group of
+/// eight shuffled pairs. A final singleton joins the preceding group.
+/// The compute batch controls only how many pairs the encoder sees at once.
 pub fn evaluate(
     predictor: &Predictor,
     dataset: &Dataset,
@@ -65,20 +70,74 @@ pub fn evaluate(
     let records = options.split.recordings(dataset)?;
     let config = TrainOptions {
         seed: 1627,
-        batch_size: options.batch.max(2),
+        batch_size: options.batch,
         ..Default::default()
     };
     let loader = Loader::new(records, predictor.spec(), &config)?;
-    let mut correct = 0;
-    let mut rows = 0;
-    let mut sum = 0.;
-    let order = loader.order(0);
-    for chunk in order.chunks(config.batch_size) {
-        if chunk.len() < 2 {
-            continue;
+    retrieval(&loader.order(0), options.batch, |ids| {
+        let batch = loader.prepare(ids, 0)?.into_device(&predictor.device);
+        Ok(predictor.net.encoder.forward(batch.input))
+    })
+}
+
+fn retrieval(
+    order: &[usize],
+    batch: usize,
+    mut encode: impl FnMut(&[usize]) -> Result<Tensor<2>>,
+) -> Result<ValidationSummary> {
+    let mut scores = PairScores::default();
+    let mut pending = Vec::new();
+    let mut queued = 0;
+    for ids in order.chunks(batch) {
+        let views = encode(ids)?;
+        // A forward pass may straddle several groups. Keep only the parts
+        // of the current group, with adjacent rows for each positive pair.
+        let mut start = 0;
+        while start < ids.len() {
+            let left = order.len() - scores.pairs;
+            let size = if left > RETRIEVAL_GROUP + 1 {
+                RETRIEVAL_GROUP
+            } else {
+                left
+            };
+            let end = (start + size - queued).min(ids.len());
+            pending.push(views.clone().slice_dim(0, 2 * start..2 * end));
+            queued += end - start;
+            start = end;
+            if queued == size {
+                let group = if pending.len() == 1 {
+                    pending.pop().unwrap()
+                } else {
+                    Tensor::cat(std::mem::take(&mut pending), 0)
+                };
+                scores.add(group)?;
+                queued = 0;
+            }
         }
-        let batch = loader.prepare(chunk, 0)?.into_device(&predictor.device);
-        let z = predictor.net.encoder.forward(batch.input);
+    }
+    ensure!(
+        scores.pairs == order.len() && scores.pairs > 0,
+        "incomplete retrieval groups"
+    );
+    let rows = (2 * scores.pairs) as f64;
+    Ok(ValidationSummary::Embeddings {
+        task: ModelTask::Embeddings,
+        pairs: scores.pairs,
+        batch,
+        retrieval_top1: scores.correct as f64 / rows,
+        mean_pair_cosine: scores.sum / rows,
+    })
+}
+
+#[derive(Default)]
+struct PairScores {
+    pairs: usize,
+    correct: usize,
+    sum: f64,
+}
+
+impl PairScores {
+    fn add(&mut self, z: Tensor<2>) -> Result<()> {
         let norm = z.clone().square().sum_dim(1).clamp_min(1e-12).sqrt();
         let emb = z / norm;
         let n = emb.dims()[0];
@@ -93,18 +152,57 @@ pub fn evaluate(
                 .enumerate()
                 .all(|(j, &v)| j == i || j == pair || v < value)
             {
-                correct += 1;
+                self.correct += 1;
             }
-            rows += 1;
-            sum += f64::from(value);
+            self.sum += f64::from(value);
         }
+        self.pairs += n / 2;
+        Ok(())
     }
-    ensure!(rows > 0, "no pairs in validation split");
-    Ok(ValidationSummary::Embeddings {
-        task: ModelTask::Embeddings,
-        pairs: rows / 2,
-        batch: config.batch_size,
-        retrieval_top1: correct as f64 / rows as f64,
-        mean_pair_cosine: sum / rows as f64,
-    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Device;
+    use burn::tensor::TensorData;
+
+    #[test]
+    fn retrieval_compares_the_same_pairs_across_compute_batches() -> Result<()> {
+        let device = Device::flex();
+        let order: Vec<_> = (0..17).collect();
+        for batch in [1, 2, 3, 7, 8, 9, 15, 17, 32] {
+            let mut visits = Vec::new();
+            let summary = retrieval(&order, batch, |ids| {
+                visits.push(ids.to_vec());
+                // Eight orthogonal pairs per group. Pair 16 joins the second
+                // group, tying pair 8. Neither can claim a top-one hit.
+                let mut values = vec![0f32; ids.len() * 2 * 8];
+                for (pair, &id) in values.as_chunks_mut::<16>().0.iter_mut().zip(ids) {
+                    pair[id % 8] = 1.;
+                    pair[8 + id % 8] = 1.;
+                }
+                Ok(Tensor::from_data(
+                    TensorData::new(values, [ids.len() * 2, 8]),
+                    &device,
+                ))
+            })?;
+            assert!(visits.iter().map(Vec::as_slice).eq(order.chunks(batch)));
+            let ValidationSummary::Embeddings {
+                pairs,
+                batch: reported,
+                retrieval_top1,
+                mean_pair_cosine,
+                ..
+            } = summary
+            else {
+                unreachable!()
+            };
+            assert_eq!(pairs, order.len());
+            assert_eq!(reported, batch);
+            assert_eq!(retrieval_top1, 15. / 17.);
+            assert_eq!(mean_pair_cosine, 1.);
+        }
+        Ok(())
+    }
 }

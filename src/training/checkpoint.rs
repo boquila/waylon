@@ -43,6 +43,12 @@ pub(super) struct State {
     pub options: TrainOptions,
     pub history: Vec<Epoch>,
     pub best_epoch: usize,
+    /// Strict gains reset patience. A less noisy epoch can also win a tie.
+    #[serde(default)]
+    pub last_gain_epoch: usize,
+    /// Older embedding runs compared views within the compute batch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retrieval_group_size: Option<usize>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -237,6 +243,7 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
         !state.history.is_empty()
             && state.history.len() <= state.options.epochs
             && (1..=state.history.len()).contains(&state.best_epoch)
+            && state.last_gain_epoch <= state.best_epoch
             && state
                 .history
                 .iter()
