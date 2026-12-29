@@ -45,6 +45,7 @@ pub struct PredictArgs {
     #[arg(long)]
     top_k: Option<NonZeroUsize>,
     /// Rank once per recording using mean class scores or maximum tag scores.
+    /// CSV omits times. Add --top-k 1 for a classification dataset.
     #[arg(long, conflicts_with_all = ["embeddings", "patch_embeddings"])]
     aggregate: bool,
     /// Report this exact name before result limits. Repeat for more classes.
@@ -120,27 +121,40 @@ struct Job {
     plot: Option<PathBuf>,
 }
 
+#[derive(Clone, Copy)]
+struct FileOptions {
+    format: Format,
+    aggregate: bool,
+    include_empty: bool,
+}
+
+impl FileOptions {
+    fn csv(self, writer: &mut dyn Write) -> PredictionCsv<&mut dyn Write> {
+        PredictionCsv::new(writer)
+            .recording_labels(self.aggregate)
+            .include_empty(self.include_empty)
+    }
+}
+
 impl Job {
     fn save_files(
         &self,
         prediction: &Prediction,
         info: AudioInfo,
-        format: Format,
-        include_empty: bool,
+        files: FileOptions,
     ) -> Result<()> {
         if let Some(plot) = &self.plot {
             let svg = waylon::plot::plot_svg(&self.path, info, prediction)?;
             save(plot, |writer| Ok(writer.write_all(svg.as_bytes())?))?;
         }
         if let Some(output) = &self.output {
-            match format {
+            match files.format {
                 Format::Json => save_json(output, &Payload(prediction))?,
                 Format::Csv => save(output, |writer| {
-                    prediction.write_csv_with_empty(
-                        std::path::absolute(&self.path)?,
-                        writer,
-                        include_empty,
-                    )
+                    let mut table = files.csv(writer);
+                    table.write(std::path::absolute(&self.path)?, prediction)?;
+                    table.finish()?;
+                    Ok(())
                 })?,
                 Format::Raven => save(output, |writer| prediction.write_raven(writer))?,
             }
@@ -361,8 +375,13 @@ impl PredictArgs {
                 self.quiet,
             );
         }
+        let files = FileOptions {
+            format,
+            aggregate: self.aggregate,
+            include_empty: self.include_empty,
+        };
         let run = |writer: Option<&mut dyn Write>| -> Result<()> {
-            let mut table = writer.map(|w| PredictionCsv::new(w).include_empty(self.include_empty));
+            let mut table = writer.map(|w| files.csv(w));
             visit_predictions(
                 &jobs,
                 windows.batch,
@@ -382,7 +401,7 @@ impl PredictArgs {
                     if let Some(table) = &mut table {
                         table.write(std::path::absolute(&job.path)?, &prediction)?;
                     }
-                    job.save_files(&prediction, info, format, self.include_empty)?;
+                    job.save_files(&prediction, info, files)?;
                     let open = if self.json {
                         print_json(&job.path, folder, |out| {
                             if folder {

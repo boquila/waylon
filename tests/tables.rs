@@ -193,6 +193,101 @@ fn predict_recognizes_single_file_output_suffixes() -> Result<()> {
 }
 
 #[test]
+fn recording_tags_keep_multiple_labels_and_blank_negatives() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    clip(&root.join("a.wav"))?;
+    clip(&root.join("b.wav"))?;
+    let mut table = PredictionCsv::new(fs::File::create(root.join("tags.csv"))?)
+        .recording_labels(true)
+        .include_empty(true);
+    table.write("a.wav", &Prediction::Tags(vec![]))?;
+    let label = |id, name: &str| Classification {
+        class_id: id,
+        class_name: name.into(),
+        confidence: 0.75,
+        start_time: 0.,
+        end_time: 0.4,
+    };
+    table.write(
+        "b.wav",
+        &Prediction::Tags(vec![label(0, "a,b"), label(1, "c")]),
+    )?;
+    table.finish()?;
+    assert!(fs::read_to_string(root.join("tags.csv"))?.contains("\na.wav,,\n"));
+    fs::write(root.join("data.yaml"), "task: tag\ntrain: tags.csv\n")?;
+    let data = Dataset::load(root)?;
+    assert_eq!(data.class_names, ["a,b", "c"]);
+    assert!(data.train[0].labels.is_empty());
+    assert_eq!(data.train[1].labels, [0, 1]);
+    Ok(())
+}
+
+#[test]
+fn cli_aggregate_csv_round_trips_classification_and_tag_splits() -> Result<()> {
+    for task in [ModelTask::Classify, ModelTask::Tag] {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        model(root, task)?;
+        clip(&root.join("clip.wav"))?;
+        let predict = |flags: &[&str]| -> Result<Vec<Classification>> {
+            let result = Command::new(env!("CARGO_BIN_EXE_waylon"))
+                .current_dir(root)
+                .args([
+                    "predict",
+                    "--model",
+                    "best.bpk",
+                    "--source",
+                    "clip.wav",
+                    "--top-k",
+                    "1",
+                    "--confidence",
+                    "0",
+                    "--json",
+                ])
+                .args(flags)
+                .output()?;
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            Ok(serde_json::from_slice(&result.stdout)?)
+        };
+        for (flag, file) in [("--csv", "all.csv"), ("--output", "one.csv")] {
+            let labels = predict(&["--aggregate", flag, file])?;
+            assert_eq!(labels.len(), 1);
+            let mut reader = csv::Reader::from_path(root.join(file))?;
+            assert_eq!(
+                reader.headers()?.iter().collect::<Vec<_>>(),
+                ["path", "label", "confidence"]
+            );
+            let row = reader.records().next().unwrap()?;
+            assert_eq!(row[2].parse::<f32>()?, labels[0].confidence);
+            fs::write(
+                root.join("data.yaml"),
+                format!("task: {task}\ntrain: {file}\n"),
+            )?;
+            let data = Dataset::load(root)?;
+            assert_eq!(data.train.len(), 1);
+            assert_eq!(data.train[0].labels, [0]);
+            assert_eq!(data.class_names, ["call"]);
+        }
+        let labels = predict(&["--csv", "windows.csv"])?;
+        assert!(labels.len() > 1);
+        let timed = csv::Reader::from_path(root.join("windows.csv"))?
+            .into_records()
+            .collect::<csv::Result<Vec<_>>>()?;
+        assert_eq!(timed.len(), labels.len());
+        for (row, label) in timed.iter().zip(labels) {
+            assert_eq!(row[2].parse::<f32>()?, label.start_time);
+            assert_eq!(row[3].parse::<f32>()?, label.end_time);
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_include_empty_keeps_valid_negatives_and_skips_decoder_failures() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
@@ -294,8 +389,8 @@ fn cli_combined_csv_is_atomic_across_batches_and_skips_bad_audio_on_request() ->
     for (row, name) in records.iter().zip(["audio/a.wav", "audio/trip/c.wav"]) {
         assert!(Path::new(&row[0]).is_absolute() && Path::new(&row[0]).ends_with(name));
         assert_eq!(&row[1], "call");
-        assert_eq!(row[2].parse::<f32>()?, 0.0);
-        assert_eq!(row[3].parse::<f32>()?, 7654. / 16000.);
+        assert_eq!(row.len(), 3);
+        assert!((0.0..=1.0).contains(&row[2].parse::<f32>()?));
     }
     assert!(!predict("joined.csv", &["--skip-errors"])?.status.success());
     assert_eq!(fs::read(path)?, before);

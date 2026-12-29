@@ -27,6 +27,7 @@ pub struct PredictionCsv<W: Write> {
     out: csv::Writer<W>,
     header: Option<&'static [&'static str]>,
     include_empty: bool,
+    recording_labels: bool,
 }
 
 impl<W: Write> PredictionCsv<W> {
@@ -35,13 +36,22 @@ impl<W: Write> PredictionCsv<W> {
             out: csv::Writer::from_writer(writer),
             header: None,
             include_empty: false,
+            recording_labels: false,
         }
     }
 
     /// Keep a path and blank fields for each recording with no predictions.
-    /// This preserves negatives in reviewed detection or segmentation data.
+    /// This preserves negatives in reviewed tag, detection or segmentation data.
     pub fn include_empty(mut self, enabled: bool) -> Self {
         self.include_empty = enabled;
+        self
+    }
+
+    /// Write aggregated classes and tags as `path,label,confidence`.
+    /// Set [`crate::WindowOptions::aggregate`] when predicting. This writer
+    /// only omits the window times and never discards event coordinates.
+    pub fn recording_labels(mut self, enabled: bool) -> Self {
+        self.recording_labels = enabled;
         self
     }
 
@@ -49,7 +59,7 @@ impl<W: Write> PredictionCsv<W> {
         if let Some(header) = self.header {
             ensure!(
                 header == columns,
-                "use separate CSVs for detections and labels"
+                "use separate CSVs for different prediction columns"
             );
         } else {
             self.out.write_record(columns)?;
@@ -77,6 +87,13 @@ impl<W: Write> PredictionCsv<W> {
             .to_str()
             .context("CSV source paths must be UTF-8")?;
         match prediction {
+            Prediction::Classifications(rows) | Prediction::Tags(rows) if self.recording_labels => {
+                self.header(&["path", "label", "confidence"])?;
+                for row in rows {
+                    self.out
+                        .serialize((path, &row.class_name, row.confidence))?;
+                }
+            }
             Prediction::Classifications(rows) | Prediction::Tags(rows) => self.timed(
                 path,
                 rows.iter().map(|r| {
