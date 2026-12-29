@@ -2,9 +2,10 @@
 //! At most one window needs to wait for the following window's start time.
 
 use super::{Predictor, ReadMode, Span, data_values, median::Median};
-use crate::{AudioInfo, AudioSource, ModelTask, Prediction, Result, Segment, WindowOptions};
-use anyhow::ensure;
+use crate::{Audio, AudioInfo, AudioSource, ModelTask, Prediction, Result, Segment, WindowOptions};
+use anyhow::{Context, ensure};
 use burn::tensor::TensorData;
+use std::path::Path;
 
 #[derive(Default)]
 pub(crate) struct Segments {
@@ -193,6 +194,47 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
 }
 
 impl Predictor {
+    /// Return contiguous time segments in seconds from the start of the recording.
+    pub fn predict_segmentation(&self, audio: &Audio) -> Result<Vec<Segment>> {
+        self.predict_segmentation_batch(std::slice::from_ref(audio))?
+            .pop()
+            .context("missing prediction for recording")
+    }
+
+    /// Return one segment list per recording, in input order. The window
+    /// batch size equals the recording count. Use [`Self::inference_batch`]
+    /// to choose a different batch size or stride.
+    pub fn predict_segmentation_batch(&self, recordings: &[Audio]) -> Result<Vec<Vec<Segment>>> {
+        ensure!(
+            self.task() == ModelTask::Segment,
+            "expected a time segmentation model"
+        );
+        let options = WindowOptions {
+            batch: recordings.len().max(1),
+            ..Default::default()
+        };
+        Ok(self
+            .inference_batch(recordings, options)?
+            .into_iter()
+            .map(|prediction| {
+                let Prediction::Segments(segments) = prediction else {
+                    unreachable!("checked segmentation task")
+                };
+                segments
+            })
+            .collect())
+    }
+
+    /// Decode a file and return the original mono audio alongside its segments.
+    pub fn predict_segmentation_path(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<(Audio, Vec<Segment>)> {
+        let audio = Audio::from_file(path)?;
+        let segments = self.predict_segmentation(&audio)?;
+        Ok((audio, segments))
+    }
+
     pub(super) fn infer_segments<'a, 'p>(
         &'p self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
@@ -250,7 +292,7 @@ impl Predictor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Audio, Device, ModelId, ModelSpec, ModelTask, PredictOptions};
+    use crate::{Device, ModelId, ModelSpec, ModelTask, PredictOptions};
     use burn::{module::Param, tensor::Tensor};
 
     #[test]
