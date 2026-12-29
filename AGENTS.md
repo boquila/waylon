@@ -1,8 +1,13 @@
 # Waylon
 
 Use stable Rust from the crate root. CPU is the default.
-Keep `target/` disposable. Save training runs in `runs/` and private data, weights and logs in `.waylon-local/`.
 For benchmarks, read `.waylon-local/HANDOFF.md` if present.
+
+## Disk use
+
+- Never put important files in `target/`. Keep runs in `runs/` and essential private files in `.waylon-local/`.
+- Check free space before large jobs. Reuse build caches, environments, datasets and weights across agents.
+- Remove your scratch files and duplicate downloads before finishing. Verify what remains and its size. Preserve user files.
 
 ## Where to start
 
