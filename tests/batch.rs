@@ -370,6 +370,7 @@ fn empty_batches_and_invalid_sources() -> Result<()> {
         },
     ] {
         assert!(model.inference_batch(empty, bad).is_err());
+        assert!(model.inference_batch_results(empty, bad).is_err());
         assert!(model.stream(bad).is_err());
     }
     let mut inputs = clips()?;
@@ -384,6 +385,122 @@ fn empty_batches_and_invalid_sources() -> Result<()> {
         .visit_scores(&inputs[0], options, |_, _, _| anyhow::bail!("stop"))
         .unwrap_err();
     assert_eq!(err.to_string(), "stop");
+    Ok(())
+}
+
+#[test]
+fn recording_ranking_keeps_good_sources_when_a_neighbor_fails() -> Result<()> {
+    let audio = clips()?;
+    let options = WindowOptions {
+        batch: 3,
+        top_k: Some(1),
+        aggregate: true,
+        ..Default::default()
+    };
+    for task in [ModelTask::Classify, ModelTask::Tag] {
+        let model = predictor(task)?.with_classes(["b"])?;
+        let inputs: [AudioSource; 3] = [
+            (&audio[1]).into(),
+            b"invalid encoded audio".into(),
+            (&audio[2]).into(),
+        ];
+        let mut rows = model.inference_batch_results(inputs, options)?.into_iter();
+        for i in [1, 2] {
+            if i == 2 {
+                let error = rows.next().unwrap().unwrap_err();
+                assert!(format!("{error:#}").contains("recording 2"));
+            }
+            let (prediction, info) = rows.next().unwrap()?;
+            let scores = model.predict_recording_scores(&audio[i], options)?;
+            let [result] = prediction.classifications().unwrap() else {
+                panic!("expected one result for the whole recording");
+            };
+            assert_eq!(result.class_id, 1);
+            close(result.confidence, scores[1]);
+            assert_eq!(result.start_time, 0.);
+            assert_eq!(result.end_time, info.duration() as f32);
+            assert_eq!(info.source_samples, audio[i].samples.len());
+        }
+        assert!(rows.next().is_none());
+        assert!(model.stream(options).is_err());
+        assert!(
+            model
+                .inference_with(
+                    &audio[0],
+                    WindowOptions {
+                        embeddings: true,
+                        ..options
+                    }
+                )
+                .is_err()
+        );
+    }
+    let detector = predictor(ModelTask::Detect)?;
+    assert!(detector.inference_batch_results(&audio, options).is_err());
+    Ok(())
+}
+
+#[test]
+fn folder_resume_writes_missing_outputs_and_reports_bad_inputs() -> Result<()> {
+    let p = common::Project::demo("classify");
+    artifact(p.path(), ModelTask::Classify, &["first", "second"])?;
+    let input = p.path().join("input");
+    fs::create_dir(&input)?;
+    let audio = clips()?;
+    audio[1].write_wav(input.join("a.wav"))?;
+    fs::write(input.join("b.wav"), b"bad")?;
+    audio[2].write_wav(input.join("c.wav"))?;
+    let base = [
+        "predict",
+        "--model",
+        "model.bpk",
+        "--source",
+        "input",
+        "--batch",
+        "4",
+        "--aggregate",
+        "--top-k",
+        "1",
+    ];
+    assert!(!p.invoke(&base).status.success());
+    let save = [
+        &base[..],
+        &["--output", "results", "--skip-errors", "--json"],
+    ]
+    .concat();
+    let first = p.invoke(&save);
+    assert!(first.status.success());
+    assert!(String::from_utf8_lossy(&first.stderr).contains("b.wav"));
+    let rows = String::from_utf8(first.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
+    assert_eq!(rows.len(), 2);
+    for (row, name) in rows.iter().zip(["a.wav", "c.wav"]) {
+        assert!(row["source"].as_str().unwrap().ends_with(name));
+        assert_eq!(row["prediction"].as_array().unwrap().len(), 1);
+    }
+    let results = p.path().join("results");
+    assert!(!results.join("b.wav.json").exists());
+    // Preserve completed files even when recovering a missing companion plot.
+    fs::write(results.join("a.wav.json"), b"preserve")?;
+    audio[0].write_wav(input.join("b.wav"))?;
+    let resume = [&save[..], &["--skip-existing", "--plot", "results"]].concat();
+    assert_eq!(p.run(&resume).lines().count(), 3);
+    assert_eq!(fs::read(results.join("a.wav.json"))?, b"preserve");
+    assert!(results.join("a.wav.svg").is_file());
+    assert!(results.join("b.wav.json").is_file());
+    fs::write(input.join("a.wav"), b"bad again")?;
+    let next = p.invoke(&resume);
+    assert!(next.status.success() && next.stdout.is_empty() && next.stderr.is_empty());
+    let quiet = [
+        &base[..],
+        &["--output", "other", "--quiet", "--skip-errors"],
+    ]
+    .concat();
+    assert!(p.run(&quiet).is_empty());
+    assert!(p.path().join("other/c.wav.json").is_file());
+    assert!(!p.invoke(&quiet).status.success());
     Ok(())
 }
 

@@ -30,6 +30,7 @@ impl Predictor {
     /// Each window is independent. Detection suppression, detection limits and
     /// embedding means apply per window. Overlaps can report the same event.
     pub fn stream(&self, options: WindowOptions) -> Result<LiveStream<'_>> {
+        ensure!(!options.aggregate, "live streams emit individual windows");
         Ok(LiveStream {
             model: self,
             options,

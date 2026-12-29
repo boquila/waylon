@@ -18,6 +18,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod aggregate;
+pub(crate) use aggregate::RecordingScores;
+
 #[cfg(feature = "training")]
 mod validation_cache;
 #[cfg(feature = "training")]
@@ -59,6 +62,9 @@ pub struct WindowOptions {
     /// Class results per window. Defaults to five for classification and
     /// all tags above the confidence threshold for multi-label models.
     pub top_k: Option<usize>,
+    /// Rank once per recording. Average class scores by window duration or
+    /// take the maximum tag scores before applying class and result limits.
+    pub aggregate: bool,
     /// Keep up to this many strongest detections per recording after suppression.
     pub max_detections: Option<usize>,
     /// Request embeddings regardless of the model's training task.
@@ -72,6 +78,7 @@ impl Default for WindowOptions {
             batch: 1,
             stride: None,
             top_k: None,
+            aggregate: false,
             max_detections: None,
             embeddings: false,
             patch_embeddings: false,
@@ -437,7 +444,33 @@ impl Predictor {
         I::IntoIter: ExactSizeIterator,
         I::Item: Into<AudioSource<'a>>,
     {
-        let sources = sources.into_iter().map(Into::into);
+        self.infer_batch(sources.into_iter().map(Into::into), options, false)?
+            .into_iter()
+            .collect()
+    }
+
+    /// Return one result per input, keeping the other recordings when a
+    /// source cannot be opened, decoded or resampled. Invalid options and
+    /// model errors still fail the batch. Each recording is read only once.
+    pub fn inference_batch_results<'a, I>(
+        &self,
+        sources: I,
+        options: WindowOptions,
+    ) -> Result<Vec<Result<(Prediction, AudioInfo)>>>
+    where
+        I: IntoIterator,
+        I::IntoIter: ExactSizeIterator,
+        I::Item: Into<AudioSource<'a>>,
+    {
+        self.infer_batch(sources.into_iter().map(Into::into), options, true)
+    }
+
+    fn infer_batch<'a>(
+        &self,
+        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
+        options: WindowOptions,
+        keep_going: bool,
+    ) -> Result<Vec<Result<(Prediction, AudioInfo)>>> {
         let mut recordings = Vec::new();
         recordings.resize_with(sources.len(), RecordingOutput::default);
         let mode = if options.embeddings || options.patch_embeddings {
@@ -445,36 +478,29 @@ impl Predictor {
         } else {
             self.task()
         };
-        let info = self.visit(sources, options, |batch, tensor| {
+        ensure!(
+            !options.aggregate || matches!(mode, ModelTask::Classify | ModelTask::Tag),
+            "aggregation requires classification or tagging scores"
+        );
+        let info = self.visit_sources(sources, options, keep_going, |batch, tensor| {
             match mode {
                 ModelTask::Classify | ModelTask::Tag => {
-                    let tagging = mode == ModelTask::Tag;
-                    let limit = options
-                        .top_k
-                        .unwrap_or(if tagging { usize::MAX } else { 5 });
-                    let threshold = if tagging {
-                        self.options.confidence
-                    } else {
-                        0.0
-                    };
                     let scores = self.scores(tensor)?;
                     for (span, row) in batch
                         .iter()
                         .zip(scores.chunks_exact(self.class_names().len()))
                     {
-                        for class_id in postprocess::ranked(
-                            row,
-                            limit,
-                            threshold,
-                            self.report_classes.as_deref(),
-                        ) {
-                            recordings[span.recording].classes.push(Classification {
-                                class_id,
-                                class_name: self.class_names()[class_id].clone(),
-                                confidence: row[class_id],
-                                start_time: span.start,
-                                end_time: span.end,
-                            });
+                        let output = &mut recordings[span.recording];
+                        if options.aggregate {
+                            output.scores.add(mode, span.start, span.end, row, None);
+                        } else {
+                            self.rank(
+                                &mut output.classes,
+                                row,
+                                options.top_k,
+                                span.start,
+                                span.end,
+                            );
                         }
                     }
                 }
@@ -515,11 +541,47 @@ impl Predictor {
             }
             Ok(())
         })?;
-        Ok(recordings
-            .into_iter()
-            .zip(info)
-            .map(|(recording, info)| (self.finish(recording, mode, options.max_detections), info))
-            .collect())
+        let mut results = Vec::with_capacity(recordings.len());
+        for (mut recording, info) in recordings.into_iter().zip(info) {
+            if options.aggregate
+                && let Ok(info) = &info
+            {
+                let scores = std::mem::take(&mut recording.scores).finish()?;
+                self.rank(
+                    &mut recording.classes,
+                    &scores,
+                    options.top_k,
+                    0.,
+                    info.duration() as f32,
+                );
+            }
+            results.push(
+                info.map(|info| (self.finish(recording, mode, options.max_detections), info)),
+            );
+        }
+        Ok(results)
+    }
+
+    fn rank(
+        &self,
+        out: &mut Vec<Classification>,
+        row: &[f32],
+        top_k: Option<usize>,
+        start: f32,
+        end: f32,
+    ) {
+        let tagging = self.task() == ModelTask::Tag;
+        let limit = top_k.unwrap_or(if tagging { usize::MAX } else { 5 });
+        let threshold = if tagging { self.options.confidence } else { 0. };
+        for class_id in postprocess::ranked(row, limit, threshold, self.report_classes.as_deref()) {
+            out.push(Classification {
+                class_id,
+                class_name: self.class_names()[class_id].clone(),
+                confidence: row[class_id],
+                start_time: start,
+                end_time: end,
+            });
+        }
     }
 
     fn finish(
@@ -803,8 +865,20 @@ impl Predictor {
         &self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
-        mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
+        action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
     ) -> Result<Vec<AudioInfo>> {
+        self.visit_sources(sources, options, false, action)?
+            .into_iter()
+            .collect()
+    }
+
+    fn visit_sources<'a>(
+        &self,
+        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
+        options: WindowOptions,
+        keep_going: bool,
+        mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
+    ) -> Result<Vec<Result<AudioInfo>>> {
         let stride = self.window_stride(options)?;
         let cfg = self.audio_config();
         let [f, t] = self.input_size();
@@ -827,8 +901,12 @@ impl Predictor {
         let grouped = sources.len() > 1;
         let mut infos = Vec::with_capacity(sources.len());
         for (recording, source) in sources.enumerate() {
+            // A callback can process windows from several sources. Only an
+            // error from the individual decoder can be isolated safely.
+            let mut in_callback = false;
             let info =
                 source.visit_windows(cfg.sample_rate, cfg.window_samples(), stride, |window| {
+                    in_callback = true;
                     features.push(window.samples)?;
                     spans.push(Span {
                         recording,
@@ -839,13 +917,19 @@ impl Predictor {
                     if spans.len() == options.batch {
                         flush(&mut spans, &mut features)?;
                     }
+                    in_callback = false;
                     Ok(())
                 });
-            infos.push(if grouped {
-                info.with_context(|| format!("processing recording {}", recording + 1))?
+            let info = if grouped {
+                info.with_context(|| format!("processing recording {}", recording + 1))
             } else {
-                info?
-            });
+                info
+            };
+            if keep_going && !in_callback {
+                infos.push(info);
+            } else {
+                infos.push(Ok(info?));
+            }
         }
         flush(&mut spans, &mut features)?;
         Ok(infos)
@@ -854,6 +938,7 @@ impl Predictor {
 
 #[derive(Default)]
 struct RecordingOutput {
+    scores: RecordingScores,
     classes: Vec<Classification>,
     events: Vec<Detection>,
     embeddings: Vec<WindowEmbedding>,

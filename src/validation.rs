@@ -4,6 +4,7 @@ use crate::{
     ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions,
     dataset::{Dataset, Recording},
     metrics::{Metrics, ValidationMetrics},
+    predictor::RecordingScores,
 };
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -162,32 +163,26 @@ pub(crate) fn validate_by(
     // memory. The predictor streams PCM and fills batches across file boundaries.
     for group in recordings.chunks(options.batch) {
         match task {
-            ModelTask::Classify => {
-                let mut means = vec![MeanScores::default(); group.len()];
+            ModelTask::Classify | ModelTask::Tag => {
+                let subset = (task == ModelTask::Tag).then_some(model_ids.as_slice());
+                let mut pooled = vec![RecordingScores::default(); group.len()];
                 scores(group, windows, &mut |i, start, end, row| {
-                    means[i].add(start, end, row);
+                    pooled[i].add(task, start, end, row, subset);
                     Ok(())
                 })?;
-                for (recording, mean) in group.iter().zip(means) {
+                for (recording, summary) in group.iter().zip(pooled) {
+                    let row = summary.finish()?;
+                    if task == ModelTask::Tag {
+                        metrics.update_scores(&recording.labels, &row)?;
+                        continue;
+                    }
                     let [label] = recording.labels.as_slice() else {
                         bail!("{} must have exactly one class", recording.path.display());
                     };
                     let id = *model_ids
                         .get(*label)
                         .context("unknown classification label")?;
-                    metrics.update_scores(&[id], &mean.finish()?)?;
-                }
-            }
-            ModelTask::Tag => {
-                let mut maxima = vec![vec![0.0_f32; model_ids.len()]; group.len()];
-                scores(group, windows, &mut |i, _, _, scores| {
-                    for (maximum, &id) in maxima[i].iter_mut().zip(&model_ids) {
-                        *maximum = maximum.max(scores[id]);
-                    }
-                    Ok(())
-                })?;
-                for (recording, row) in group.iter().zip(maxima) {
-                    metrics.update_scores(&recording.labels, &row)?;
+                    metrics.update_scores(&[id], &row)?;
                 }
             }
             ModelTask::Detect => {
@@ -211,33 +206,6 @@ pub(crate) fn validate_by(
     match options.split {
         Split::Val => metrics.finish_validation(),
         Split::Test => metrics.finish(),
-    }
-}
-
-#[derive(Clone, Default)]
-struct MeanScores {
-    weighted: Vec<f64>,
-    total: f64,
-}
-
-impl MeanScores {
-    fn add(&mut self, start: f32, end: f32, scores: &[f32]) {
-        // A padded final window contributes only its real duration.
-        let weight = f64::from(end) - f64::from(start);
-        self.total += weight;
-        self.weighted.resize(scores.len(), 0.0);
-        for (sum, &score) in self.weighted.iter_mut().zip(scores) {
-            *sum += f64::from(score) * weight;
-        }
-    }
-
-    fn finish(self) -> Result<Vec<f32>> {
-        ensure!(self.total > 0.0, "no audio available to score");
-        Ok(self
-            .weighted
-            .into_iter()
-            .map(|v| (v / self.total) as f32)
-            .collect())
     }
 }
 
@@ -480,11 +448,23 @@ mod tests {
     }
 
     #[test]
-    fn classification_tail_uses_only_real_duration() -> Result<()> {
-        let mut mean = MeanScores::default();
-        mean.add(0.0, 1.0, &[1.0, 0.0]);
-        mean.add(1.0, 1.25, &[0.0, 1.0]);
-        assert_eq!(mean.finish()?, [0.8, 0.2]);
+    fn recording_scores_ignore_prediction_filters() -> Result<()> {
+        for task in [ModelTask::Classify, ModelTask::Tag] {
+            let (_dir, data, model) = fixture(task)?;
+            let source = &data.val[0].path;
+            let options = WindowOptions {
+                batch: 2,
+                top_k: Some(1),
+                ..Default::default()
+            };
+            // This fixture emits the same three scores in every window.
+            let expected = model.predict_scores(source, options)?;
+            let filtered = model.with_classes(["extra"])?;
+            assert_eq!(
+                filtered.predict_recording_scores(source, options)?,
+                expected[0].scores
+            );
+        }
         Ok(())
     }
 

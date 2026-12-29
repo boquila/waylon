@@ -40,6 +40,9 @@ pub struct PredictArgs {
     /// Results per window. Defaults to five classes or all above-threshold tags.
     #[arg(long)]
     top_k: Option<NonZeroUsize>,
+    /// Rank once per recording using mean class scores or maximum tag scores.
+    #[arg(long, conflicts_with_all = ["embeddings", "patch_embeddings"])]
+    aggregate: bool,
     /// Report this exact name before result limits. Repeat for more classes.
     #[arg(long, value_name = "NAME", conflicts_with_all = ["classes", "embeddings", "patch_embeddings"])]
     class: Vec<String>,
@@ -75,6 +78,15 @@ pub struct PredictArgs {
     /// Save an annotated spectrogram as SVG. For a folder, supply a directory.
     #[arg(long)]
     plot: Option<PathBuf>,
+    /// Skip files already written under --output or --plot, by name only.
+    #[arg(long, hide_short_help = true, help_heading = "Folders")]
+    skip_existing: bool,
+    /// Warn on unreadable recordings and continue with the rest of the folder.
+    #[arg(long, hide_short_help = true, help_heading = "Folders")]
+    skip_errors: bool,
+    /// Write results or plots without printing each prediction.
+    #[arg(long, hide_short_help = true, conflicts_with = "json")]
+    quiet: bool,
     /// Print JSON. A folder produces one record per line in filename order.
     #[arg(long)]
     json: bool,
@@ -128,45 +140,92 @@ impl PredictArgs {
             batch: self.batch.get(),
             stride: self.stride,
             top_k: self.top_k.map(NonZeroUsize::get),
+            aggregate: self.aggregate,
             max_detections: self.max_detections.map(NonZeroUsize::get),
             embeddings: self.embeddings,
             patch_embeddings: self.patch_embeddings,
         };
         let folder = self.source.is_dir();
+        ensure!(
+            folder || !(self.skip_errors || self.skip_existing),
+            "--skip-errors and --skip-existing require a source folder"
+        );
+        ensure!(
+            !(self.skip_existing || self.quiet) || self.output.is_some() || self.plot.is_some(),
+            "--skip-existing and --quiet require --output or --plot"
+        );
         if !folder && let (Some(output), Some(svg)) = (&self.output, &self.plot) {
             ensure!(output != svg, "--output and --plot need separate files");
         }
+        let extension = match format {
+            Format::Json => ".json",
+            Format::Csv => ".csv",
+            Format::Raven => RAVEN_SUFFIX,
+        };
         let paths = recording_paths(&self.source)?;
-        for chunk in paths.chunks(windows.batch) {
-            let results = predictor.inference_batch_with_info(chunk, windows)?;
-            for (path, (prediction, info)) in chunk.iter().zip(results) {
-                let target = |dest: &Path, extension: &str| -> Result<PathBuf> {
-                    if folder {
-                        let mut name = path.strip_prefix(&self.source)?.as_os_str().to_os_string();
-                        name.push(extension);
-                        Ok(dest.join(name))
-                    } else {
-                        Ok(dest.to_owned())
+        let mut jobs = Vec::new();
+        for path in &paths {
+            let target = |dest: Option<&Path>, suffix: &str| -> Result<Option<PathBuf>> {
+                let Some(dest) = dest else { return Ok(None) };
+                let target = if folder {
+                    let mut name = path.strip_prefix(&self.source)?.as_os_str().to_os_string();
+                    name.push(suffix);
+                    dest.join(name)
+                } else {
+                    dest.to_owned()
+                };
+                if self.skip_existing && target.is_file() {
+                    return Ok(None);
+                }
+                ensure!(
+                    !target.try_exists()?,
+                    "creating new file {} failed, path already exists",
+                    target.display()
+                );
+                Ok(Some(target))
+            };
+            let output = target(self.output.as_deref(), extension)?;
+            let plot = target(self.plot.as_deref(), ".svg")?;
+            if !self.skip_existing || output.is_some() || plot.is_some() {
+                jobs.push((path, output, plot));
+            }
+        }
+        let mut failed = 0;
+        for chunk in jobs.chunks(windows.batch) {
+            let sources = chunk.iter().map(|(path, _, _)| *path);
+            let results = if self.skip_errors {
+                predictor.inference_batch_results(sources, windows)?
+            } else {
+                predictor
+                    .inference_batch_with_info(sources, windows)?
+                    .into_iter()
+                    .map(Ok)
+                    .collect()
+            };
+            for ((path, output, plot), result) in chunk.iter().zip(results) {
+                let path = path.as_path();
+                let (prediction, info) = match result {
+                    Ok(pair) => pair,
+                    Err(error) => {
+                        eprintln!("warning: skipping {} ({error:#})", path.display());
+                        failed += 1;
+                        continue;
                     }
                 };
-                if let Some(output) = &self.plot {
+                if let Some(svg_path) = plot {
                     let svg = waylon::plot::plot_svg(path, info, &prediction)?;
-                    save(&target(output, ".svg")?, |writer| {
+                    save(svg_path, |writer| {
                         writer.write_all(svg.as_bytes())?;
                         Ok(())
                     })?;
                 }
-                if let Some(output) = &self.output {
+                if let Some(output) = output {
                     match format {
-                        Format::Json => {
-                            save_json(&target(output, ".json")?, &Payload(&prediction))?
-                        }
-                        Format::Csv => save(&target(output, ".csv")?, |writer| {
+                        Format::Json => save_json(output, &Payload(&prediction))?,
+                        Format::Csv => save(output, |writer| {
                             prediction.write_csv(std::path::absolute(path)?, writer)
                         })?,
-                        Format::Raven => save(&target(output, RAVEN_SUFFIX)?, |writer| {
-                            prediction.write_raven(writer)
-                        })?,
+                        Format::Raven => save(output, |writer| prediction.write_raven(writer))?,
                     }
                 }
                 if self.json {
@@ -189,11 +248,15 @@ impl PredictArgs {
                     }
                     writeln!(out)?;
                     out.flush()?;
-                } else {
+                } else if !self.quiet {
                     show(path, prediction);
                 }
             }
         }
+        ensure!(
+            failed == 0 || failed < jobs.len(),
+            "could not read any of the {failed} remaining recordings"
+        );
         Ok(())
     }
 }
