@@ -334,7 +334,15 @@ impl<'a> Loader<'a> {
                 cfg.sample_rate,
                 self.background.as_deref(),
                 &mut rng,
-            );
+            )?;
+            if self.augment.speed > 0. {
+                // A shifted pitch may leave a detector's narrower passband.
+                events.retain_mut(|event| {
+                    event.low_freq = event.low_freq.max(cfg.f_min);
+                    event.high_freq = event.high_freq.min(cfg.max_hz());
+                    event.low_freq < event.high_freq
+                });
+            }
             let mut features = self.frontend.extract(&data)?;
             self.augment
                 .spectrogram(&mut features, cfg.n_bins, cfg.frames(), &mut rng);
@@ -437,5 +445,80 @@ impl<'a> Loader<'a> {
             labels,
             events,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ModelId;
+
+    #[test]
+    fn speed_respects_detector_bands_weak_labels_and_independent_views() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("tone.wav");
+        let samples = (0..16000).map(|i| (i as f32 * 0.75).sin()).collect();
+        Audio::new(samples, 16000)?.write_wav(&path)?;
+        let band = Event {
+            class_id: 0,
+            start_time: 0.1,
+            end_time: 0.8,
+            low_freq: 1000.,
+            high_freq: 4000.,
+        };
+        let rec = Recording {
+            path,
+            labels: vec![0],
+            events: vec![
+                band,
+                Event {
+                    high_freq: 1001.,
+                    ..band
+                },
+                Event {
+                    low_freq: 3999.,
+                    ..band
+                },
+            ],
+        };
+        let records = [rec.clone(), rec];
+        let options = TrainOptions {
+            augment: AugmentConfig {
+                speed: 0.4,
+                ..AugmentConfig::disabled()
+            },
+            workers: 1,
+            ..TrainOptions::default()
+        };
+        let mut spec = ModelSpec::new(
+            ModelId::TinyCnn,
+            ModelTask::Detect,
+            vec!["a".into(), "b".into()],
+        );
+        spec.audio.f_min = band.low_freq;
+        spec.audio.f_max = Some(band.high_freq);
+        let events = Loader::new(&records, &spec, &options)?
+            .example(0, 1)?
+            .events;
+        // One of the thin edge bands moves outside the analysis range.
+        assert_eq!(events.len(), 2);
+        for event in events {
+            event.validate()?;
+            assert!(event.low_freq >= band.low_freq && event.high_freq <= band.high_freq);
+        }
+        for task in [ModelTask::Classify, ModelTask::Tag] {
+            spec.task = task;
+            let example = Loader::new(&records, &spec, &options)?.example(0, 1)?;
+            assert_eq!(example.labels, [1., 0.]);
+            assert!(example.events.is_empty());
+        }
+        spec.task = ModelTask::Embeddings;
+        spec.class_names.clear();
+        let loader = Loader::new(&records, &spec, &options)?;
+        let views = loader.example(0, 1)?.features;
+        let (first, second) = views.split_at(spec.audio.n_bins * spec.audio.frames());
+        assert_ne!(first, second);
+        assert_eq!(views, loader.example(0, 1)?.features);
+        Ok(())
     }
 }

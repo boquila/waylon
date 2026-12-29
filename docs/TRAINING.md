@@ -24,7 +24,7 @@ frequency_mask: 0.06
 mixup: 0
 ```
 
-Shifts move event labels too. [SpecAugment](https://arxiv.org/abs/1904.08779) masks time and frequency. [Mixup](https://arxiv.org/abs/1710.09412) blends examples and labels for classification or tagging.
+`--speed 0.1` varies playback by ±10%. Speed and shifts move event labels too. Masks hide times and frequencies. Mixup blends examples and labels for classification or tagging.
 
 ## Unlabeled audio
 

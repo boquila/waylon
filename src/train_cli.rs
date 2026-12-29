@@ -104,6 +104,9 @@ struct Settings {
     /// Probability of paired feature and soft-label mixup.
     #[arg(long, conflicts_with = "no_augment")]
     mixup: Option<f32>,
+    /// Random speed and pitch change. Use 0.1 for 90–110% playback speed.
+    #[arg(long, conflicts_with = "no_augment")]
+    speed: Option<f32>,
     /// Stop after this many epochs without improvement. Zero disables.
     #[arg(long)]
     patience: Option<usize>,
@@ -141,6 +144,9 @@ impl TrainArgs {
             };
             if let Some(prob) = s.mixup {
                 augment.mixup = prob;
+            }
+            if let Some(fraction) = s.speed {
+                augment.speed = fraction;
             }
             let mut options = TrainOptions {
                 pretrain,

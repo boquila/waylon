@@ -1,11 +1,14 @@
 //! Seeded, training-only audio augmentations. All geometry is in seconds.
 //!
-//! Gain, additive noise and zero-filled translation operate on the waveform.
+//! Speed, gain, additive noise and translation operate on the waveform.
 //! Time/frequency masking and mixup operate on the extracted features.
 
 use crate::{ModelTask, Result, dataset::Event};
 use anyhow::ensure;
 use rand::Rng;
+use rubato::{
+    Resampler, SincFixedOut, SincInterpolationParameters, SincInterpolationType, WindowFunction,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -15,6 +18,8 @@ pub struct AugmentConfig {
     pub gain_db: f32,
     /// Maximum fraction of the window to shift in either direction.
     pub shift: f32,
+    /// Maximum fractional playback speed change. A value of 0.1 samples 0.9–1.1×.
+    pub speed: f32,
     /// Lowest signal-to-noise ratio in dB. None disables additive noise.
     pub noise_snr_db: Option<f32>,
     /// Maximum fractions of frames and bands covered by one SpecAugment mask.
@@ -29,6 +34,7 @@ impl Default for AugmentConfig {
         Self {
             gain_db: 4.,
             shift: 0.05,
+            speed: 0.,
             noise_snr_db: Some(20.),
             time_mask: 0.08,
             frequency_mask: 0.06,
@@ -42,6 +48,7 @@ impl AugmentConfig {
         Self {
             gain_db: 0.,
             shift: 0.,
+            speed: 0.,
             noise_snr_db: None,
             time_mask: 0.,
             frequency_mask: 0.,
@@ -61,6 +68,7 @@ impl AugmentConfig {
         );
         for (name, value) in [
             ("shift", self.shift),
+            ("speed", self.speed),
             ("time_mask", self.time_mask),
             ("frequency_mask", self.frequency_mask),
         ] {
@@ -86,9 +94,13 @@ impl AugmentConfig {
         rate: u32,
         background: Option<&[f32]>,
         rng: &mut impl Rng,
-    ) {
+    ) -> Result<()> {
         if samples.is_empty() {
-            return;
+            return Ok(());
+        }
+        if self.speed > 0. {
+            let factor = rng.random_range(1. - self.speed..=1. + self.speed);
+            change_speed(samples, events, rate, factor)?;
         }
         if self.shift > 0. {
             let max = ((samples.len() as f32 * self.shift) as i64).min(samples.len() as i64 - 1);
@@ -112,6 +124,7 @@ impl AugmentConfig {
             }
             mix_noise(samples, &noise, snr);
         }
+        Ok(())
     }
 
     /// Replace contiguous bands and times with the spectrogram mean.
@@ -132,6 +145,52 @@ impl AugmentConfig {
         }
         data[bands.start * frames..bands.end * frames].fill(mean);
     }
+}
+
+// Speed perturbation changes pitch and duration together (Ko et al., 2015).
+// https://www.isca-archive.org/interspeech_2015/ko15_interspeech.html
+fn change_speed(
+    samples: &mut [f32],
+    events: &mut Vec<Event>,
+    rate: u32,
+    factor: f32,
+) -> Result<()> {
+    ensure!(
+        rate > 0 && factor > 0. && factor.is_finite(),
+        "invalid speed or rate"
+    );
+    if factor == 1. {
+        return Ok(());
+    }
+    // Fixed output bounds work and memory even when a very slow clip is
+    // cropped. Rubato scales the low-pass cutoff down for faster playback.
+    let ratio = f64::from(factor).recip();
+    let frames = ((samples.len() as f64 * ratio).ceil() as usize).min(samples.len());
+    let window = WindowFunction::BlackmanHarris;
+    let params = SincInterpolationParameters {
+        sinc_len: (128. * factor.max(1.)).ceil() as usize,
+        f_cutoff: rubato::calculate_cutoff(128, window),
+        oversampling_factor: 32,
+        interpolation: SincInterpolationType::Linear,
+        window,
+    };
+    let mut resampler = SincFixedOut::new(ratio, 1., params, frames, 1)?;
+    let needed = resampler.input_frames_next();
+    let mut input = Vec::with_capacity(needed);
+    input.extend_from_slice(&samples[..samples.len().min(needed)]);
+    input.resize(needed, 0.);
+    resampler.process_into_buffer(&[&input], &mut [&mut samples[..frames]], None)?;
+    samples[frames..].fill(0.);
+    let duration = samples.len() as f32 / rate as f32;
+    let nyquist = rate as f32 * 0.5;
+    events.retain_mut(|event| {
+        event.start_time = (event.start_time / factor).max(0.);
+        event.end_time = (event.end_time / factor).min(duration);
+        event.low_freq = (event.low_freq * factor).max(0.);
+        event.high_freq = (event.high_freq * factor).min(nyquist);
+        event.start_time < event.end_time && event.low_freq < event.high_freq
+    });
+    Ok(())
 }
 
 fn translate(samples: &mut [f32], events: &mut Vec<Event>, delta: i64, rate: u32) {
@@ -177,6 +236,86 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     #[test]
+    fn speed_is_opt_in_and_does_not_consume_a_draw_when_disabled() -> Result<()> {
+        assert_eq!(serde_json::from_str::<AugmentConfig>("{}")?.speed, 0.);
+        let mut cfg = AugmentConfig::disabled();
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        let mut original = rng.clone();
+        let mut data = [1., -1.];
+        cfg.waveform(&mut data, &mut vec![], 10, None, &mut rng)?;
+        assert_eq!(data, [1., -1.]);
+        assert_eq!(original.random::<u64>(), rng.random::<u64>());
+        for invalid in [-0.1, 1., f32::NAN, f32::INFINITY] {
+            cfg.speed = invalid;
+            assert!(cfg.validate(ModelTask::Detect).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn faster_audio_moves_pitch_and_rejects_aliases() -> Result<()> {
+        let phase = |i: usize, hz: f32| std::f32::consts::TAU * hz * i as f32 / 4096.;
+        let tone = |hz: f32| (0..4096).map(|i| phase(i, hz).sin()).collect::<Vec<_>>();
+        let mut samples = tone(256.);
+        change_speed(&mut samples, &mut vec![], 4096, 1.5)?;
+        assert!(samples[2731..].iter().all(|&x| x == 0.));
+        // Project the unpadded interior onto the expected 384 Hz sinusoid.
+        let (mut re, mut im) = (0., 0.);
+        for (i, &x) in samples[256..2304].iter().enumerate() {
+            let (sin, cos) = phase(i, 384.).sin_cos();
+            re += x * cos;
+            im += x * sin;
+        }
+        assert!((re.hypot(im) / 1024. - 1.).abs() < 0.002);
+        let mut high = tone(1500.);
+        change_speed(&mut high, &mut vec![], 4096, 1.5)?;
+        assert!(high[256..2304].iter().all(|x| x.abs() < 0.001));
+        Ok(())
+    }
+
+    #[test]
+    fn speed_clips_boxes_and_preserves_onsets() -> Result<()> {
+        let event = Event {
+            class_id: 2,
+            start_time: 0.2,
+            end_time: 0.8,
+            low_freq: 300.,
+            high_freq: 900.,
+        };
+        for factor in [0.5, 1.25] {
+            let mut events = vec![
+                event,
+                Event {
+                    start_time: 0.7,
+                    low_freq: 850.,
+                    ..event
+                },
+            ];
+            let mut samples = vec![0.; 2000];
+            samples[400] = 1.;
+            change_speed(&mut samples, &mut events, 2000, factor)?;
+            assert_eq!(
+                events,
+                vec![Event {
+                    start_time: event.start_time / factor,
+                    end_time: (event.end_time / factor).min(1.),
+                    low_freq: event.low_freq * factor,
+                    high_freq: (event.high_freq * factor).min(1000.),
+                    ..event
+                }]
+            );
+            let peak = samples
+                .iter()
+                .enumerate()
+                .max_by(|a, b| a.1.total_cmp(b.1))
+                .unwrap()
+                .0;
+            assert!(peak.abs_diff((events[0].start_time * 2000.).round() as usize) <= 1);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn zero_fill_and_move_boxes() {
         let mut samples = [1., 2., 3., 4., 5.];
         let event = Event {
@@ -218,7 +357,9 @@ mod tests {
             let config = AugmentConfig::default();
             let mut rng = ChaCha8Rng::seed_from_u64(7);
             let mut v = (0..1000).map(|i| i as f32 * 0.001).collect::<Vec<_>>();
-            config.waveform(&mut v, &mut vec![], 1000, None, &mut rng);
+            config
+                .waveform(&mut v, &mut vec![], 1000, None, &mut rng)
+                .unwrap();
             config.spectrogram(&mut v, 20, 50, &mut rng);
             v
         };

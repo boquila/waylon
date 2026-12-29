@@ -147,8 +147,8 @@ comparisons to the actual reference graph are the authority for these details.
 
 ## Augmentation and training
 
-- Gain, translation and additive noise operate on mono PCM. Translate and clip event annotations
-  with the recording. Masks and mixup operate on features. Mixup also transforms class targets.
+- Speed, gain, translation and additive noise operate on mono PCM. Transform and clip event times
+  and frequencies with the audio. Masks and mixup operate on features. Mixup also transforms class targets.
 - Native seeded output is a Waylon contract. For cross-language parity use injected parameters
   or traces. Equal seeds alone cannot establish numerical parity.
 - Training uses the `training` feature, enabled by default. Keep inference-only builds usable.
