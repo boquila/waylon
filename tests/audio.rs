@@ -1,0 +1,364 @@
+use std::borrow::Cow;
+use std::f32::consts::TAU;
+use std::io::Cursor;
+
+use waylon::Result;
+use waylon::audio::{Audio, AudioSource, is_audio_path};
+use waylon::features::{AudioConfig, Compression, Framing, FrequencyScale, Frontend};
+
+#[test]
+fn decode_stereo_pcm_and_roundtrip_float_wav() -> Result<()> {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: 384_000,
+        bits_per_sample: 16,
+        sample_format: hound::SampleFormat::Int,
+    };
+    let mut buffer = Cursor::new(Vec::new());
+    let mut writer = hound::WavWriter::new(&mut buffer, spec)?;
+    for sample in [-16_384_i16, 16_384, 16_384, 8192, -32_768, 0] {
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()?;
+    let encoded = buffer.into_inner();
+    let audio = Audio::from_bytes(&encoded)?;
+    assert_eq!(audio.sample_rate, 384_000);
+    assert_eq!(audio.samples, [0.0, 0.375, -0.5]);
+    assert_eq!(AudioSource::from(encoded).decode()?.as_ref(), &audio);
+    assert!(matches!(
+        AudioSource::from(&audio).decode()?,
+        Cow::Borrowed(_)
+    ));
+
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("test.WAV");
+    audio.write_wav(&path)?;
+    assert!(is_audio_path(&path));
+    assert!(!is_audio_path("recording.wav.json"));
+    assert_eq!(AudioSource::from(&path).decode()?.as_ref(), &audio);
+    assert_eq!(Audio::from_bytes(&std::fs::read(path)?)?, audio);
+    Ok(())
+}
+
+#[test]
+fn invalid_audio_fails_early() -> Result<()> {
+    assert!(Audio::from_bytes(b"not a recording").is_err());
+    assert!(Audio::new(vec![], 16_000).is_err());
+    assert!(Audio::new(vec![f32::NAN], 16_000).is_err());
+    assert!(Audio::new(vec![0.0], 0).is_err());
+    let audio = Audio::new(vec![0.0], 16_000)?;
+    assert!(audio.resample(0).is_err());
+    assert!(audio.windows(0, 1).is_err());
+    assert!(audio.windows(4, 0).is_err());
+    assert!(audio.windows(4, 5).is_err());
+    Ok(())
+}
+
+#[test]
+fn overlapping_windows_stop_at_first_full_coverage() -> Result<()> {
+    for length in 1..=31 {
+        let audio = Audio::new((1..=length).map(|i| i as f32).collect(), 16_000)?;
+        for size in 1..=11 {
+            for stride in 1..=size {
+                let windows = audio.windows(size, stride)?;
+                let count = windows.len();
+                let mut covered = 0;
+                for (i, w) in windows.enumerate() {
+                    assert!(covered < length);
+                    assert_eq!(w.start_sample, i * stride);
+                    assert_eq!(w.samples.len(), size);
+                    assert_eq!(w.valid_samples, size.min(length - w.start_sample));
+                    covered = w.start_sample + w.valid_samples;
+                    assert_eq!(
+                        &w.samples[..w.valid_samples],
+                        &audio.samples[w.start_sample..covered]
+                    );
+                    if w.valid_samples != size {
+                        assert_eq!(i + 1, count);
+                        assert!(w.samples[w.valid_samples..].iter().all(|v| *v == 0.0));
+                    } else {
+                        assert!(matches!(w.samples, Cow::Borrowed(_)));
+                    }
+                }
+                assert_eq!(covered, length);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resampling_compensates_delay_and_flushes_the_last_block() -> Result<()> {
+    for (input, output, length) in [
+        (16_000, 32_000, 1),
+        (16_000, 32_000, 513),
+        (48_000, 16_000, 1536),
+        (44_100, 32_000, 8821),
+        (384_000, 256_000, 3841),
+    ] {
+        let mut samples = vec![0.0; length];
+        samples[length - 1] = 1.0;
+        let audio = Audio::new(samples, input)?;
+        assert_eq!(audio.resample(input)?, audio);
+        let resampled = audio.resample(output)?;
+        assert_eq!(
+            resampled.samples.len(),
+            (length * output as usize).div_ceil(input as usize)
+        );
+        let peak = resampled
+            .samples
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        assert!(
+            *peak.1 > 0.05,
+            "missing final pulse for {input} -> {output}"
+        );
+        let expected = (length - 1) as f64 * f64::from(output) / f64::from(input);
+        assert!((peak.0 as f64 - expected).abs() <= 1.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn downsampling_rejects_above_nyquist_tones() -> Result<()> {
+    fn rms(hz: f32) -> Result<f32> {
+        let samples = (0..12_000)
+            .map(|i| (TAU * hz * i as f32 / 48_000.0).sin())
+            .collect();
+        let audio = Audio::new(samples, 48_000)?.resample(16_000)?;
+        let interior = &audio.samples[512..3488];
+        Ok((interior.iter().map(|x| x * x).sum::<f32>() / interior.len() as f32).sqrt())
+    }
+    assert!((rms(2000.0)? - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.01);
+    assert!(rms(12_000.0)? < 0.001);
+    Ok(())
+}
+
+#[test]
+fn partial_configs_inherit_defaults_and_invalid_geometry_is_rejected() -> Result<()> {
+    let audio: AudioConfig = serde_yaml::from_str("window_size: 0.32\nstride: 0.16\nn_bins: 32")?;
+    assert_eq!(audio.frames(), 32);
+    assert_eq!(audio.window_samples(), 5120);
+    assert_eq!(audio.stride_samples(), 2560);
+    assert!(serde_yaml::from_str::<AudioConfig>("nr_bins: 64").is_err());
+    for bad in [
+        AudioConfig {
+            sample_rate: 0,
+            ..audio.clone()
+        },
+        AudioConfig {
+            f_max: Some(9000.0),
+            ..audio.clone()
+        },
+        AudioConfig {
+            f_min: f32::NAN,
+            ..audio.clone()
+        },
+        AudioConfig {
+            hop_length: 0,
+            ..audio.clone()
+        },
+        AudioConfig {
+            win_length: Some(1024),
+            ..audio.clone()
+        },
+        AudioConfig {
+            n_bins: usize::MAX,
+            ..audio.clone()
+        },
+        AudioConfig {
+            n_fft: 17,
+            ..audio.clone()
+        },
+        AudioConfig {
+            stride: 0.5,
+            ..audio.clone()
+        },
+        AudioConfig {
+            window_size: f32::INFINITY,
+            ..audio.clone()
+        },
+        AudioConfig {
+            window_size: 0.01,
+            stride: 0.01,
+            framing: Framing::Reflect,
+            ..audio.clone()
+        },
+    ] {
+        assert!(Frontend::new(bad).is_err());
+    }
+    let frontend = Frontend::new(audio.clone())?;
+    assert!(
+        frontend
+            .extract(&vec![0.0; audio.window_samples() + 1])
+            .is_err()
+    );
+    assert!(frontend.extract(&[f32::INFINITY]).is_err());
+    assert_eq!(frontend.extract(&[1.0])?, frontend.extract(&[1.0, 0.0])?);
+    Ok(())
+}
+
+#[test]
+fn frequency_edges_roundtrip_and_clip_to_the_model_band() {
+    for scale in [
+        FrequencyScale::Linear,
+        FrequencyScale::Mel,
+        FrequencyScale::Slaney,
+    ] {
+        let audio = AudioConfig {
+            sample_rate: 256_000,
+            f_min: 60.0,
+            f_max: Some(120_000.0),
+            scale,
+            ..Default::default()
+        };
+        assert_eq!(audio.hz_to_unit(0.0), 0.0);
+        assert_eq!(audio.hz_to_unit(130_000.0), 1.0);
+        assert_eq!(audio.unit_to_hz(-0.02), 60.0);
+        assert_eq!(audio.unit_to_hz(1.02), 120_000.0);
+        for hz in [62.5, 800.0, 1000.0, 16_000.0, 75_000.0, 118_000.0] {
+            assert!((audio.unit_to_hz(audio.hz_to_unit(hz)) - hz).abs() < 0.05);
+        }
+    }
+}
+
+fn pulses(length: usize) -> Vec<f32> {
+    let mut x = vec![0.0; length];
+    for (i, value) in [
+        (0, 0.5),
+        (159, -0.75),
+        (230, 0.25),
+        (523, 1.0),
+        (12_332, 0.5),
+        (length - 330, 0.75),
+        (length - 3, 0.25),
+        (length - 1, -1.0),
+    ] {
+        x[i] = value;
+    }
+    x
+}
+
+#[test]
+fn b3_reference_values_cover_both_padding_edges_and_filterbank() -> Result<()> {
+    let config = AudioConfig::efficientnet_b3();
+    assert_eq!(config.padding(), [160, 544]);
+    let frontend = Frontend::new(config)?;
+    assert!((frontend.window().iter().sum::<f32>() - 1.0).abs() < 1e-5);
+    assert!(frontend.window()[640..].iter().all(|&x| x == 0.0));
+    let y = frontend.extract(&pulses(160_000))?;
+    assert_eq!(y.len(), 128 * 500);
+    // Independent waveform-to-spectrogram ONNX inference on the pulses above.
+    for (f, t, expected) in [
+        (0, 0, -0.70640236),
+        (6, 0, -0.66456884),
+        (67, 0, -0.51882243),
+        (120, 0, -0.3693676),
+        (1, 1, -0.5999766),
+        (82, 2, -0.74418294),
+        (22, 38, -0.6460151),
+        (91, 498, -0.4994018),
+        (127, 499, -0.40507728),
+    ] {
+        assert!(
+            (y[f * 500 + t] - expected).abs() < 1e-5,
+            "bin {f}, frame {t}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cnn6_reference_values_cover_reflection_power_and_slaney_filters() -> Result<()> {
+    let config = AudioConfig::cnn6();
+    assert_eq!(config.padding(), [512, 512]);
+    let frontend = Frontend::new(config)?;
+    let y = frontend.extract(&pulses(320_000))?;
+    assert_eq!(y.len(), 64 * 1001);
+    // NumPy rFFT with periodic Hann and the reference checkpoint's mel matrix.
+    for (f, t, expected) in [
+        (0, 0, -11.903375),
+        (6, 0, -22.567255),
+        (37, 0, -15.750626),
+        (63, 0, -15.029485),
+        (1, 1, -15.670155),
+        (42, 2, -16.09383),
+        (22, 38, -23.527231),
+        (31, 999, -17.17183),
+        (63, 1000, -16.634626),
+    ] {
+        assert!(
+            (y[f * 1001 + t] - expected).abs() < 1e-4,
+            "bin {f}, frame {t}"
+        );
+    }
+    assert_eq!(y[500], -100.0);
+    Ok(())
+}
+
+#[test]
+fn net2d_reference_values_cover_denoising_and_resizing() -> Result<()> {
+    let config = AudioConfig::net2d();
+    assert_eq!(config.padding(), [256, 256]);
+    assert_eq!(config.stft_frames(), 1001);
+    assert_eq!(config.frames(), 500);
+    assert!((config.pcen_coefficient() - 0.048765622).abs() < 1e-8);
+    let mut overlap = config.clone();
+    overlap.stride = 0.25;
+    overlap.validate()?;
+    overlap.hop_length = 256;
+    assert!(overlap.validate().is_err());
+    let frontend = Frontend::new(config)?;
+    let filters = frontend.filterbank();
+    assert_eq!(filters.len(), 220 * 257);
+    for (i, row) in filters.as_chunks::<257>().0.iter().enumerate() {
+        assert_eq!(row[20 + i], 1.0);
+        assert_eq!(row.iter().sum::<f32>(), 1.0);
+    }
+    let features = frontend.extract(&pulses(128_000))?;
+    assert_eq!(features.len(), 128 * 500);
+    assert!(features.iter().all(|v| *v >= 0.0));
+    // Independent waveform ONNX graph, after half-pixel bilinear resampling.
+    for (f, t, expected) in [
+        (0, 0, 3.5683618),
+        (6, 0, 3.5045223),
+        (67, 0, 3.7571893),
+        (120, 0, 3.6021485),
+        (1, 1, 1.790641),
+        (82, 2, 1.6742941),
+        (22, 48, 2.749401),
+        (91, 498, 3.0717847),
+        (127, 499, 1.4886472),
+    ] {
+        assert!(
+            (features[f * 500 + t] - expected).abs() < 5e-5,
+            "bin {f}, frame {t}"
+        );
+    }
+    assert!(frontend.extract(&[0.0])?.iter().all(|v| *v == 0.0));
+    Ok(())
+}
+
+#[test]
+fn pcen_emphasizes_onsets_and_resets_state_per_window() -> Result<()> {
+    let config = AudioConfig {
+        scale: FrequencyScale::Linear,
+        compression: Compression::Pcen,
+        ..Default::default()
+    };
+    let frontend = Frontend::new(config)?;
+    let mut samples = vec![0.0; 16_000];
+    for (i, x) in samples[4000..].iter_mut().enumerate() {
+        *x = (TAU * i as f32 / 8.0).sin();
+    }
+    let y = frontend.extract(&samples)?;
+    let band = &y[15 * 100..16 * 100];
+    assert_eq!(band[20], 0.0);
+    assert!(band[25] > 4.0 * band[90]);
+    assert!(band[90] > 0.0);
+    assert!(frontend.extract(&[0.0])?.iter().all(|&v| v == 0.0));
+    assert_eq!(y, frontend.extract(&samples)?);
+    Ok(())
+}

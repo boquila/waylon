@@ -1,0 +1,108 @@
+use clap::ValueEnum;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+/// The prediction contract of a trained model.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelTask {
+    /// One mutually exclusive class per window.
+    Classify,
+    /// Independent, potentially simultaneous labels per window.
+    Tag,
+    /// Localize sound events in time and frequency.
+    Detect,
+    /// Learn or extract a representation for each window.
+    Embeddings,
+}
+
+impl fmt::Display for ModelTask {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ModelTask {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Classify => "classify",
+            Self::Tag => "tag",
+            Self::Detect => "detect",
+            Self::Embeddings => "embeddings",
+        }
+    }
+}
+
+/// A reusable audio backbone. The task is selected by the dataset or the artifact.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum ModelId {
+    /// Three small convolutional stages for fast experiments.
+    TinyCnn,
+    /// Depthwise separable convolutions with pointwise channel mixing.
+    DsCnn,
+    /// A small residual network.
+    #[serde(rename = "resnet")]
+    #[value(name = "resnet")]
+    ResNet,
+    /// Four 5×5 convolution blocks, temporal max + mean and a dense embedding.
+    Cnn6,
+    /// Coordinate convolutions, temporal self-attention and a skip decoder.
+    Net2d,
+    /// EfficientNet-B0 with a single input channel.
+    #[serde(rename = "efficientnet-b0")]
+    #[value(name = "efficientnet-b0")]
+    EfficientNetB0,
+    /// EfficientNet-B3 with a single input channel.
+    #[serde(rename = "efficientnet-b3")]
+    #[value(name = "efficientnet-b3")]
+    EfficientNetB3,
+}
+
+impl ModelId {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TinyCnn => "tiny-cnn",
+            Self::DsCnn => "ds-cnn",
+            Self::ResNet => "resnet",
+            Self::Cnn6 => "cnn6",
+            Self::Net2d => "net2d",
+            Self::EfficientNetB0 => "efficientnet-b0",
+            Self::EfficientNetB3 => "efficientnet-b3",
+        }
+    }
+
+    pub fn artifact_filename(self) -> String {
+        format!("{self}.bpk")
+    }
+
+    pub const fn supports(self, task: ModelTask) -> bool {
+        match self {
+            Self::Net2d => matches!(task, ModelTask::Detect),
+            Self::TinyCnn | Self::DsCnn | Self::ResNet => true,
+            _ => !matches!(task, ModelTask::Detect),
+        }
+    }
+}
+
+impl fmt::Display for ModelId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn cli_and_serialization_names_agree() {
+        for &id in ModelId::value_variants() {
+            assert_eq!(id.to_possible_value().unwrap().get_name(), id.as_str());
+            assert_eq!(serde_json::to_value(id).unwrap(), id.as_str());
+        }
+        for &task in ModelTask::value_variants() {
+            assert_eq!(task.to_possible_value().unwrap().get_name(), task.as_str());
+            assert_eq!(serde_json::to_value(task).unwrap(), task.as_str());
+        }
+    }
+}

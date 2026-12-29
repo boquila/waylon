@@ -1,0 +1,261 @@
+//! Burn graphs operating on tensors in [batch, 1, frequency, time] order.
+//! All trainable outputs are raw logits. Decoding lives outside the graph.
+
+pub mod cnn6;
+mod compact;
+pub mod efficientnet;
+pub mod net2d;
+
+use crate::{ModelId, ModelTask, Result};
+use anyhow::ensure;
+use burn::{
+    module::Module,
+    nn::{Linear, LinearConfig},
+    tensor::{Device, Tensor, activation::relu},
+};
+use cnn6::Cnn6;
+use compact::{Compact, Detector};
+use efficientnet::{EfficientNet, PrototypeHead, Variant};
+
+impl ModelId {
+    /// Number of floats in the representation of one audio window.
+    pub fn embedding_dim(self) -> usize {
+        match self {
+            Self::Cnn6 => 512,
+            Self::Net2d => 32,
+            Self::EfficientNetB0 => Variant::B0.channels(),
+            Self::EfficientNetB3 => Variant::B3.channels(),
+            id => Compact::widths(id)[2] * 4,
+        }
+    }
+
+    pub(crate) fn check_shape(self, bins: usize, frames: usize) -> Result<()> {
+        if self == Self::Net2d {
+            ensure!(
+                [bins, frames] == [128, 500],
+                "net2d expects 128 frequency bins × 500 frames"
+            );
+        }
+        let (min_bins, min_frames) = match self {
+            Self::Cnn6 => (16, 16),
+            Self::EfficientNetB0 | Self::EfficientNetB3 => (3, 3),
+            _ => (32, 8),
+        };
+        ensure!(
+            bins >= min_bins && frames >= min_frames,
+            "{self} needs at least {min_bins} frequency bins and {min_frames} frames, got {bins} × {frames}"
+        );
+        Ok(())
+    }
+}
+
+/// A spatial encoder and its architecture-specific pooling operation.
+#[derive(Module, Debug)]
+pub struct Encoder {
+    compact: Option<Compact>,
+    cnn6: Option<Cnn6>,
+    efficientnet: Option<EfficientNet>,
+    pub(crate) net2d: Option<net2d::Net2d>,
+}
+
+impl Encoder {
+    fn new(id: ModelId, bins: usize, classes: usize, device: &Device) -> Self {
+        let mut encoder = Self {
+            compact: None,
+            cnn6: None,
+            efficientnet: None,
+            net2d: None,
+        };
+        match id {
+            ModelId::Net2d => encoder.net2d = Some(net2d::Net2d::new(classes, device)),
+            ModelId::EfficientNetB0 => {
+                encoder.efficientnet = Some(EfficientNet::new(Variant::B0, device))
+            }
+            ModelId::EfficientNetB3 => {
+                encoder.efficientnet = Some(EfficientNet::new(Variant::B3, device))
+            }
+            ModelId::Cnn6 => encoder.cnn6 = Some(Cnn6::new(bins, device)),
+            _ => encoder.compact = Some(Compact::new(id, device)),
+        }
+        encoder
+    }
+
+    pub fn spatial(&self, x: Tensor<4>) -> Tensor<4> {
+        if let Some(net) = &self.net2d {
+            return net.spatial(x);
+        }
+        if let Some(cnn) = &self.compact {
+            return cnn.forward(x);
+        }
+        if let Some(cnn) = &self.cnn6 {
+            return cnn.forward(x);
+        }
+        self.efficientnet
+            .as_ref()
+            .expect("encoder variant")
+            .forward(x)
+    }
+
+    pub fn pool(&self, spatial: Tensor<4>) -> Tensor<2> {
+        if let Some(cnn) = &self.cnn6 {
+            return cnn.pool(spatial);
+        }
+        if self.compact.is_some() {
+            return Compact::pool(spatial);
+        }
+        spatial.mean_dims(&[2, 3]).flatten(1, 3)
+    }
+
+    pub fn forward(&self, x: Tensor<4>) -> Tensor<2> {
+        self.pool(self.spatial(x))
+    }
+}
+
+/// A two-layer projection used only by the contrastive objective.
+/// Inference returns the representation *before* this operation.
+#[derive(Module, Debug)]
+struct Projection {
+    hidden: Linear,
+    output: Linear,
+}
+
+/// A reusable audio backbone with a single task-specific head.
+#[derive(Module, Debug)]
+pub struct AudioNet {
+    pub encoder: Encoder,
+    pub(crate) classifier: Option<Linear>,
+    pub(crate) prototypes: Option<PrototypeHead>,
+    pub(crate) detector: Option<Detector>,
+    projection: Option<Projection>,
+}
+
+/// The graph boundary before activation functions, ranking or NMS.
+pub enum Output {
+    Logits(Tensor<2>),
+    Dense(Tensor<4>),
+    Embeddings(Tensor<2>),
+}
+
+impl AudioNet {
+    /// Omit the self-supervised projector from deployable representations.
+    pub(crate) fn for_inference(mut self) -> Self {
+        self.projection = None;
+        self
+    }
+
+    #[cfg(feature = "training")]
+    pub(crate) fn inference_snapshot(&self) -> Self {
+        let mut net = self.valid().for_inference();
+        if let Some(head) = &mut net.prototypes {
+            head.prepare_for_inference();
+        }
+        net
+    }
+
+    /// Construct a graph for the supplied architecture and task.
+    /// Input dimensions are checked here, before any tensors are allocated.
+    pub fn new(
+        id: ModelId,
+        task: ModelTask,
+        classes: usize,
+        input: [usize; 2],
+        prototypes: usize,
+        device: &Device,
+    ) -> Result<Self> {
+        id.check_shape(input[0], input[1])?;
+        ensure!(
+            id.supports(task),
+            "{id} does not support {task}. Use tiny-cnn, ds-cnn or resnet for detection"
+        );
+        ensure!(
+            (classes > 0) == (task != ModelTask::Embeddings),
+            "classification, tagging and detection need class names. Embeddings use an empty class table"
+        );
+        let labels = matches!(task, ModelTask::Classify | ModelTask::Tag);
+        ensure!(
+            prototypes == 0
+                || (labels && matches!(id, ModelId::EfficientNetB0 | ModelId::EfficientNetB3)),
+            "spatial prototypes require an EfficientNet classification or tagging model"
+        );
+        let dim = id.embedding_dim();
+        ensure!(
+            classes
+                .saturating_mul(prototypes.max(1))
+                .saturating_mul(dim)
+                <= 256 * 1024 * 1024,
+            "requested output head is too large"
+        );
+        Ok(Self {
+            encoder: Encoder::new(id, input[0], classes, device),
+            classifier: (labels && prototypes == 0)
+                .then(|| LinearConfig::new(dim, classes).init(device)),
+            prototypes: (prototypes != 0)
+                .then(|| PrototypeHead::new(dim, classes, prototypes, device)),
+            detector: (task == ModelTask::Detect && id != ModelId::Net2d)
+                .then(|| Detector::new(id, classes, device)),
+            projection: (task == ModelTask::Embeddings).then(|| Projection {
+                hidden: LinearConfig::new(dim, dim).init(device),
+                output: LinearConfig::new(dim, 128).init(device),
+            }),
+        })
+    }
+
+    pub fn forward(&self, input: Tensor<4>) -> Output {
+        if let Some(model) = &self.encoder.net2d {
+            return Output::Dense(model.forward(input));
+        }
+        if let Some(head) = &self.detector {
+            let pyramid = self
+                .encoder
+                .compact
+                .as_ref()
+                .expect("dense backbone")
+                .pyramid(input);
+            return Output::Dense(head.forward(pyramid));
+        }
+        let spatial = self.encoder.spatial(input);
+        if let Some(head) = &self.prototypes {
+            return Output::Logits(head.forward(spatial));
+        }
+        let embedding = self.encoder.pool(spatial);
+        match &self.classifier {
+            Some(head) => Output::Logits(head.forward(embedding)),
+            None => Output::Embeddings(embedding),
+        }
+    }
+
+    /// Apply the projection used by self-supervised training.
+    pub fn project(&self, embeddings: Tensor<2>) -> Result<Tensor<2>> {
+        let head = self
+            .projection
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("model has no projection head"))?;
+        Ok(head.output.forward(relu(head.hidden.forward(embeddings))))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::ValueEnum;
+
+    #[test]
+    fn small_graphs_support_odd_window_shapes() {
+        let device = Device::flex();
+        for id in [ModelId::TinyCnn, ModelId::DsCnn, ModelId::ResNet] {
+            for &task in ModelTask::value_variants() {
+                let classes = if task == ModelTask::Embeddings { 0 } else { 3 };
+                let net = AudioNet::new(id, task, classes, [33, 37], 0, &device).unwrap();
+                let input = Tensor::zeros([2, 1, 33, 37], &device);
+                match net.forward(input) {
+                    Output::Logits(x) => assert_eq!(x.dims(), [2, 3]),
+                    Output::Dense(x) => assert_eq!(x.dims(), [2, 7, 16, 18]),
+                    Output::Embeddings(x) => {
+                        assert_eq!(x.dims(), [2, id.embedding_dim()]);
+                        assert_eq!(net.project(x).unwrap().dims(), [2, 128]);
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,506 @@
+use crate::{
+    Audio, AudioConfig, AudioSource, Classification, Detection, Device, Embeddings, Frontend,
+    ModelId, ModelSpec, ModelTask, PatchEmbeddings, Prediction, Result, WindowEmbedding, artifact,
+    audio::Window,
+    models::{AudioNet, Output},
+    postprocess,
+};
+use anyhow::{Context, ensure};
+use burn::tensor::{
+    Tensor, TensorData,
+    activation::{sigmoid, softmax},
+};
+use serde::{Deserialize, Serialize};
+use std::{
+    borrow::Cow,
+    ops::Deref,
+    path::{Path, PathBuf},
+};
+
+/// Thresholds for tags, events and class-aware non-maximum suppression.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PredictOptions {
+    pub confidence: f32,
+    pub iou: f32,
+}
+impl Default for PredictOptions {
+    fn default() -> Self {
+        Self {
+            confidence: 0.25,
+            iou: 0.45,
+        }
+    }
+}
+impl PredictOptions {
+    pub fn validate(self) -> Result<Self> {
+        ensure!(
+            (0.0..=1.0).contains(&self.confidence),
+            "confidence must be in [0,1]"
+        );
+        ensure!((0.0..=1.0).contains(&self.iou), "IoU must be in [0,1]");
+        Ok(self)
+    }
+}
+
+/// Controls windowing and presentation. The trained sample rate and analysis
+/// window are immutable. An inference stride may increase the overlap.
+#[derive(Clone, Copy, Debug)]
+pub struct WindowOptions {
+    /// Maximum number of windows per model forward.
+    pub batch: usize,
+    /// Window spacing in seconds. Defaults to the artifact's stride.
+    pub stride: Option<f32>,
+    /// Class results per window. Defaults to five for classification and
+    /// all tags above the confidence threshold for multi-label models.
+    pub top_k: Option<usize>,
+    /// Request embeddings regardless of the model's training task.
+    pub embeddings: bool,
+    /// Include spatial features as well as a pooled embedding.
+    pub patch_embeddings: bool,
+}
+impl Default for WindowOptions {
+    fn default() -> Self {
+        Self {
+            batch: 1,
+            stride: None,
+            top_k: None,
+            embeddings: false,
+            patch_embeddings: false,
+        }
+    }
+}
+
+/// Full probability vector for a window, in artifact class order.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WindowScores {
+    pub start_time: f32,
+    pub end_time: f32,
+    pub scores: Vec<f32>,
+}
+
+/// Convenient CPU entry point. Dereferences to [`Predictor`].
+pub struct Model(Predictor);
+impl Model {
+    pub fn new(checkpoint: impl Into<PathBuf>) -> Result<Self> {
+        Predictor::new(checkpoint).map(Self)
+    }
+    pub fn with_options(checkpoint: impl Into<PathBuf>, options: PredictOptions) -> Result<Self> {
+        Predictor::with_options(checkpoint, options).map(Self)
+    }
+    pub fn new_from_bytes(artifact: impl AsRef<[u8]>) -> Result<Self> {
+        Predictor::new_from_bytes(artifact).map(Self)
+    }
+    pub fn into_predictor(self) -> Predictor {
+        self.0
+    }
+}
+impl Deref for Model {
+    type Target = Predictor;
+    fn deref(&self) -> &Predictor {
+        &self.0
+    }
+}
+
+/// A loaded network, device and reusable feature extractor.
+pub struct Predictor {
+    pub(crate) net: AudioNet,
+    pub(crate) spec: ModelSpec,
+    pub(crate) frontend: Frontend,
+    pub(crate) device: Device,
+    options: PredictOptions,
+}
+
+impl Predictor {
+    pub fn new(checkpoint: impl Into<PathBuf>) -> Result<Self> {
+        Self::with_options(checkpoint, PredictOptions::default())
+    }
+    pub fn with_options(checkpoint: impl Into<PathBuf>, options: PredictOptions) -> Result<Self> {
+        Self::with_options_on_device(checkpoint, options, Device::flex())
+    }
+    pub fn new_on_device(checkpoint: impl Into<PathBuf>, device: Device) -> Result<Self> {
+        Self::with_options_on_device(checkpoint, PredictOptions::default(), device)
+    }
+    #[cfg(feature = "gpu")]
+    pub fn new_on_gpu(checkpoint: impl Into<PathBuf>) -> Result<Self> {
+        Self::new_on_device(checkpoint, crate::default_wgpu_device().0)
+    }
+    pub fn with_options_on_device(
+        checkpoint: impl Into<PathBuf>,
+        options: PredictOptions,
+        device: Device,
+    ) -> Result<Self> {
+        options.validate()?;
+        let (spec, net) = artifact::load(&checkpoint.into(), &device)?;
+        Self::from_parts(spec, net, options, device)
+    }
+    pub fn new_from_bytes(artifact: impl AsRef<[u8]>) -> Result<Self> {
+        Self::with_options_from_bytes(artifact, PredictOptions::default())
+    }
+    pub fn with_options_from_bytes(
+        artifact: impl AsRef<[u8]>,
+        options: PredictOptions,
+    ) -> Result<Self> {
+        Self::with_options_from_bytes_on_device(artifact, options, Device::flex())
+    }
+    pub fn with_options_from_bytes_on_device(
+        artifact: impl AsRef<[u8]>,
+        options: PredictOptions,
+        device: Device,
+    ) -> Result<Self> {
+        options.validate()?;
+        let (spec, net) = artifact::load_bytes(artifact.as_ref(), &device)?;
+        Self::from_parts(spec, net, options, device)
+    }
+
+    pub(crate) fn from_parts(
+        spec: ModelSpec,
+        net: AudioNet,
+        options: PredictOptions,
+        device: Device,
+    ) -> Result<Self> {
+        ensure!(
+            !device.is_autodiff(),
+            "prediction requires an inference device"
+        );
+        let frontend = Frontend::new(spec.audio.clone())?;
+        Ok(Self {
+            net,
+            spec,
+            frontend,
+            options: options.validate()?,
+            device,
+        })
+    }
+
+    pub fn model_id(&self) -> ModelId {
+        self.spec.architecture
+    }
+    /// Share the loaded tensors while changing postprocessing thresholds.
+    pub fn with_thresholds(&self, options: PredictOptions) -> Result<Self> {
+        Self::from_parts(
+            self.spec.clone(),
+            self.net.clone(),
+            options,
+            self.device.clone(),
+        )
+    }
+    pub fn task(&self) -> ModelTask {
+        self.spec.task
+    }
+    pub fn spec(&self) -> &ModelSpec {
+        &self.spec
+    }
+    pub fn audio_config(&self) -> &AudioConfig {
+        &self.spec.audio
+    }
+    pub fn class_names(&self) -> &[String] {
+        &self.spec.class_names
+    }
+    pub fn input_size(&self) -> [usize; 2] {
+        [self.spec.audio.n_bins, self.spec.audio.frames()]
+    }
+
+    /// Accept a path, encoded bytes, or borrowed/owned mono [`Audio`].
+    pub fn inference<'a>(&self, source: impl Into<AudioSource<'a>>) -> Result<Prediction> {
+        self.inference_with(source, WindowOptions::default())
+    }
+
+    pub fn inference_with<'a>(
+        &self,
+        source: impl Into<AudioSource<'a>>,
+        options: WindowOptions,
+    ) -> Result<Prediction> {
+        let mut classes = Vec::new();
+        let mut events = Vec::new();
+        let mut embeddings = Vec::new();
+        let mode = if options.embeddings || options.patch_embeddings {
+            ModelTask::Embeddings
+        } else {
+            self.task()
+        };
+        self.visit(source.into(), options, |batch, tensor| {
+            match mode {
+                ModelTask::Classify | ModelTask::Tag => {
+                    let tagging = mode == ModelTask::Tag;
+                    let limit = options
+                        .top_k
+                        .unwrap_or(if tagging { usize::MAX } else { 5 });
+                    let threshold = if tagging {
+                        self.options.confidence
+                    } else {
+                        0.0
+                    };
+                    let scores = self.scores(tensor)?;
+                    for (span, row) in batch
+                        .iter()
+                        .zip(scores.chunks_exact(self.class_names().len()))
+                    {
+                        for class_id in postprocess::ranked(row, limit, threshold) {
+                            classes.push(Classification {
+                                class_id,
+                                class_name: self.class_names()[class_id].clone(),
+                                confidence: row[class_id],
+                                start_time: span.start,
+                                end_time: span.end,
+                            });
+                        }
+                    }
+                }
+                ModelTask::Detect => {
+                    let Output::Dense(raw) = self.net.forward(tensor) else {
+                        unreachable!()
+                    };
+                    let [_, c, h, w] = raw.dims();
+                    let data = values(raw)?;
+                    for (span, map) in batch.iter().zip(data.chunks_exact(c * h * w)) {
+                        let decoded =
+                            postprocess::decode(map, [h, w], &self.spec, self.options.confidence);
+                        for mut event in decoded {
+                            event.start_time = (event.start_time + span.start).max(span.start);
+                            event.end_time = (event.end_time + span.start).min(span.end);
+                            event.high_freq = event
+                                .high_freq
+                                .min(span.nyquist)
+                                .min(self.audio_config().max_hz());
+                            if event.start_time < event.end_time && event.low_freq < event.high_freq
+                            {
+                                events.push(event);
+                            }
+                        }
+                    }
+                }
+                ModelTask::Embeddings => {
+                    let spatial = self.net.encoder.spatial(tensor);
+                    let [_, c, h, w] = spatial.dims();
+                    let patches = options
+                        .patch_embeddings
+                        .then(|| values(spatial.clone()))
+                        .transpose()?;
+                    let features = self.net.encoder.pool(spatial);
+                    let dim = features.dims()[1];
+                    let data = values(features)?;
+                    for (i, (span, row)) in batch.iter().zip(data.chunks_exact(dim)).enumerate() {
+                        let patch_embeddings = patches.as_ref().map(|all| PatchEmbeddings {
+                            shape: [c, h, w],
+                            values: all[i * c * h * w..(i + 1) * c * h * w].to_vec(),
+                        });
+                        embeddings.push(WindowEmbedding {
+                            start_time: span.start,
+                            end_time: span.end,
+                            embedding: row.to_vec(),
+                            patch_embeddings,
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        Ok(match mode {
+            ModelTask::Classify => Prediction::Classifications(classes),
+            ModelTask::Tag => Prediction::Tags(classes),
+            ModelTask::Detect => Prediction::Detections(postprocess::nms(
+                events,
+                self.options.iou,
+                self.spec.audio.window_size,
+            )),
+            ModelTask::Embeddings => {
+                let mut mean = vec![0.0; self.model_id().embedding_dim()];
+                for window in &embeddings {
+                    for (a, b) in mean.iter_mut().zip(&window.embedding) {
+                        *a += b;
+                    }
+                }
+                for x in &mut mean {
+                    *x /= embeddings.len() as f32;
+                }
+                Prediction::Embeddings(Embeddings {
+                    audio_embedding: mean,
+                    windows: embeddings,
+                })
+            }
+        })
+    }
+
+    /// Return every class score, without top-k or confidence filtering.
+    pub fn predict_scores<'a>(
+        &self,
+        source: impl Into<AudioSource<'a>>,
+        options: WindowOptions,
+    ) -> Result<Vec<WindowScores>> {
+        let mut rows = Vec::new();
+        self.visit_scores(source, options, |start_time, end_time, scores| {
+            rows.push(WindowScores {
+                start_time,
+                end_time,
+                scores: scores.to_vec(),
+            });
+            Ok(())
+        })?;
+        Ok(rows)
+    }
+
+    /// Visit each classification or tagging window in chronological order.
+    ///
+    /// The callback receives the real start and end times in seconds and a
+    /// slice of all probabilities in [`Self::class_names`] order. The slice
+    /// borrows the current batch, so long recordings need no history of
+    /// window outputs. A callback error stops inference immediately.
+    pub fn visit_scores<'a>(
+        &self,
+        source: impl Into<AudioSource<'a>>,
+        options: WindowOptions,
+        mut visit: impl FnMut(f32, f32, &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            matches!(self.task(), ModelTask::Classify | ModelTask::Tag),
+            "model has no classification head"
+        );
+        self.visit(source.into(), options, |batch, tensor| {
+            let scores = self.scores(tensor)?;
+            for (span, row) in batch
+                .iter()
+                .zip(scores.chunks_exact(self.class_names().len()))
+            {
+                visit(span.start, span.end, row)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn scores(&self, x: Tensor<4>) -> Result<Vec<f32>> {
+        let Output::Logits(logits) = self.net.forward(x) else {
+            unreachable!()
+        };
+        values(if self.task() == ModelTask::Tag {
+            sigmoid(logits)
+        } else {
+            softmax(logits, 1)
+        })
+    }
+
+    pub fn predict_embeddings<'a>(
+        &self,
+        source: impl Into<AudioSource<'a>>,
+        patch_embeddings: bool,
+    ) -> Result<Embeddings> {
+        let Prediction::Embeddings(e) = self.inference_with(
+            source,
+            WindowOptions {
+                embeddings: true,
+                patch_embeddings,
+                ..Default::default()
+            },
+        )?
+        else {
+            unreachable!()
+        };
+        Ok(e)
+    }
+
+    pub fn predict_classification(&self, audio: &Audio) -> Result<Vec<Classification>> {
+        match self.inference(audio)? {
+            Prediction::Classifications(list) | Prediction::Tags(list) => Ok(list),
+            _ => anyhow::bail!("expected a classification or tagging model"),
+        }
+    }
+
+    pub fn predict_classification_path(
+        &self,
+        path: impl AsRef<Path>,
+    ) -> Result<(Audio, Vec<Classification>)> {
+        let audio = Audio::from_file(path)?;
+        let result = self.predict_classification(&audio)?;
+        Ok((audio, result))
+    }
+
+    pub fn predict(&self, audio: &Audio) -> Result<Vec<Detection>> {
+        match self.inference(audio)? {
+            Prediction::Detections(list) => Ok(list),
+            _ => anyhow::bail!("expected an event detector"),
+        }
+    }
+
+    pub fn predict_batch(&self, recordings: &[Audio]) -> Result<Vec<Vec<Detection>>> {
+        recordings.iter().map(|a| self.predict(a)).collect()
+    }
+
+    pub fn predict_path(&self, path: impl AsRef<Path>) -> Result<(Audio, Vec<Detection>)> {
+        let audio = Audio::from_file(path)?;
+        let result = self.predict(&audio)?;
+        Ok((audio, result))
+    }
+
+    fn visit(
+        &self,
+        source: AudioSource<'_>,
+        options: WindowOptions,
+        mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
+    ) -> Result<()> {
+        ensure!(
+            options.batch > 0 && options.top_k != Some(0),
+            "batch size and top-k must be positive"
+        );
+        let cfg = self.audio_config();
+        let audio = source.decode()?;
+        let duration = audio.duration() as f32;
+        let nyquist = audio.sample_rate as f32 / 2.;
+        let audio = if audio.sample_rate == cfg.sample_rate {
+            audio
+        } else {
+            Cow::Owned(audio.resample(cfg.sample_rate)?)
+        };
+        let rate = cfg.sample_rate as f32;
+        let stride = options
+            .stride
+            .map(|s| (f64::from(s) * f64::from(cfg.sample_rate)).round() as usize)
+            .unwrap_or_else(|| cfg.stride_samples());
+        let mut windows = audio.windows(cfg.window_samples(), stride)?;
+        let [f, t] = self.input_size();
+        while windows.len() != 0 {
+            let count = windows.len().min(options.batch);
+            let mut features = Vec::new();
+            features.try_reserve_exact(
+                count
+                    .checked_mul(f * t)
+                    .context("feature batch is too large")?,
+            )?;
+            let mut spans = Vec::with_capacity(count);
+            for Window {
+                start_sample,
+                valid_samples,
+                samples,
+            } in windows.by_ref().take(count)
+            {
+                features.extend(self.frontend.extract(&samples)?);
+                let start = start_sample as f32 / rate;
+                let end = (((start_sample + valid_samples) as f32) / rate).min(duration);
+                spans.push(Span {
+                    start,
+                    end,
+                    nyquist,
+                });
+            }
+            let x = Tensor::from_data(TensorData::new(features, [count, 1, f, t]), &self.device);
+            action(&spans, x)?;
+        }
+        Ok(())
+    }
+}
+
+struct Span {
+    start: f32,
+    end: f32,
+    nyquist: f32,
+}
+
+pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
+    let values = x
+        .into_data()
+        .try_into_vec::<f32>()
+        .map_err(|e| anyhow::anyhow!("reading model output: {e:?}"))?;
+    ensure!(
+        values.iter().all(|v| v.is_finite()),
+        "non-finite model output"
+    );
+    Ok(values)
+}

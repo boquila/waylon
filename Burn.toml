@@ -1,0 +1,9 @@
+[cubecl.compilation]
+cache = true
+
+[cubecl.environment]
+path = "target"
+
+# Skip the hardware survey on first use. CubeCL still times candidate kernels.
+[cubecl.throughput]
+disable_probes = true

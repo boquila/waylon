@@ -1,6 +1,43 @@
 [package]
 name = "waylon"
-version = "0.1.0"
+version = "0.0.1"
 edition = "2024"
+description = "Native audio classification, tagging, detection and representation learning in Rust with Burn"
+repository = "https://github.com/boquila/waylon"
+license = "AGPL-3.0-only"
+keywords = ["audio", "burn", "inference", "training", "spectrogram"]
+categories = ["multimedia::audio", "science"]
+include = ["/src/**", "/tests/**", "/examples/**", "/docs/**", "/tools/**/*.py", "/tools/**/*.md", "/README.md", "/LICENSE", "/Burn.toml", "/Cargo.toml", "/Cargo.lock"]
+
+[features]
+default = ["training", "onnx"]
+training = ["burn/optim", "burn/autodiff", "dep:sha2"]
+gpu = ["burn/wgpu", "burn/webgpu", "burn/wgpu-msl", "dep:burn-wgpu"]
+onnx = []
 
 [dependencies]
+anyhow = "1"
+burn = { version = "=0.23.0-pre.4", default-features = false, features = ["flex", "std"] }
+burn-flex = "=0.23.0-pre.4"
+burn-store = { version = "=0.23.0-pre.4", default-features = false, features = ["std", "safetensors"] }
+burn-pack = { version = "=0.23.0-pre.4", default-features = false, features = ["std"] }
+clap = { version = "4", features = ["derive"] }
+csv = "1"
+hound = "3.5"
+rand = "0.9"
+rand_chacha = "0.9"
+rayon = "1.12"
+realfft = "3.5"
+rubato = "0.16.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = { version = "0.10", optional = true }
+symphonia = { version = "0.5.5", default-features = false, features = ["wav", "pcm", "flac", "mp3", "ogg", "vorbis", "isomp4", "aac", "aiff", "adpcm", "alac"] }
+tempfile = "3"
+
+[target.'cfg(all(not(target_os = "macos"), not(target_arch = "wasm32")))'.dependencies]
+burn-wgpu = { version = "=0.23.0-pre.4", optional = true, features = ["vulkan"] }
+
+[profile.dev]
+debug = "line-tables-only"

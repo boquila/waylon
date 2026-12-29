@@ -1,0 +1,323 @@
+//! Frequency-coordinate U-Net for dense onset and bandwidth prediction.
+//!
+//! The three encoder reductions are reversed by bilinear upsampling with
+//! additive skip connections. The bottleneck mixes context across time after
+//! collapsing the frequency axis. Inputs have shape `[N, 1, 128, T]`.
+
+use burn::{
+    module::{Module, Param},
+    nn::{
+        BatchNorm, BatchNormConfig, Linear, LinearConfig, PaddingConfig2d,
+        conv::{Conv2d, Conv2dConfig},
+        pool::MaxPool2dConfig,
+    },
+    tensor::{
+        Device, Tensor, TensorData,
+        activation::{relu, softmax},
+        module::interpolate,
+        ops::{CoordinateTransformMode, InterpolateMode, InterpolateOptions},
+    },
+};
+
+use crate::{AudioConfig, Detection};
+
+fn conv(input: usize, output: usize, device: &Device) -> Conv2d {
+    Conv2dConfig::new([input, output], [3, 3])
+        .with_padding(PaddingConfig2d::Same)
+        .init(device)
+}
+
+/// Append an absolute frequency coordinate to every time column.
+fn coordinates(x: Tensor<4>) -> Tensor<4> {
+    let [batch, _, bins, frames] = x.dims();
+    let row = (0..bins)
+        .map(|i| (2.0 * i as f64 / (bins - 1) as f64 - 1.0) as f32)
+        .collect();
+    let freq = Tensor::<4>::from_data(TensorData::new(row, [1, 1, bins, 1]), &x.device())
+        .expand([batch, 1, bins, frames]);
+    Tensor::cat(vec![x, freq], 1)
+}
+
+#[derive(Module, Debug)]
+struct Down {
+    conv: Conv2d,
+    norm: BatchNorm,
+}
+
+impl Down {
+    fn new(input: usize, output: usize, device: &Device) -> Self {
+        Self {
+            conv: conv(input + 1, output, device),
+            norm: BatchNormConfig::new(output).init(device),
+        }
+    }
+
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        let x = self.conv.forward(coordinates(x));
+        let pooled = MaxPool2dConfig::new([2, 2]).init().forward(x);
+        relu(self.norm.forward(pooled))
+    }
+}
+
+#[derive(Module, Debug)]
+struct Attention {
+    key: Linear,
+    query: Linear,
+    value: Linear,
+    project: Linear,
+}
+
+impl Attention {
+    fn new(device: &Device) -> Self {
+        let linear = || LinearConfig::new(256, 256).init(device);
+        Self {
+            key: linear(),
+            query: linear(),
+            value: linear(),
+            project: linear(),
+        }
+    }
+
+    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        let x = x.squeeze_dim::<3>(2).transpose();
+        let key = self.key.forward(x.clone());
+        let query = self.query.forward(x.clone());
+        let value = self.value.forward(x);
+        // The reference divides by the full attention dimension. Column j
+        // contains the weights over all keys for query j.
+        let weights = softmax(key.matmul(query.transpose()) / 256.0, 1);
+        let context = value.transpose().matmul(weights).transpose();
+        self.project.forward(context).transpose().unsqueeze_dim(2)
+    }
+}
+
+fn upsample(x: Tensor<4>, conv: &Conv2d) -> Tensor<4> {
+    let [_, _, h, w] = x.dims();
+    let doubled = interpolate(
+        x,
+        InterpolateOptions::new(InterpolateMode::Bilinear {
+            coordinate_transform: CoordinateTransformMode::HalfPixel,
+        })
+        .with_output_size([h * 2, w * 2]),
+    );
+    relu(conv.forward(coordinates(doubled)))
+}
+
+/// Three-level encoder-decoder with temporal self-attention and two dense heads.
+///
+/// The encoder normalizations after max pooling stay explicit. In exported
+/// checkpoints the other normalizations are folded into convolution weights.
+#[derive(Module, Debug)]
+pub struct Net2d {
+    down: Vec<Down>,
+    context: Conv2d,
+    vertical: Conv2d,
+    attention: Attention,
+    up: Vec<Conv2d>,
+    refine: Conv2d,
+    pub(crate) classifier: Conv2d,
+    pub(crate) size: Conv2d,
+}
+
+impl Net2d {
+    /// Create a network for the given number of foreground classes.
+    pub fn new(classes: usize, device: &Device) -> Self {
+        let mut classifier = Conv2dConfig::new([32, classes + 1], [1, 1]).init(device);
+        // Onsets occupy only a few of the 64,000 positions. Start with a
+        // total foreground prior of 1% at zero features for any class count.
+        let mut bias = vec![0.0; classes + 1];
+        bias[classes] = (99.0 * classes.max(1) as f32).ln();
+        classifier.bias = Some(Param::from_tensor(Tensor::<1>::from_data(
+            TensorData::new(bias, [classes + 1]),
+            device,
+        )));
+        Self {
+            down: [(1, 32), (32, 64), (64, 128)]
+                .into_iter()
+                .map(|(i, o)| Down::new(i, o, device))
+                .collect(),
+            context: conv(128, 256, device),
+            vertical: Conv2dConfig::new([256, 256], [16, 1]).init(device),
+            attention: Attention::new(device),
+            up: [(256, 64), (64, 32), (32, 32)]
+                .into_iter()
+                .map(|(i, o)| conv(i + 1, o, device))
+                .collect(),
+            refine: conv(32, 32, device),
+            classifier,
+            size: Conv2dConfig::new([32, 2], [1, 1]).init(device),
+        }
+    }
+
+    /// Compute `[N, 32, 128, T]` features. Pad time to a multiple of eight
+    /// before pooling and remove this padding immediately before the heads.
+    pub fn spatial(&self, x: Tensor<4>) -> Tensor<4> {
+        let [batch, _, bins, frames] = x.dims();
+        let tail = frames.next_multiple_of(8) - frames;
+        let x = if tail == 0 {
+            x
+        } else {
+            x.pad((0, tail, 0, 0), 0.0)
+        };
+        let fine = self.down[0].forward(x);
+        let mid = self.down[1].forward(fine.clone());
+        let coarse = relu(self.context.forward(self.down[2].forward(mid.clone())));
+        let attention = self
+            .attention
+            .forward(relu(self.vertical.forward(coarse.clone())));
+        let x = upsample(coarse + attention, &self.up[0]);
+        let x = upsample(x + mid, &self.up[1]);
+        let x = upsample(x + fine, &self.up[2]);
+        relu(self.refine.forward(x)).slice([0..batch, 0..32, 0..bins, 0..frames])
+    }
+
+    /// Foreground logits, background logit, duration and bandwidth in grid cells.
+    pub fn head(&self, features: Tensor<4>) -> Tensor<4> {
+        Tensor::cat(
+            vec![
+                self.classifier.forward(features.clone()),
+                self.size.forward(features),
+            ],
+            1,
+        )
+    }
+
+    /// Return the raw `[N, classes + 3, 128, T]` output.
+    pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+        self.head(self.spatial(x))
+    }
+}
+
+/// Decode one window. A peak represents the event's start and lowest frequency.
+/// The confidence is the total probability assigned to foreground classes.
+/// The caller clips detections to valid audio and merges overlapping windows.
+pub fn decode(
+    data: &[f32],
+    names: &[String],
+    config: &AudioConfig,
+    confidence: f32,
+) -> Vec<Detection> {
+    let width = config.frames();
+    let height = config.n_bins;
+    let classes = names.len();
+    let Some(plane) = width.checked_mul(height) else {
+        return Vec::new();
+    };
+    if classes == 0 || (classes + 3).checked_mul(plane) != Some(data.len()) {
+        return Vec::new();
+    }
+    let mut scores = Vec::with_capacity(plane);
+    for cell in 0..plane {
+        let logit = |c: usize| data[c * plane + cell];
+        let mut class = 0;
+        for i in 1..classes {
+            if logit(i) > logit(class) {
+                class = i;
+            }
+        }
+        let max = logit(class).max(logit(classes));
+        let foreground: f32 = (0..classes).map(|i| (logit(i) - max).exp()).sum();
+        let probability = foreground / (foreground + (logit(classes) - max).exp());
+        scores.push((probability, class));
+    }
+
+    // The local max filter is class-agnostic. Class selection occurs at each
+    // retained peak, after ranking by foreground probability.
+    let mut peaks = Vec::new();
+    for (cell, &(score, _)) in scores.iter().enumerate() {
+        if score < confidence || !score.is_finite() {
+            continue;
+        }
+        let (row, col) = (cell / width, cell % width);
+        let peak = (row.saturating_sub(4)..=(row + 4).min(height - 1)).all(|y| {
+            (col.saturating_sub(4)..=(col + 4).min(width - 1))
+                .all(|x| scores[y * width + x].0 <= score)
+        });
+        if peak {
+            peaks.push(cell);
+        }
+    }
+    peaks.sort_by(|&a, &b| scores[b].0.total_cmp(&scores[a].0));
+    let band = config.max_hz() - config.f_min;
+    peaks
+        .into_iter()
+        .take(50)
+        .map(|cell| {
+            let (confidence, class_id) = scores[cell];
+            let start_time = (cell % width) as f32 / width as f32 * config.window_size;
+            let low_freq = (cell / width) as f32 / height as f32 * band + config.f_min;
+            let duration =
+                data[(classes + 1) * plane + cell].max(0.0) / (width as f32 / config.window_size);
+            let bandwidth = data[(classes + 2) * plane + cell].max(0.0) / (height as f32 / band);
+            Detection {
+                class_id,
+                class_name: names[class_id].clone(),
+                confidence,
+                start_time,
+                end_time: start_time + duration,
+                low_freq,
+                high_freq: low_freq + bandwidth,
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peaks_sum_foreground_then_select_a_class_and_decode_an_onset() {
+        let config = AudioConfig::net2d();
+        let names = ["click".to_owned(), "chirp".to_owned()];
+        let plane = config.frames() * config.n_bins;
+        let mut data = vec![0.0; 5 * plane];
+        data[..2 * plane].fill(-20.0);
+        let peak = 64 * 500 + 250;
+        // Foreground probability 4/5. Class 1 alone has probability 3/5.
+        data[peak] = 0.0;
+        data[plane + peak] = 3.0_f32.ln();
+        data[3 * plane + peak] = 5.0;
+        data[4 * plane + peak] = 16.0;
+        // A lower peak of class 0, within four cells on both axes.
+        data[peak + 4 * 500 + 4] = 3.0_f32.ln();
+        let events = decode(&data, &names, &config, 0.7);
+        assert_eq!(events.len(), 1);
+        let event = &events[0];
+        assert_eq!(event.class_name, "chirp");
+        assert!((event.confidence - 0.8).abs() < 1e-6);
+        assert_eq!(event.start_time, 0.25);
+        assert!((event.end_time - 0.255).abs() < 1e-6);
+        assert_eq!(event.low_freq, 65_000.0);
+        assert_eq!(event.high_freq, 78_750.0);
+        assert!(decode(&data, &names, &config, 0.81).is_empty());
+        assert!(decode(&data[1..], &names, &config, 0.0).is_empty());
+    }
+
+    #[test]
+    fn zero_features_have_a_one_percent_total_foreground_prior() {
+        let device = Device::flex();
+        let model = Net2d::new(3, &device);
+        let output = model.head(Tensor::zeros([1, 32, 1, 1], &device));
+        let probabilities = softmax(output.slice([0..1, 0..4, 0..1, 0..1]), 1);
+        let data = probabilities.into_data().try_to_vec::<f32>().unwrap();
+        assert!((data[3] - 0.99).abs() < 1e-6);
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn gradients_reach_temporal_attention_through_all_three_upsamplers() {
+        let device = Device::flex().autodiff();
+        let model = Net2d::new(2, &device);
+        // Use a short odd-width input to exercise right padding and cropping.
+        let values = (0..128 * 13).map(|i| (i % 113) as f32 / 113.0).collect();
+        let input = Tensor::from_data(TensorData::new(values, [1, 1, 128, 13]), &device);
+        let scores = model.forward(input);
+        assert_eq!(scores.dims(), [1, 5, 128, 13]);
+        let grads = scores.square().mean().backward();
+        let dv = model.attention.value.weight.val().grad(&grads).unwrap();
+        let data = dv.into_data().try_to_vec::<f32>().unwrap();
+        assert!(data.iter().all(|v| v.is_finite()));
+        assert!(data.iter().any(|v| v.abs() > 0.0));
+    }
+}

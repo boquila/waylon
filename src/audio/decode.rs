@@ -1,0 +1,205 @@
+//! Decode one packet at a time. Never assume a container's duration is exact.
+
+use std::borrow::Cow;
+use std::fs::File;
+use std::io::{Cursor, ErrorKind};
+
+use anyhow::{Context, ensure};
+use symphonia::core::{
+    audio::SampleBuffer,
+    errors::Error,
+    formats::FormatOptions,
+    io::{MediaSource, MediaSourceStream},
+    probe::Hint,
+};
+
+use super::{AudioSource, Result};
+
+impl AudioSource<'_> {
+    pub(super) fn decode_chunks(
+        self,
+        mut emit: impl FnMut(&[f32], u32) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Audio(audio) => {
+                audio.validate()?;
+                emit(&audio.samples, audio.sample_rate)
+            }
+            Self::Path(path) => {
+                let file =
+                    File::open(&path).with_context(|| format!("opening {}", path.display()))?;
+                let mut hint = Hint::new();
+                if let Some(ext) = path.extension().and_then(|x| x.to_str()) {
+                    hint.with_extension(ext);
+                }
+                packets(Box::new(file), &hint, emit)
+                    .with_context(|| format!("reading {}", path.display()))
+            }
+            Self::Encoded(bytes) => {
+                let read = |source| packets(source, &Hint::new(), emit);
+                match bytes {
+                    // The decoder requires a 'static reader. Avoid cloning long
+                    // recordings, or creating a reader thread for short clips.
+                    #[cfg(not(target_arch = "wasm32"))]
+                    Cow::Borrowed(data) if data.len() > 1024 * 1024 => borrowed::read(data, read),
+                    data => read(Box::new(Cursor::new(data.into_owned()))),
+                }
+            }
+        }
+    }
+}
+
+fn packets(
+    source: Box<dyn MediaSource>,
+    hint: &Hint,
+    mut emit: impl FnMut(&[f32], u32) -> Result<()>,
+) -> Result<()> {
+    let stream = MediaSourceStream::new(source, Default::default());
+    let options = FormatOptions {
+        enable_gapless: true,
+        ..Default::default()
+    };
+    let mut format = symphonia::default::get_probe()
+        .format(hint, stream, &options, &Default::default())?
+        .format;
+    let (id, mut decoder) = format
+        .tracks()
+        .iter()
+        .find_map(|track| {
+            symphonia::default::get_codecs()
+                .make(&track.codec_params, &Default::default())
+                .ok()
+                .map(|decoder| (track.id, decoder))
+        })
+        .context("no supported audio track")?;
+    let mut rate = None;
+    let mut mono = Vec::new();
+    let mut interleaved: Option<SampleBuffer<f32>> = None;
+    loop {
+        let packet = match format.next_packet() {
+            Ok(packet) => packet,
+            Err(Error::IoError(err)) if err.kind() == ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err.into()),
+        };
+        if packet.track_id() != id {
+            continue;
+        }
+        let decoded = decoder.decode(&packet)?;
+        let spec = *decoded.spec();
+        let channels = spec.channels.count();
+        ensure!(channels > 0, "audio has no channels");
+        ensure!(spec.rate > 0, "sample rate must be positive");
+        ensure!(
+            *rate.get_or_insert(spec.rate) == spec.rate,
+            "sample rate changed during decoding"
+        );
+        if decoded.frames() == 0 {
+            continue;
+        }
+        let needed = decoded.frames() * channels;
+        if interleaved
+            .as_ref()
+            .is_none_or(|buf| buf.capacity() < needed)
+        {
+            interleaved = Some(SampleBuffer::new(decoded.frames() as u64, spec));
+        }
+        let buf = interleaved.as_mut().expect("initialized above");
+        buf.copy_interleaved_ref(decoded);
+        mono.clear();
+        mono.extend(
+            buf.samples()
+                .chunks_exact(channels)
+                .map(|frame| frame.iter().sum::<f32>() / channels as f32),
+        );
+        ensure!(
+            mono.iter().all(|v| v.is_finite()),
+            "audio contains a non-finite sample"
+        );
+        emit(&mono, spec.rate)?;
+    }
+    ensure!(!mono.is_empty(), "no audio frames decoded");
+    Ok(())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod borrowed {
+    use std::{
+        io::{self, Read, Seek, SeekFrom},
+        ops::Range,
+        sync::mpsc::{SyncSender, sync_channel},
+        thread,
+    };
+
+    use super::{MediaSource, Result};
+
+    // Keep the borrow in a scoped worker. Symphonia sees an owned, seekable
+    // reader, and only its current read-ahead block crosses the channel.
+    struct Reader {
+        requests: SyncSender<(Range<usize>, SyncSender<Vec<u8>>)>,
+        position: u64,
+        length: usize,
+    }
+
+    impl Read for Reader {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            let start = self.position.min(self.length as u64) as usize;
+            let size = out.len().min(self.length - start);
+            if size == 0 {
+                return Ok(0);
+            }
+            let (send, receive) = sync_channel(0);
+            self.requests
+                .send((start..start + size, send))
+                .map_err(io::Error::other)?;
+            let bytes = receive.recv().map_err(io::Error::other)?;
+            out[..size].copy_from_slice(&bytes);
+            self.position += size as u64;
+            Ok(size)
+        }
+    }
+
+    impl Seek for Reader {
+        fn seek(&mut self, from: SeekFrom) -> io::Result<u64> {
+            let position = match from {
+                SeekFrom::Start(n) => i128::from(n),
+                SeekFrom::Current(n) => i128::from(self.position) + i128::from(n),
+                SeekFrom::End(n) => self.length as i128 + i128::from(n),
+            };
+            self.position = position
+                .try_into()
+                .map_err(|_| io::ErrorKind::InvalidInput)?;
+            Ok(self.position)
+        }
+    }
+
+    impl MediaSource for Reader {
+        fn is_seekable(&self) -> bool {
+            true
+        }
+        fn byte_len(&self) -> Option<u64> {
+            Some(self.length as u64)
+        }
+    }
+
+    pub(super) fn read(
+        bytes: &[u8],
+        decode: impl FnOnce(Box<dyn MediaSource>) -> Result<()>,
+    ) -> Result<()> {
+        thread::scope(|scope| {
+            let (requests, blocks) = sync_channel(0);
+            let reader = Reader {
+                requests,
+                position: 0,
+                length: bytes.len(),
+            };
+            thread::Builder::new().spawn_scoped(scope, move || {
+                for (range, send) in blocks {
+                    if send.send(bytes[range].to_vec()).is_err() {
+                        break;
+                    }
+                }
+            })?;
+            decode(Box::new(reader))
+        })
+    }
+}

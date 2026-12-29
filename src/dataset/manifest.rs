@@ -1,0 +1,580 @@
+use super::{Dataset, Event, Issue, Recording};
+use crate::{ModelTask, Result, audio::is_audio_path, features::AudioConfig};
+use anyhow::{Context, bail, ensure};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap},
+    fs,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Names {
+    List(Vec<String>),
+    Map(BTreeMap<usize, String>),
+}
+
+impl Names {
+    fn ordered(self) -> Result<Vec<String>> {
+        let names = match self {
+            Self::List(names) => names,
+            Self::Map(map) => {
+                ensure!(
+                    map.keys().copied().eq(0..map.len()),
+                    "names must use contiguous class IDs starting at zero"
+                );
+                map.into_values().collect()
+            }
+        };
+        let mut seen = BTreeSet::new();
+        for name in &names {
+            validate_name(name)?;
+            ensure!(seen.insert(name), "duplicate class name {name:?}");
+        }
+        Ok(names)
+    }
+}
+
+fn validate_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty() && name == name.trim() && !name.chars().any(char::is_control),
+        "invalid class name {name:?}. Use non-empty names without surrounding whitespace or control characters"
+    );
+    Ok(())
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Sources {
+    One(PathBuf),
+    Many(Vec<PathBuf>),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Manifest {
+    #[serde(default = "classify")]
+    task: ModelTask,
+    #[serde(default)]
+    path: PathBuf,
+    train: Sources,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    val: Option<Sources>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    test: Option<Sources>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    names: Option<Names>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nc: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    audio: Option<AudioConfig>,
+}
+
+fn classify() -> ModelTask {
+    ModelTask::Classify
+}
+
+pub(super) fn write(
+    directory: &Path,
+    task: ModelTask,
+    names: &[String],
+    audio: Option<AudioConfig>,
+    csv: bool,
+) -> Result<()> {
+    let source = |name: &str| {
+        let path = if csv {
+            format!("{name}.csv")
+        } else {
+            name.to_owned()
+        };
+        directory
+            .join(&path)
+            .exists()
+            .then(|| Sources::One(path.into()))
+    };
+    let manifest = Manifest {
+        task,
+        path: ".".into(),
+        train: source("train").context("missing output training split")?,
+        val: source("val"),
+        test: source("test"),
+        names: (!names.is_empty()).then(|| Names::List(names.to_vec())),
+        nc: None,
+        audio,
+    };
+    fs::write(
+        directory.join("data.yaml"),
+        serde_yaml::to_string(&manifest)?,
+    )?;
+    Ok(())
+}
+
+fn read(path: &Path) -> Result<(PathBuf, Manifest)> {
+    let path = fs::canonicalize(path)
+        .with_context(|| format!("cannot open dataset {}", path.display()))?;
+    let path = if path.is_dir() {
+        if let Some(yaml) = ["data.yaml", "data.yml"]
+            .map(|p| path.join(p))
+            .into_iter()
+            .find(|p| p.is_file())
+        {
+            yaml
+        } else {
+            let source = |name: &str| path.join(name).is_dir().then(|| Sources::One(name.into()));
+            let organized = path.join("train").is_dir();
+            let manifest = Manifest {
+                task: classify(),
+                path: ".".into(),
+                train: Sources::One(if organized { "train" } else { "." }.into()),
+                val: source("val").filter(|_| organized),
+                test: source("test").filter(|_| organized),
+                names: None,
+                nc: None,
+                audio: None,
+            };
+            return Ok((path, manifest));
+        }
+    } else {
+        path
+    };
+    let bytes = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+    let manifest: Manifest = serde_yaml::from_slice(&bytes)
+        .with_context(|| format!("invalid dataset YAML {}", path.display()))?;
+    let root = path
+        .parent()
+        .context("missing manifest directory")?
+        .join(&manifest.path);
+    ensure!(root.is_dir(), "invalid dataset root {}", root.display());
+    Ok((root, manifest))
+}
+
+/// Keep indexing metadata out of the hot training path. Dataset writes need
+/// the same group information and directory roots used for leakage checks.
+pub(super) struct Index {
+    pub dataset: Dataset,
+    pub overlaps: Vec<Issue>,
+    pub root: PathBuf,
+    pub groups: BTreeMap<PathBuf, String>,
+    directories: Vec<PathBuf>,
+}
+
+impl Index {
+    pub fn disjoint(self) -> Result<Self> {
+        if let Some(issue) = self.overlaps.first() {
+            bail!(
+                "split leakage at {}: {}",
+                issue.path.display(),
+                issue.message
+            );
+        }
+        Ok(self)
+    }
+
+    // Writing under a scanned source would change the next dataset load.
+    // Resolve the closest existing ancestor to account for symlinks.
+    pub fn check_destination(&self, output: &Path) -> Result<()> {
+        let parent = output
+            .ancestors()
+            .find(|p| p.exists())
+            .unwrap_or(Path::new("."));
+        let parent = fs::canonicalize(parent)?;
+        for directory in &self.directories {
+            ensure!(
+                !parent.starts_with(directory),
+                "choose an output directory outside the source split {}",
+                directory.display()
+            );
+        }
+        Ok(())
+    }
+}
+
+pub(super) fn load(path: &Path) -> Result<Index> {
+    let (root, manifest) = read(path)?;
+    let task = manifest.task;
+    if let Some(audio) = &manifest.audio {
+        audio.validate()?;
+    }
+    let names = manifest.names.map(Names::ordered).transpose()?;
+    let read_split = |sources| RawSplit::read(&root, sources, task, names.as_deref());
+    let mut train = read_split(manifest.train).context("invalid train split")?;
+    ensure!(
+        !train.records.is_empty(),
+        "training split contains no supported audio"
+    );
+    let mut val = manifest
+        .val
+        .map(read_split)
+        .transpose()
+        .context("invalid val split")?
+        .unwrap_or_default();
+    let mut test = manifest
+        .test
+        .map(read_split)
+        .transpose()
+        .context("invalid test split")?
+        .unwrap_or_default();
+    let class_names = names.unwrap_or_else(|| train.classes.iter().cloned().collect());
+    if task == ModelTask::Embeddings {
+        ensure!(
+            class_names.is_empty(),
+            "omit names for unlabeled embeddings data"
+        );
+    } else {
+        ensure!(
+            !class_names.is_empty(),
+            "provide names or labeled training data"
+        );
+    }
+    if let Some(nc) = manifest.nc {
+        ensure!(
+            nc == class_names.len(),
+            "nc differs from the number of class names"
+        );
+    }
+    let ids = class_names
+        .iter()
+        .enumerate()
+        .map(|(i, n)| (n.as_str(), i))
+        .collect();
+    let overlaps = find_overlaps([("train", &train), ("val", &val), ("test", &test)]);
+    let mut directories = Vec::new();
+    let mut groups = BTreeMap::new();
+    for split in [&mut train, &mut val, &mut test] {
+        directories.append(&mut split.directories);
+        groups.append(&mut split.groups);
+    }
+    let dataset = Dataset {
+        task,
+        train: train.resolve(&ids)?,
+        val: val.resolve(&ids)?,
+        test: test.resolve(&ids)?,
+        class_names,
+        audio: manifest.audio,
+    };
+    Ok(Index {
+        dataset,
+        overlaps,
+        groups,
+        directories,
+        root: fs::canonicalize(root)?,
+    })
+}
+
+#[derive(Default)]
+struct RawSplit {
+    records: BTreeMap<PathBuf, RawRecording>,
+    classes: BTreeSet<String>,
+    groups: BTreeMap<PathBuf, String>,
+    directories: Vec<PathBuf>,
+    // Dense event CSVs commonly contain thousands of adjacent rows per file.
+    last_file: Option<(PathBuf, PathBuf)>,
+}
+
+#[derive(Default)]
+struct RawRecording {
+    labels: BTreeSet<String>,
+    events: Vec<(String, [f32; 4])>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Row {
+    #[serde(alias = "file", alias = "filename")]
+    path: PathBuf,
+    #[serde(alias = "class", alias = "class_name")]
+    label: Option<String>,
+    labels: Option<String>,
+    class_id: Option<usize>,
+    #[serde(alias = "group_id")]
+    group: Option<String>,
+    #[serde(alias = "start")]
+    start_time: Option<f32>,
+    #[serde(alias = "end")]
+    end_time: Option<f32>,
+    #[serde(alias = "low_hz")]
+    low_freq: Option<f32>,
+    #[serde(alias = "high_hz")]
+    high_freq: Option<f32>,
+}
+
+impl RawSplit {
+    fn read(
+        root: &Path,
+        sources: Sources,
+        task: ModelTask,
+        names: Option<&[String]>,
+    ) -> Result<Self> {
+        let mut split = Self::default();
+        let sources = match sources {
+            Sources::One(path) => vec![path],
+            Sources::Many(paths) => paths,
+        };
+        for source in sources {
+            let path = root.join(source);
+            if path.is_dir() {
+                ensure!(
+                    task != ModelTask::Detect,
+                    "detection needs a CSV with time-frequency annotations"
+                );
+                split.directories.push(fs::canonicalize(&path)?);
+                split.directory(&path, task, None)?;
+            } else if path
+                .extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("csv"))
+            {
+                split.csv(&path, task, names)?;
+            } else if task == ModelTask::Embeddings && is_audio_path(&path) {
+                split.add(
+                    Row {
+                        path,
+                        ..Default::default()
+                    },
+                    task,
+                    names,
+                )?;
+            } else {
+                bail!("expected a split directory or CSV at {}", path.display());
+            }
+        }
+        Ok(split)
+    }
+
+    fn directory(&mut self, dir: &Path, task: ModelTask, class: Option<&str>) -> Result<()> {
+        for entry in fs::read_dir(dir).with_context(|| format!("cannot read {}", dir.display()))? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_dir() {
+                if class.is_none() && task != ModelTask::Embeddings {
+                    let name = entry
+                        .file_name()
+                        .into_string()
+                        .map_err(|_| anyhow::anyhow!("class name must be UTF-8"))?;
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    validate_name(&name)?;
+                    self.classes.insert(name.clone());
+                    self.directory(&path, task, Some(&name))?;
+                } else {
+                    self.directory(&path, task, class)?;
+                }
+            } else if is_audio_path(&path) {
+                ensure!(
+                    class.is_some() || task == ModelTask::Embeddings,
+                    "put {} in a class directory or use a labeled CSV",
+                    path.display()
+                );
+                self.add(
+                    Row {
+                        path,
+                        label: class.map(str::to_owned),
+                        ..Default::default()
+                    },
+                    task,
+                    None,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn csv(&mut self, file: &Path, task: ModelTask, names: Option<&[String]>) -> Result<()> {
+        let mut reader = csv::ReaderBuilder::new()
+            .trim(csv::Trim::All)
+            .from_path(file)
+            .with_context(|| format!("cannot open split CSV {}", file.display()))?;
+        let headers = reader.headers()?.clone();
+        let labels = headers
+            .iter()
+            .filter(|h| matches!(*h, "label" | "class" | "class_name" | "labels" | "class_id"))
+            .count();
+        ensure!(
+            labels == usize::from(task != ModelTask::Embeddings),
+            "{} must have exactly {} label column(s) for this task",
+            file.display(),
+            usize::from(task != ModelTask::Embeddings)
+        );
+        if headers.iter().any(|h| h == "class_id") {
+            ensure!(
+                names.is_some(),
+                "{} uses class_id, which requires an explicit names table",
+                file.display()
+            );
+        }
+        if task == ModelTask::Detect {
+            for (field, alias) in [
+                ("start_time", "start"),
+                ("end_time", "end"),
+                ("low_freq", "low_hz"),
+                ("high_freq", "high_hz"),
+            ] {
+                ensure!(
+                    headers.iter().any(|h| h == field || h == alias),
+                    "missing {field} column in {}",
+                    file.display()
+                );
+            }
+        }
+        for record in reader.records() {
+            let record = record.with_context(|| format!("invalid CSV {}", file.display()))?;
+            let line = record.position().map_or(0, |p| p.line());
+            let here = || format!("{}:{line}", file.display());
+            let mut row: Row = record.deserialize(Some(&headers)).with_context(here)?;
+            row.path = file.parent().unwrap_or(Path::new(".")).join(row.path);
+            self.add(row, task, names).with_context(here)?;
+        }
+        Ok(())
+    }
+
+    fn add(&mut self, row: Row, task: ModelTask, names: Option<&[String]>) -> Result<()> {
+        let path = if let Some((source, canonical)) = &self.last_file
+            && source == &row.path
+        {
+            canonical.clone()
+        } else {
+            ensure!(
+                is_audio_path(&row.path) && row.path.is_file(),
+                "missing or unsupported audio file {}",
+                row.path.display()
+            );
+            let canonical = fs::canonicalize(&row.path)
+                .with_context(|| format!("cannot resolve {}", row.path.display()))?;
+            self.last_file = Some((row.path, canonical.clone()));
+            canonical
+        };
+        let labels = if let Some(id) = row.class_id {
+            vec![
+                names
+                    .and_then(|table| table.get(id))
+                    .with_context(|| format!("unknown class_id {id}"))?
+                    .clone(),
+            ]
+        } else if let Some(labels) = row.labels {
+            labels.split('|').map(|s| s.trim().to_owned()).collect()
+        } else {
+            row.label.into_iter().collect::<Vec<_>>()
+        };
+        for name in &labels {
+            validate_name(name)?;
+        }
+        ensure!(
+            task != ModelTask::Classify || labels.len() == 1,
+            "classification requires exactly one class per recording"
+        );
+        let bounds = [row.start_time, row.end_time, row.low_freq, row.high_freq];
+        let event = if task == ModelTask::Detect && !labels.is_empty() {
+            ensure!(labels.len() == 1, "use one row per detection event");
+            let [Some(start), Some(end), Some(low), Some(high)] = bounds else {
+                bail!("an event requires start_time,end_time,low_freq,high_freq");
+            };
+            super::check_coordinates([start, end, low, high])?;
+            Some((labels[0].clone(), [start, end, low, high]))
+        } else {
+            ensure!(
+                bounds.iter().all(Option::is_none),
+                "coordinates require a labeled detection event"
+            );
+            None
+        };
+        if let Some(group) = row.group {
+            let previous = self
+                .groups
+                .entry(path.clone())
+                .or_insert_with(|| group.clone());
+            ensure!(
+                *previous == group,
+                "conflicting groups for {}",
+                path.display()
+            );
+        }
+        if let Some(previous) = self.records.get(&path) {
+            ensure!(
+                previous.labels.is_empty() == labels.is_empty(),
+                "{} occurs as both labeled and background",
+                path.display()
+            );
+            ensure!(
+                task != ModelTask::Classify || previous.labels.contains(&labels[0]),
+                "multiple classes for {}",
+                path.display()
+            );
+        }
+        self.classes.extend(labels.iter().cloned());
+        let record = self.records.entry(path).or_default();
+        record.labels.extend(labels);
+        record.events.extend(event);
+        Ok(())
+    }
+
+    fn resolve(self, ids: &HashMap<&str, usize>) -> Result<Vec<Recording>> {
+        self.records
+            .into_iter()
+            .map(|(path, raw)| {
+                let id = |name: &str| {
+                    ids.get(name)
+                        .copied()
+                        .with_context(|| format!("unknown class {name:?} for {}", path.display()))
+                };
+                let mut labels = raw
+                    .labels
+                    .iter()
+                    .map(|name| id(name))
+                    .collect::<Result<Vec<_>>>()?;
+                labels.sort_unstable();
+                let mut events = Vec::with_capacity(raw.events.len());
+                for (name, [start_time, end_time, low_freq, high_freq]) in raw.events {
+                    events.push(Event {
+                        class_id: id(&name)?,
+                        start_time,
+                        end_time,
+                        low_freq,
+                        high_freq,
+                    });
+                }
+                events.sort_by(|a, b| {
+                    a.start_time
+                        .total_cmp(&b.start_time)
+                        .then_with(|| a.end_time.total_cmp(&b.end_time))
+                        .then_with(|| a.low_freq.total_cmp(&b.low_freq))
+                        .then_with(|| a.high_freq.total_cmp(&b.high_freq))
+                        .then_with(|| a.class_id.cmp(&b.class_id))
+                });
+                events.dedup();
+                Ok(Recording {
+                    path,
+                    labels,
+                    events,
+                })
+            })
+            .collect()
+    }
+}
+
+fn find_overlaps(splits: [(&str, &RawSplit); 3]) -> Vec<Issue> {
+    let mut files = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    let mut issues = Vec::new();
+    for (name, split) in splits {
+        for path in split.records.keys() {
+            if let Some(other) = files.insert(path, name) {
+                issues.push(Issue {
+                    path: path.clone(),
+                    message: format!("recording occurs in {other} and {name}"),
+                });
+            }
+        }
+        for (path, group) in &split.groups {
+            if let Some(other) = groups.insert(group, name)
+                && other != name
+            {
+                issues.push(Issue {
+                    path: path.clone(),
+                    message: format!("group {group:?} occurs in {other} and {name}"),
+                });
+            }
+        }
+    }
+    issues
+}

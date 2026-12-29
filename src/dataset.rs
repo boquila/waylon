@@ -1,0 +1,156 @@
+//! Audio datasets shared by training, validation and the offline `waylon data` commands.
+//!
+//! A recording belongs to one split. Its events use seconds and hertz in the
+//! original recording, independent of the model's sample rate or window size.
+
+mod demo;
+mod inspect;
+mod manifest;
+mod split;
+mod transform;
+
+pub use demo::demo;
+pub use inspect::{ClassCount, DatasetReport, Issue, SplitReport, default_workers, inspect};
+pub use split::{PartitionReport, SplitOptions, split};
+pub use transform::{TransformReport, convert};
+
+use crate::{
+    ModelTask, Result,
+    audio::{Audio, AudioInfo},
+    features::AudioConfig,
+};
+use anyhow::ensure;
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// One annotated time-frequency rectangle, with zero-based class ID.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub class_id: usize,
+    /// Inclusive start in seconds.
+    pub start_time: f32,
+    /// Exclusive end in seconds.
+    pub end_time: f32,
+    /// Lower edge in Hz.
+    pub low_freq: f32,
+    /// Upper edge in Hz.
+    pub high_freq: f32,
+}
+
+impl Event {
+    /// Validate finite, nonnegative coordinates and strictly positive area.
+    pub fn validate(&self) -> Result<()> {
+        check_coordinates([
+            self.start_time,
+            self.end_time,
+            self.low_freq,
+            self.high_freq,
+        ])
+    }
+}
+
+fn check_coordinates([start, end, low, high]: [f32; 4]) -> Result<()> {
+    ensure!(
+        0.0 <= start
+            && start < end
+            && end.is_finite()
+            && 0.0 <= low
+            && low < high
+            && high.is_finite(),
+        "expected finite coordinates with 0 <= start_time < end_time and 0 <= low_freq < high_freq"
+    );
+    Ok(())
+}
+
+/// A source file and all its labels. Empty labels are valid for negative
+/// examples in tagging and detection, and for unlabeled pretraining.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Recording {
+    /// Canonical path. Repeated CSV rows for this file form one recording.
+    pub path: PathBuf,
+    /// Sorted, distinct class IDs, including the classes of all events.
+    pub labels: Vec<usize>,
+    pub events: Vec<Event>,
+}
+
+impl Recording {
+    /// Check bounds against the decoded source **before** resampling, and
+    /// against the model's passband. No annotations are silently truncated.
+    pub fn validate_audio(&self, audio: &Audio, config: &AudioConfig) -> Result<()> {
+        self.check_bounds(audio.samples.len(), audio.sample_rate, Some(config))
+    }
+
+    /// Validate annotations against the original sample rate and duration
+    /// returned by a complete streaming decode, even after resampling.
+    pub fn validate_info(&self, info: AudioInfo, config: &AudioConfig) -> Result<()> {
+        self.check_bounds(info.source_samples, info.source_rate, Some(config))
+    }
+
+    fn check_bounds(&self, samples: usize, rate: u32, config: Option<&AudioConfig>) -> Result<()> {
+        ensure!(
+            samples > 0 && rate > 0,
+            "missing source audio for {}",
+            self.path.display()
+        );
+        let duration = (samples as f64 / f64::from(rate)) as f32;
+        let nyquist = rate as f32 * 0.5;
+        for event in &self.events {
+            event.validate()?;
+            ensure!(
+                event.end_time <= duration,
+                "{} has an event ending at {} s beyond the recording duration of {duration} s",
+                self.path.display(),
+                event.end_time
+            );
+            ensure!(
+                event.high_freq <= nyquist,
+                "{} has an event up to {} Hz above the recording's Nyquist frequency of {nyquist} Hz",
+                self.path.display(),
+                event.high_freq
+            );
+            if let Some(config) = config {
+                ensure!(
+                    event.low_freq >= config.f_min && event.high_freq <= config.max_hz(),
+                    "{} has an event at {}..{} Hz outside the configured band of {}..{} Hz",
+                    self.path.display(),
+                    event.low_freq,
+                    event.high_freq,
+                    config.f_min,
+                    config.max_hz()
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An indexed dataset. Audio is decoded on demand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Dataset {
+    pub task: ModelTask,
+    pub class_names: Vec<String>,
+    /// Present only when the manifest explicitly requests a frontend.
+    pub audio: Option<AudioConfig>,
+    pub train: Vec<Recording>,
+    pub val: Vec<Recording>,
+    pub test: Vec<Recording>,
+}
+
+impl Dataset {
+    /// Resolve a manifest or classification directory, validate labels, and
+    /// reject files or recording groups shared by different splits.
+    ///
+    /// Use [`inspect`] with `verify_audio = true` to also decode every file.
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(manifest::load(path.as_ref())?.disjoint()?.dataset)
+    }
+
+    /// Split order is always train, val, test. Empty splits are included.
+    pub fn splits(&self) -> [(&'static str, &[Recording]); 3] {
+        [
+            ("train", &self.train),
+            ("val", &self.val),
+            ("test", &self.test),
+        ]
+    }
+}

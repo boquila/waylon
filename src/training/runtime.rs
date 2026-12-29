@@ -1,0 +1,419 @@
+//! High-level train, resume, validation and checkpoint export entry points.
+
+pub use super::{
+    BackboneTuning, TrainOptions, TrainingInitialization, TrainingRequest, ValidationSummary,
+};
+use super::{
+    checkpoint::{self, Epoch, State},
+    data::Loader,
+    evaluate::evaluate,
+    loss, report, transfer,
+};
+use crate::{
+    Device, ModelSpec, ModelTask, PredictOptions, Predictor, Result, artifact,
+    dataset::Dataset,
+    models::AudioNet,
+    validation::{Split, ValidationOptions},
+};
+use anyhow::{Context, ensure};
+use burn::{
+    module::Module,
+    optim::{GradientsAccumulator, GradientsParams, ModuleOptimizer},
+};
+use std::{
+    fs,
+    path::{Component, Path, PathBuf},
+};
+
+struct Run {
+    state: State,
+    dataset: Dataset,
+    model: AudioNet,
+    optimizer: ModuleOptimizer,
+    root: PathBuf,
+}
+
+fn new_run_path(parent: &Path, name: &str, dry_run: bool) -> Result<PathBuf> {
+    ensure!(
+        matches!(
+            Path::new(name).components().collect::<Vec<_>>().as_slice(),
+            [Component::Normal(_)]
+        ),
+        "run name must be a single directory name"
+    );
+    if dry_run {
+        return Ok(parent.join(name));
+    }
+    fs::create_dir_all(parent)?;
+    for index in 1.. {
+        let path = parent.join(if index == 1 {
+            name.into()
+        } else {
+            format!("{name}{index}")
+        });
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    unreachable!()
+}
+
+fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Run> {
+    ensure!(request.data.is_none(), "resume uses the saved data path");
+    let (mut state, mut model, optimizer) = checkpoint::load(path, device, true)?;
+    let dataset = Dataset::load(&state.data)?;
+    ensure!(
+        checkpoint::fingerprint(&dataset)? == state.dataset_fingerprint,
+        "training dataset changed since this checkpoint"
+    );
+    let last_epoch = state.history.len();
+    if let Some(total) = request.resume_epochs {
+        ensure!(
+            !state.options.cosine || total == state.options.epochs,
+            "cannot change the total length of a saved cosine schedule"
+        );
+        state.options.epochs = total;
+    }
+    ensure!(
+        state.options.epochs > last_epoch,
+        "already completed {last_epoch} epochs. Supply a larger --epochs total to extend a constant-rate run"
+    );
+    let checkpoint = fs::canonicalize(path)?;
+    let parent = checkpoint.parent().context("missing checkpoint parent")?;
+    ensure!(
+        parent.file_name().is_some_and(|x| x == "checkpoints"),
+        "resume expects <run>/checkpoints/<name>"
+    );
+    let original = parent.parent().context("missing run directory")?;
+    let root = if checkpoint.file_name().is_some_and(|x| x == "last") {
+        original.to_owned()
+    } else {
+        // Continuing from a previous best must not discard later progress.
+        let root = new_run_path(&request.run_root, &request.name, request.dry_run)?;
+        let file = "validation.jsonl";
+        if !request.dry_run && original.join(file).exists() {
+            fs::copy(original.join(file), root.join(file))?;
+        }
+        root
+    };
+    transfer::tune(&mut model, state.options.train_backbone);
+    Ok(Run {
+        state,
+        model,
+        optimizer: optimizer.unwrap(),
+        dataset,
+        root,
+    })
+}
+
+fn initialize(request: &TrainingRequest, device: &Device) -> Result<Run> {
+    if let TrainingInitialization::Resume(path) = &request.initialization {
+        return restore(path, request, device);
+    }
+    let data = fs::canonicalize(request.data.as_ref().context("missing --data")?)
+        .context("locating dataset")?;
+    let dataset = Dataset::load(&data)?;
+    let mut options = request.options.clone();
+    if let Some(bg) = &mut options.background {
+        *bg = fs::canonicalize(&*bg).context("locating noise recording")?;
+    }
+    let task = if options.pretrain {
+        ModelTask::Embeddings
+    } else {
+        dataset.task
+    };
+    options.validate(task)?;
+    if options.validation_enabled && dataset.val.is_empty() {
+        eprintln!("No validation split. Selecting checkpoints by training loss.");
+        options.validation_enabled = false;
+    }
+    let names = if task == ModelTask::Embeddings {
+        Vec::new()
+    } else {
+        dataset.class_names.clone()
+    };
+    if task == ModelTask::Classify {
+        ensure!(
+            names.len() >= 2,
+            "classification requires at least two classes. Use tag for a single sound vs background"
+        );
+    }
+    ensure!(!dataset.train.is_empty(), "no training recordings");
+    let (mut spec, source) = match &request.initialization {
+        TrainingInitialization::Scratch(id) => {
+            ensure!(
+                options.train_backbone == BackboneTuning::All,
+                "freezing a backbone requires pretrained weights"
+            );
+            let mut spec = ModelSpec::new(*id, task, names);
+            if let Some(cfg) = &dataset.audio {
+                spec.audio = cfg.clone();
+            }
+            (spec, None)
+        }
+        TrainingInitialization::Pretrained(path) => {
+            let (old, net) = artifact::load(path, device)?;
+            if dataset.audio.as_ref().is_some_and(|cfg| cfg != &old.audio) {
+                eprintln!(
+                    "Using the pretrained model's audio configuration in place of the dataset settings."
+                );
+            }
+            let mut spec = ModelSpec::new(old.architecture, task, names);
+            spec.audio = old.audio.clone();
+            if spec.task == old.task && spec.class_names == old.class_names {
+                spec.prototypes = old.prototypes;
+            }
+            (spec, Some((old, net)))
+        }
+        TrainingInitialization::Resume(_) => unreachable!(),
+    };
+    if let Some(n) = options.prototypes {
+        spec.prototypes = n;
+    }
+    device.seed(options.seed);
+    let mut model = spec.init(device)?;
+    transfer::seed_classifier(&mut model, &spec, options.seed);
+    if let Some((old, net)) = source {
+        transfer::transfer(&mut model, &spec, net, &old)?;
+    }
+    transfer::tune(&mut model, options.train_backbone);
+    let optimizer = checkpoint::optimizer(&options);
+    let state = State {
+        spec,
+        data,
+        dataset_fingerprint: checkpoint::fingerprint(&dataset)?,
+        options,
+        history: vec![],
+        best_epoch: 0,
+    };
+    let root = new_run_path(&request.run_root, &request.name, request.dry_run)?;
+    Ok(Run {
+        state,
+        dataset,
+        root,
+        model,
+        optimizer,
+    })
+}
+
+/// Train on the Flex CPU backend.
+pub fn train(request: TrainingRequest) -> Result<PathBuf> {
+    train_on_device(request, Device::flex())
+}
+
+/// Train on a selected Burn inference device. Autodiff is enabled internally.
+pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathBuf> {
+    ensure!(
+        !device.is_autodiff(),
+        "pass an inference device to train_on_device"
+    );
+    let ad = device.clone().autodiff();
+    let Run {
+        mut state,
+        dataset,
+        mut model,
+        mut optimizer,
+        root,
+    } = initialize(&request, &ad)?;
+    let options = &state.options;
+    let loader = Loader::new(&dataset.train, &state.spec, options)?;
+    let task = state.spec.task;
+    eprintln!(
+        "{}  {}  {} windows  batch {}  {} parameters",
+        state.spec.architecture,
+        task,
+        loader.len(),
+        options.batch_size,
+        model.num_params()
+    );
+    if !request.dry_run {
+        report::begin(&root, &state)?;
+        if state.best_epoch > 0 && !root.join("checkpoints/best").exists() {
+            checkpoint::save(&root.join("checkpoints/best"), &state, &model, &optimizer)?;
+            if options.export_artifacts {
+                fs::create_dir_all(root.join("exports"))?;
+                artifact::save(
+                    &model.inference_snapshot(),
+                    &state.spec,
+                    &root.join("exports/best.bpk"),
+                    false,
+                )?;
+            }
+        }
+    }
+    let mut steps = state.history.last().map_or(0, |e| e.optimizer_steps);
+    for epoch in state.history.len() + 1..=options.epochs {
+        let mut order = loader.order(epoch);
+        if task == ModelTask::Embeddings && order.len() % options.batch_size == 1 {
+            order.pop();
+        }
+        let lr = rate(options, epoch);
+        ad.seed(options.seed.wrapping_add(epoch as u64));
+        let mut loss_sum = 0.;
+        let mut seen = 0;
+        for group in order.chunks(options.batch_size * options.accumulation) {
+            let mut accum = GradientsAccumulator::<AudioNet>::new();
+            for chunk in group.chunks(options.batch_size) {
+                let batch = loader.batch(chunk, epoch, &ad)?;
+                let loss = loss::loss(&model, batch, &state.spec, options.temperature)?;
+                let value = loss.clone().into_scalar::<f64>();
+                ensure!(
+                    value.is_finite(),
+                    "non-finite loss at epoch {epoch}, step {steps}"
+                );
+                loss_sum += value * chunk.len() as f64;
+                seen += chunk.len();
+                let weighted = loss * (chunk.len() as f64 / group.len() as f64);
+                let gradients = GradientsParams::from_grads(weighted.backward(), &model);
+                ensure!(
+                    !gradients.is_empty(),
+                    "training objective produced no gradients"
+                );
+                if request.dry_run {
+                    eprintln!("Dry run passed. Loss {value:.6}. No training files written.");
+                    return Ok(root);
+                }
+                accum.accumulate(&model, gradients);
+            }
+            model = optimizer.step(lr, model, accum.grads());
+            steps += 1;
+        }
+        let mean = loss_sum / seen as f64;
+        let snapshot = model.inference_snapshot();
+        let metrics = if options.validation_enabled {
+            let predictor = Predictor::from_parts(
+                state.spec.clone(),
+                snapshot.clone(),
+                PredictOptions::default(),
+                device.clone(),
+            )?;
+            Some(evaluate(
+                &predictor,
+                &dataset,
+                ValidationOptions {
+                    batch: options.batch_size,
+                    confidence: options.val_confidence,
+                    iou: options.val_iou,
+                    split: Split::Val,
+                },
+            )?)
+        } else {
+            None
+        };
+        let fitness = metrics.as_ref().map_or(-mean, ValidationSummary::fitness);
+        let improved = state.best_epoch == 0 || {
+            let best = &state.history[state.best_epoch - 1];
+            fitness > best.fitness || (fitness == best.fitness && mean < best.loss)
+        };
+        state.history.push(Epoch {
+            epoch,
+            optimizer_steps: steps,
+            learning_rate: lr,
+            loss: mean,
+            fitness,
+        });
+        if improved {
+            state.best_epoch = epoch;
+        }
+        let stop = options.patience > 0 && epoch - state.best_epoch >= options.patience;
+        let end = epoch == options.epochs || stop;
+        let save = improved || end || epoch % options.checkpoint_interval == 0;
+        let detail = metrics
+            .as_ref()
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        eprintln!(
+            "Epoch {epoch:>3}/{}  loss {mean:.5}  {detail}",
+            options.epochs
+        );
+        report::epoch(&root, &state, metrics.as_ref())?;
+        if save {
+            let checkpoints = root.join("checkpoints");
+            checkpoint::save(&checkpoints.join("last"), &state, &model, &optimizer)
+                .context("writing last checkpoint")?;
+            if improved {
+                checkpoint::save(&checkpoints.join("best"), &state, &model, &optimizer)?;
+            }
+            if options.export_artifacts {
+                let exports = root.join("exports");
+                fs::create_dir_all(&exports)?;
+                artifact::save(&snapshot, &state.spec, &exports.join("last.bpk"), true)?;
+                if improved {
+                    artifact::save(&snapshot, &state.spec, &exports.join("best.bpk"), true)?;
+                }
+            }
+        }
+        if stop {
+            break;
+        }
+    }
+    Ok(root)
+}
+
+fn rate(options: &TrainOptions, epoch: usize) -> f64 {
+    if !options.cosine || options.epochs == 1 {
+        return options.learning_rate;
+    }
+    let progress = (epoch - 1) as f64 / (options.epochs - 1) as f64;
+    let scale = 0.01 + 0.99 * 0.5 * (1. + (std::f64::consts::PI * progress).cos());
+    options.learning_rate * scale
+}
+
+/// Export an inference-only Burnpack, preserving the best model's frontend.
+pub fn export(checkpoint: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<PathBuf> {
+    let (state, model, _) = checkpoint::load(checkpoint.as_ref(), &Device::flex(), false)?;
+    artifact::save(
+        &model.inference_snapshot(),
+        &state.spec,
+        output.as_ref(),
+        false,
+    )?;
+    Ok(output.as_ref().to_owned())
+}
+
+#[derive(Clone, Debug)]
+pub enum ValidationSource {
+    Checkpoint(PathBuf),
+    Model { model: PathBuf, data: PathBuf },
+}
+
+pub fn validate(checkpoint: PathBuf) -> Result<ValidationSummary> {
+    validate_with_options(
+        ValidationSource::Checkpoint(checkpoint),
+        Device::flex(),
+        ValidationOptions::default(),
+    )
+}
+
+pub fn validate_with_options(
+    source: ValidationSource,
+    device: Device,
+    options: ValidationOptions,
+) -> Result<ValidationSummary> {
+    let (model, ds) = match source {
+        ValidationSource::Model { model, data } => (
+            Predictor::new_on_device(model, device)?,
+            Dataset::load(data)?,
+        ),
+        ValidationSource::Checkpoint(path) => {
+            let (state, net, _) = checkpoint::load(&path, &device, false)?;
+            let dataset = Dataset::load(&state.data)?;
+            ensure!(
+                checkpoint::fingerprint(&dataset)? == state.dataset_fingerprint,
+                "checkpoint dataset has changed"
+            );
+            (
+                Predictor::from_parts(
+                    state.spec,
+                    net.inference_snapshot(),
+                    PredictOptions::default(),
+                    device,
+                )?,
+                dataset,
+            )
+        }
+    };
+    evaluate(&model, &ds, options)
+}

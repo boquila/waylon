@@ -1,1 +1,10 @@
 /target
+/.waylon-local
+/runs
+*.bpk
+*.safetensors
+*.onnx
+*.pth
+*.pt
+__pycache__/
+.venv/

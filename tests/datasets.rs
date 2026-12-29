@@ -1,0 +1,541 @@
+use std::{fs, path::Path, process::Command};
+
+use tempfile::tempdir;
+use waylon::{
+    Audio, ModelTask, Result,
+    dataset::{Dataset, SplitOptions, convert, demo, inspect, split},
+};
+
+fn wav(path: &Path) -> Result<()> {
+    fs::create_dir_all(path.parent().unwrap())?;
+    let samples = (0..16000).map(|i| i as f32 / 16000.0).collect();
+    Audio::new(samples, 16000)?.write_wav(path)
+}
+
+#[test]
+fn nested_class_folders_and_explicit_ids() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().join("clips");
+    wav(&root.join("train/clicks/night/session.WAV"))?;
+    wav(&root.join("train/long sweeps/a.wav"))?;
+    wav(&root.join("val/long sweeps/b.wav"))?;
+    let inferred = Dataset::load(&root)?;
+    assert_eq!(inferred.class_names, ["clicks", "long sweeps"]);
+    assert_eq!(inferred.val[0].labels, [1]);
+    assert!(inferred.audio.is_none());
+
+    fs::write(
+        tmp.path().join("data.yaml"),
+        "path: clips\ntrain: train\nval: val\nnames: {1: clicks, 0: long sweeps}\nnc: 2\naudio: {n_bins: 32}\n",
+    )?;
+    let dataset = Dataset::load(tmp.path())?;
+    assert_eq!(dataset.class_names, ["long sweeps", "clicks"]);
+    assert_eq!(dataset.val[0].labels, [0]);
+    assert_eq!(dataset.audio.unwrap().n_bins, 32);
+    Ok(())
+}
+
+#[test]
+fn tags_are_unique_and_sources_resolve_against_their_csv() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("list/part, 1.wav"))?;
+    wav(&root.join("list/rest.wav"))?;
+    fs::write(
+        root.join("list/all.csv"),
+        "file,labels\n\"part, 1.wav\",short | long\n\"./part, 1.wav\",short\nrest.wav,\n",
+    )?;
+    fs::write(root.join("data.yaml"), "task: tag\ntrain: [list/all.csv]\n")?;
+    let dataset = Dataset::load(root)?;
+    assert_eq!(dataset.class_names, ["long", "short"]);
+    assert_eq!(dataset.train.len(), 2);
+    assert_eq!(dataset.train[0].labels, [0, 1]);
+    assert!(dataset.train[1].labels.is_empty());
+    let report = inspect(root, true, 2)?;
+    assert_eq!(report.totals.background_recordings, 1);
+    assert_eq!(report.totals.labels, 2);
+    assert_eq!(report.totals.duration_seconds, Some(2.0));
+    assert_eq!(report.sample_rates[&16000], 2);
+    Ok(())
+}
+
+#[test]
+fn detect_groups_events_and_distinguishes_labels_from_recordings() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("a.wav"))?;
+    wav(&root.join("b.wav"))?;
+    fs::write(
+        root.join("train.csv"),
+        "path,class_id,start,end,low_hz,high_hz\na.wav,0,0.5,1,0,8000\na.wav,0,0,0.2,0,2000\na.wav,0,0,0.2,0,2000\nb.wav,,,,,\n",
+    )?;
+    fs::write(
+        root.join("data.yaml"),
+        "task: detect\ntrain: train.csv\nnames: [pulse, silent]\n",
+    )?;
+    let dataset = Dataset::load(root)?;
+    assert_eq!(dataset.train[0].events.len(), 2);
+    assert_eq!(dataset.train[0].events[0].end_time, 0.2);
+    assert_eq!(dataset.train[0].labels, [0]);
+    assert!(dataset.train[1].events.is_empty());
+    let report = inspect(root, true, 1)?;
+    assert_eq!(report.invalid_audio, 0);
+    assert_eq!(report.totals.classes[0].recordings, 1);
+    assert_eq!(report.totals.classes[0].labels, 2);
+    assert_eq!(report.totals.classes[1].labels, 0);
+    Ok(())
+}
+
+#[test]
+fn train_rejects_split_leakage_and_inspection_reports_it() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("a.wav"))?;
+    wav(&root.join("b.wav"))?;
+    fs::write(
+        root.join("train.csv"),
+        "path,label,group\na.wav,pulse,station1\n",
+    )?;
+    fs::write(
+        root.join("val.csv"),
+        "path,label,group\n./a.wav,pulse,\nb.wav,pulse,station1\n",
+    )?;
+    fs::write(root.join("data.yaml"), "train: train.csv\nval: val.csv\n")?;
+    assert!(
+        Dataset::load(root)
+            .unwrap_err()
+            .to_string()
+            .contains("leakage")
+    );
+    let report = inspect(root, false, 1)?;
+    assert_eq!(report.split_leaks, 2);
+    assert!(report.totals.duration_seconds.is_none());
+    let check = Command::new(env!("CARGO_BIN_EXE_waylon"))
+        .args(["data", "--path"])
+        .arg(root)
+        .args(["inspect", "--check", "--json"])
+        .output()?;
+    assert!(!check.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&check.stdout)?;
+    assert_eq!(json["split_leaks"], 2);
+    Ok(())
+}
+
+#[test]
+fn invalid_annotations_have_actionable_context() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("a.wav"))?;
+    fs::write(
+        root.join("data.yaml"),
+        "task: detect\ntrain: rows.csv\nnames: [pulse]\n",
+    )?;
+    for row in [
+        "a.wav,pulse,0,0,10,20",
+        "a.wav,pulse,0,1,30,20",
+        "a.wav,pulse,-1,1,10,20",
+        "a.wav,pulse,0,inf,10,20",
+        "a.wav,pulse,0,1,NaN,20",
+        "a.wav,pulse,0,1,10,",
+        "a.wav,,0,1,10,20",
+        "a.wav,pulse,0,1,10,20\na.wav,,,,,",
+        "a.wav,pulse,0,1,10,20,unexpected",
+    ] {
+        fs::write(
+            root.join("rows.csv"),
+            format!("path,label,start_time,end_time,low_freq,high_freq\n{row}\n"),
+        )?;
+        let err = format!("{:#}", Dataset::load(root).unwrap_err());
+        assert!(err.contains("rows.csv"), "{row} failed without path: {err}");
+    }
+    for yaml in [
+        "names: {1: pulse}",
+        "names: [pulse, pulse]",
+        "names: [pulse]\nnc: 2",
+        "names: [other]",
+        "task: unsupported",
+        "audio: {sample_rate: 0}",
+        "audio: {unknown_key: 10}",
+    ] {
+        fs::write(root.join("data.yaml"), format!("train: rows.csv\n{yaml}\n"))?;
+        fs::write(root.join("rows.csv"), "path,label\na.wav,pulse\n")?;
+        assert!(Dataset::load(root).is_err(), "accepted {yaml}");
+    }
+    Ok(())
+}
+
+#[test]
+fn verification_reports_decode_duration_nyquist_and_model_band_errors() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    for name in ["a.wav", "b.wav", "c.wav"] {
+        wav(&root.join(name))?;
+    }
+    fs::write(root.join("d.wav"), b"broken")?;
+    fs::write(
+        root.join("train.csv"),
+        "path,label,start,end,low_hz,high_hz\na.wav,p,0,1.1,10,20\nb.wav,p,0,1,10,8100\nc.wav,p,0,1,10,5000\nd.wav,,,,,\n",
+    )?;
+    fs::write(
+        root.join("data.yaml"),
+        "task: detect\ntrain: train.csv\naudio: {f_max: 4000}\n",
+    )?;
+    assert_eq!(inspect(root, false, 1)?.invalid_audio, 0);
+    let report = inspect(root, true, 3)?;
+    assert_eq!(report.invalid_audio, 4);
+    for (issue, expected) in report
+        .issues
+        .iter()
+        .zip(["duration", "Nyquist", "band", "d.wav"])
+    {
+        assert!(issue.message.contains(expected), "{issue:?}");
+    }
+    assert_eq!(report.text(), inspect(root, true, 1)?.text());
+    Ok(())
+}
+
+#[test]
+fn every_demo_is_small_complete_and_reproducible() -> Result<()> {
+    let tmp = tempdir()?;
+    for task in [
+        ModelTask::Classify,
+        ModelTask::Tag,
+        ModelTask::Detect,
+        ModelTask::Embeddings,
+    ] {
+        let out = tmp.path().join(task.as_str());
+        let manifest = demo(&out, task)?;
+        assert!(demo(&out, task).is_err());
+        let dataset = Dataset::load(&manifest)?;
+        assert_eq!(dataset.task, task);
+        assert_eq!((dataset.train.len(), dataset.val.len()), (24, 8));
+        let config = dataset.audio.unwrap();
+        assert_eq!((config.n_bins, config.frames()), (32, 32));
+        assert!(inspect(&manifest, true, 2)?.issues.is_empty());
+        if matches!(task, ModelTask::Tag | ModelTask::Detect) {
+            assert_eq!(dataset.val[2].labels, [0, 1]);
+            assert!(dataset.val[3].labels.is_empty());
+        }
+    }
+    let second = tmp.path().join("second");
+    demo(&second, ModelTask::Classify)?;
+    let first = tmp.path().join("classify");
+    assert_eq!(
+        fs::read(first.join("train/low/000.wav"))?,
+        fs::read(second.join("train/low/000.wav"))?
+    );
+    assert_ne!(
+        fs::read(first.join("train/low/000.wav"))?,
+        fs::read(first.join("val/low/000.wav"))?
+    );
+    Ok(())
+}
+
+#[test]
+fn conversion_preserves_membership_and_bounds_and_handles_unsafe_class_names() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("a.wav"))?;
+    wav(&root.join("b.wav"))?;
+    wav(&root.join("val.wav"))?;
+    fs::write(
+        root.join("train.csv"),
+        "path,label,start,end,low_hz,high_hz\na.wav,../x,0.125,0.25,10,20\na.wav,../x,0.75,1,10,20\nb.wav,,,,,\n",
+    )?;
+    fs::write(
+        root.join("val.csv"),
+        "path,label,start,end,low_hz,high_hz\nval.wav,../x,0,1,10,20\n",
+    )?;
+    fs::write(
+        root.join("data.yaml"),
+        "task: detect\ntrain: train.csv\nval: val.csv\n",
+    )?;
+    let dest = root.join("crops");
+    let preview = convert(root, ModelTask::Classify, &dest, 0.125, true)?;
+    assert_eq!(preview.output_recordings, 3);
+    assert_eq!(preview.skipped_backgrounds, 1);
+    assert!(!dest.exists());
+    let report = convert(root, ModelTask::Classify, &dest, 0.125, false)?;
+    let crops = Dataset::load(report.manifest)?;
+    assert_eq!(crops.class_names, ["../x"]);
+    assert_eq!((crops.train.len(), crops.val.len()), (2, 1));
+    assert_eq!(Audio::from_file(&crops.train[0].path)?.samples.len(), 6000);
+    assert_eq!(Audio::from_file(&crops.train[1].path)?.samples.len(), 6000);
+    assert_eq!(Audio::from_file(&crops.val[0].path)?.samples.len(), 16000);
+    assert!(!root.join("x").exists());
+    assert!(convert(root, ModelTask::Classify, &dest, 0.0, false).is_err());
+    for to in [ModelTask::Tag, ModelTask::Embeddings] {
+        let report = convert(root, to, root.join(to.as_str()), 0.0, false)?;
+        let converted = Dataset::load(report.manifest)?;
+        assert_eq!(
+            converted.train[0].labels.len(),
+            usize::from(to == ModelTask::Tag)
+        );
+        assert!(converted.train[1].labels.is_empty());
+        assert_eq!(
+            fs::read(&converted.val[0].path)?,
+            fs::read(root.join("val.wav"))?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_transform_never_publishes_partial_data_or_writes_under_scanned_sources() -> Result<()> {
+    let tmp = tempdir()?;
+    let source = tmp.path().join("source");
+    let manifest = demo(&source, ModelTask::Classify)?;
+    let nested = source.join("train/generated");
+    assert!(convert(manifest, ModelTask::Tag, &nested, 0.0, false).is_err());
+    assert!(!nested.exists());
+    let events = tmp.path().join("events");
+    let manifest = demo(&events, ModelTask::Detect)?;
+    fs::write(events.join("val/002.wav"), "corrupt")?;
+    let dest = tmp.path().join("crops");
+    assert!(convert(manifest, ModelTask::Classify, &dest, 0.0, false).is_err());
+    assert!(!dest.exists());
+    assert_eq!(fs::read_dir(tmp.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn split_from_unsorted_class_directories_is_reproducible_and_stratified() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().join("sounds");
+    for class in ["click", "long sweep"] {
+        for i in 0..10 {
+            wav(&root.join(class).join(format!("{i}.wav")))?;
+        }
+    }
+    let options = SplitOptions {
+        val: 0.2,
+        test: 0.1,
+        seed: 42,
+        ..Default::default()
+    };
+    let output = tmp.path().join("splits");
+    let preview = split(
+        &root,
+        &output,
+        SplitOptions {
+            dry_run: true,
+            ..options
+        },
+    )?;
+    assert!(!output.exists());
+    assert_eq!((preview.train, preview.val, preview.test), (14, 4, 2));
+    split(&root, &output, options)?;
+    let dataset = Dataset::load(&output)?;
+    assert_eq!(dataset.class_names, ["click", "long sweep"]);
+    for (_, records) in dataset.splits() {
+        assert_eq!(
+            records.iter().filter(|r| r.labels == [0]).count(),
+            records.len() / 2
+        );
+        assert!(
+            records
+                .iter()
+                .all(|r| r.path.starts_with(root.canonicalize().unwrap()))
+        );
+    }
+    assert!(!output.join("train").exists());
+    let other = tmp.path().join("second");
+    split(&root, &other, options)?;
+    for file in ["train.csv", "val.csv", "test.csv"] {
+        assert_eq!(fs::read(output.join(file))?, fs::read(other.join(file))?);
+        let rows = fs::read_to_string(output.join(file))?;
+        assert!(
+            rows.lines()
+                .skip(1)
+                .all(|row| row.starts_with("../sounds/"))
+        );
+    }
+    let changed = tmp.path().join("different");
+    split(
+        &root,
+        &changed,
+        SplitOptions {
+            seed: 24,
+            ..options
+        },
+    )?;
+    assert_ne!(dataset.train, Dataset::load(changed)?.train);
+    assert!(split(&root, &output, options).is_err());
+    assert!(split(&root, root.join("nested"), options).is_err());
+    Ok(())
+}
+
+#[test]
+fn split_keeps_groups_intact_and_reuses_all_annotations() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().join("raw");
+    let mut csv = String::from("path,group,label,start,end,low_hz,high_hz\n");
+    for group in 0..6 {
+        for index in 0..2 {
+            let file = format!("{group}-{index}.wav");
+            wav(&root.join(&file))?;
+            if index == 0 {
+                csv.push_str(&format!(
+                    "{file},s{group},a,0,0.2,400,700\n{file},s{group},b,0.1,0.3,800,900\n"
+                ));
+            } else {
+                csv.push_str(&format!("{file},s{group},,,,,\n"));
+            }
+        }
+    }
+    fs::write(root.join("all.csv"), csv)?;
+    fs::write(root.join("data.yaml"), "task: detect\ntrain: all.csv\n")?;
+    let source = Dataset::load(&root)?;
+    let out = tmp.path().join("partitions");
+    split(
+        &root,
+        &out,
+        SplitOptions {
+            val: 0.2,
+            test: 0.2,
+            ..Default::default()
+        },
+    )?;
+    let partitioned = Dataset::load(&out)?;
+    for (_, records) in partitioned.splits() {
+        assert!(!records.is_empty());
+        for record in records {
+            let original = source.train.iter().find(|r| r.path == record.path).unwrap();
+            assert_eq!(record, original);
+            let group = record
+                .path
+                .file_stem()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .split('-')
+                .next()
+                .unwrap();
+            for i in 0..2 {
+                assert!(
+                    records
+                        .iter()
+                        .any(|r| r.path.ends_with(format!("{group}-{i}.wav")))
+                );
+            }
+        }
+    }
+    let report = inspect(&out, true, 2)?;
+    assert_eq!(report.totals.recordings, 12);
+    assert_eq!(report.totals.labels, 12);
+    assert_eq!(report.totals.background_recordings, 6);
+    assert!(report.issues.is_empty());
+
+    // Group information survives a second transform as well.
+    let tags = tmp.path().join("tags");
+    convert(&out, ModelTask::Tag, &tags, 0.0, false)?;
+    for name in ["train", "val", "test"] {
+        let csv = fs::read_to_string(tags.join(format!("{name}.csv")))?;
+        assert!(csv.lines().skip(1).all(|row| row.contains(",s")));
+    }
+    Ok(())
+}
+
+#[test]
+fn existing_held_out_files_stay_held_out_and_copy_mode_is_self_contained() -> Result<()> {
+    let tmp = tempdir()?;
+    let source = tmp.path().join("source");
+    let manifest = demo(&source, ModelTask::Tag)?;
+    let before = Dataset::load(&manifest)?;
+    let out = tmp.path().join("new");
+    split(&manifest, &out, SplitOptions::default())?;
+    let after = Dataset::load(&out)?;
+    assert!(before.val.iter().all(|r| after.val.contains(r)));
+    assert_eq!(
+        after.train.len() + after.val.len(),
+        before.train.len() + before.val.len()
+    );
+
+    let copied = tmp.path().join("standalone");
+    split(
+        &manifest,
+        &copied,
+        SplitOptions {
+            copy: true,
+            ..Default::default()
+        },
+    )?;
+    let checkpoint = Dataset::load(&copied)?;
+    assert_eq!(checkpoint.train.len(), after.train.len());
+    let copy_root = copied.canonicalize()?;
+    for (_, records) in checkpoint.splits() {
+        assert!(records.iter().all(|r| r.path.starts_with(&copy_root)));
+    }
+    for line in fs::read_to_string(copied.join("sources.jsonl"))?.lines() {
+        let row: serde_json::Value = serde_json::from_str(line)?;
+        let original = Path::new(row["source"].as_str().unwrap());
+        assert!(original.is_relative());
+        assert_eq!(
+            fs::read(source.join(original))?,
+            fs::read(copied.join(row["file"].as_str().unwrap()))?
+        );
+    }
+    let check = Command::new(env!("CARGO_BIN_EXE_waylon"))
+        .args(["data", "--path"])
+        .arg(&copied)
+        .args(["--verify-audio", "--workers", "2", "--check", "--json"])
+        .output()?;
+    assert!(
+        check.status.success(),
+        "{}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout)?;
+    assert_eq!(report["recordings"], 32);
+    assert_eq!(report["verified_audio"], true);
+    Ok(())
+}
+
+#[test]
+fn split_rejects_impossible_fractions_and_ambiguous_groups_before_writing() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().join("source");
+    wav(&root.join("a.wav"))?;
+    wav(&root.join("b.wav"))?;
+    fs::write(root.join("data.yaml"), "task: tag\ntrain: train.csv\n")?;
+    fs::write(
+        root.join("train.csv"),
+        "path,label,group\na.wav,alarm,x\na.wav,pulse,y\n",
+    )?;
+    assert!(Dataset::load(&root).is_err());
+    fs::write(
+        root.join("train.csv"),
+        "path,label,group\na.wav,alarm,x\nb.wav,pulse,y\n",
+    )?;
+    let output = tmp.path().join("output");
+    assert!(split(&root, &output, SplitOptions::default()).is_err());
+    fs::write(
+        root.join("train.csv"),
+        "path,label,group\na.wav,alarm,x\nb.wav,alarm,y\n",
+    )?;
+    for val in [-1.0, 0.0, 1.0, f64::NAN] {
+        assert!(
+            split(
+                &root,
+                &output,
+                SplitOptions {
+                    val,
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+    }
+    assert!(!output.exists());
+    fs::write(
+        root.join("train.csv"),
+        "path,label,group\na.wav,,x\nb.wav,,y\n",
+    )?;
+    fs::write(
+        root.join("data.yaml"),
+        "task: tag\ntrain: train.csv\nnames: [alarm]\n",
+    )?;
+    let report = split(&root, &output, SplitOptions::default())?;
+    assert_eq!((report.train, report.val), (1, 1));
+    Ok(())
+}

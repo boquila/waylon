@@ -1,0 +1,218 @@
+//! Versioned, self-describing native Burnpack artifacts.
+
+use std::{
+    collections::HashSet,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use crate::{AudioConfig, Device, ModelId, ModelTask, Result, models::AudioNet};
+use anyhow::{Context, ensure};
+use burn_pack::{Bytes, Reader};
+use burn_store::{ApplyResult, BurnpackStore, ModuleSnapshot, SafetensorsStore};
+use serde::{Deserialize, Serialize};
+
+const FORMAT: &str = "waylon-v1";
+
+/// Everything needed to turn a waveform into a prediction, except the weights.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelSpec {
+    pub architecture: ModelId,
+    pub task: ModelTask,
+    pub class_names: Vec<String>,
+    pub audio: AudioConfig,
+    /// Number of learned spatial prototypes per class. Zero uses a linear head.
+    #[serde(default)]
+    pub prototypes: usize,
+}
+
+impl ModelId {
+    /// Architecture defaults for training and packing a checkpoint.
+    pub fn audio_config(self) -> AudioConfig {
+        match self {
+            Self::Cnn6 => AudioConfig::cnn6(),
+            Self::Net2d => AudioConfig::net2d(),
+            Self::EfficientNetB0 | Self::EfficientNetB3 => AudioConfig::efficientnet_b3(),
+            _ => AudioConfig::default(),
+        }
+    }
+
+    pub fn from_burnpack(path: impl AsRef<Path>) -> Result<Self> {
+        Ok(ModelSpec::from_burnpack(path)?.architecture)
+    }
+}
+
+impl ModelSpec {
+    pub fn new(architecture: ModelId, task: ModelTask, class_names: Vec<String>) -> Self {
+        Self {
+            architecture,
+            task,
+            class_names,
+            audio: architecture.audio_config(),
+            prototypes: 0,
+        }
+    }
+
+    /// Reject mismatched class tables, tasks and spectrogram dimensions.
+    pub fn validate(&self) -> Result<()> {
+        self.audio.validate()?;
+        if self.architecture == ModelId::Net2d {
+            ensure!(
+                self.audio.compression == crate::features::Compression::PcenDenoise,
+                "net2d requires its PCEN denoising frontend. Omit audio from the manifest for the preset"
+            );
+        }
+        self.architecture
+            .check_shape(self.audio.n_bins, self.audio.frames())?;
+        let mut names = HashSet::new();
+        for name in &self.class_names {
+            ensure!(
+                !name.trim().is_empty() && names.insert(name),
+                "blank or duplicate class name {name:?}"
+            );
+        }
+        ensure!(
+            self.architecture.supports(self.task),
+            "{} does not support {}",
+            self.architecture,
+            self.task
+        );
+        ensure!(
+            self.class_names.is_empty() == (self.task == ModelTask::Embeddings),
+            "only embedding models have an empty class table"
+        );
+        Ok(())
+    }
+
+    /// Read the manifest without materializing model tensors.
+    pub fn from_burnpack(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let reader =
+            Reader::from_file_exact(path).with_context(|| format!("opening {}", path.display()))?;
+        Self::read(&reader)
+    }
+
+    fn read(reader: &Reader) -> Result<Self> {
+        let meta = reader.metadata();
+        ensure!(
+            meta.get("waylon.format").is_some_and(|s| s == FORMAT),
+            "expected a {FORMAT} Burnpack"
+        );
+        let text = meta
+            .get("waylon.spec")
+            .context("missing model specification")?;
+        let spec: Self = serde_json::from_str(text).context("invalid model specification")?;
+        spec.validate()?;
+        Ok(spec)
+    }
+
+    pub fn init(&self, device: &Device) -> Result<AudioNet> {
+        self.validate()?;
+        AudioNet::new(
+            self.architecture,
+            self.task,
+            self.class_names.len(),
+            [self.audio.n_bins, self.audio.frames()],
+            self.prototypes,
+            device,
+        )
+    }
+}
+
+pub(crate) fn check_applied(result: ApplyResult) -> Result<()> {
+    ensure!(
+        result.errors.is_empty()
+            && result.missing.is_empty()
+            && result.unused.is_empty()
+            && result.skipped.is_empty()
+            && !result.applied.is_empty(),
+        "weights do not match the requested model:\n{result}"
+    );
+    Ok(())
+}
+
+pub(crate) fn load(path: &Path, device: &Device) -> Result<(ModelSpec, AudioNet)> {
+    let spec = ModelSpec::from_burnpack(path)?;
+    let mut net = spec.init(device)?.for_inference();
+    let mut store = BurnpackStore::from_file(path).auto_extension(false);
+    check_applied(net.load_from(&mut store)?)?;
+    Ok((spec, net))
+}
+
+pub(crate) fn load_bytes(data: &[u8], device: &Device) -> Result<(ModelSpec, AudioNet)> {
+    let bytes = Bytes::from_bytes_vec(data.to_vec());
+    let reader = Reader::from_bytes(bytes.clone())?;
+    let spec = ModelSpec::read(&reader)?;
+    let mut net = spec.init(device)?.for_inference();
+    let mut store = BurnpackStore::from_bytes(Some(bytes));
+    check_applied(net.load_from(&mut store)?)?;
+    Ok((spec, net))
+}
+
+pub(crate) fn save(net: &AudioNet, spec: &ModelSpec, path: &Path, replace: bool) -> Result<()> {
+    spec.validate()?;
+    let mut store = BurnpackStore::from_file(path)
+        .auto_extension(false)
+        .overwrite(replace)
+        .metadata("waylon.format", FORMAT)
+        .metadata("waylon.spec", serde_json::to_string(spec)?);
+    net.save_into(&mut store)
+        .with_context(|| format!("saving {}", path.display()))?;
+    Ok(())
+}
+
+/// Result of a successful, strict weight import.
+#[derive(Debug, Clone, Serialize)]
+pub struct PackedWeights {
+    pub output: PathBuf,
+    pub architecture: ModelId,
+    pub task: ModelTask,
+    pub tensors: usize,
+}
+
+pub fn pack_weights(model_id: ModelId, input: impl AsRef<Path>) -> Result<PackedWeights> {
+    let input = input.as_ref();
+    pack_weights_to(
+        model_id,
+        input,
+        input.with_extension("json"),
+        model_id.artifact_filename(),
+    )
+}
+
+/// Import a tensor-only SafeTensors state and a JSON manifest. Missing *audio*
+/// settings use the architecture preset. An existing output is never replaced.
+pub fn pack_weights_to(
+    model_id: ModelId,
+    input: impl AsRef<Path>,
+    metadata: impl AsRef<Path>,
+    output: impl AsRef<Path>,
+) -> Result<PackedWeights> {
+    let metadata = metadata.as_ref();
+    let data = fs::read(metadata).with_context(|| format!("reading {}", metadata.display()))?;
+    let mut json: serde_json::Value = serde_json::from_slice(&data)?;
+    if let Some(obj) = json.as_object_mut() {
+        obj.entry("audio")
+            .or_insert(serde_json::to_value(model_id.audio_config())?);
+    }
+    let spec: ModelSpec = serde_json::from_value(json)?;
+    ensure!(
+        spec.architecture == model_id,
+        "metadata architecture {} differs from {model_id}",
+        spec.architecture
+    );
+    let mut net = spec.init(&Device::flex())?.for_inference();
+    let mut store = SafetensorsStore::from_file(input.as_ref());
+    let result = net.load_from(&mut store)?;
+    let tensors = result.applied.len();
+    check_applied(result)?;
+    let output = output.as_ref().to_owned();
+    save(&net, &spec, &output, false)?;
+    Ok(PackedWeights {
+        output,
+        architecture: model_id,
+        task: spec.task,
+        tensors,
+    })
+}
