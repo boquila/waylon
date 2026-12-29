@@ -124,7 +124,7 @@ impl AugmentConfig {
             "mixup probability must be in [0,1]"
         );
         ensure!(
-            self.mixup == 0. || matches!(task, ModelTask::Classify | ModelTask::Tag),
+            self.mixup == 0. || task.is_clip_classifier(),
             "mixup requires classification or multi-label tagging"
         );
         ensure!(

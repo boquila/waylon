@@ -110,6 +110,8 @@ pub struct Compact {
 }
 
 impl Compact {
+    pub(super) const BANDS: usize = 4;
+
     #[cfg(feature = "training")]
     pub(super) fn freeze_first(&mut self, count: usize) {
         super::tuning::freeze_first(&mut self.stages, count);
@@ -148,7 +150,7 @@ impl Compact {
     // Global frequency pooling erases absolute pitch. Retain four frequency
     // bands while integrating over arbitrary recording lengths.
     pub(super) fn pool(x: Tensor<4>) -> Tensor<2> {
-        adaptive_avg_pool2d(x, [4, 1]).flatten(1, 3)
+        adaptive_avg_pool2d(x, [Self::BANDS, 1]).flatten(1, 3)
     }
 }
 

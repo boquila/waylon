@@ -1,6 +1,6 @@
 //! Freeze complete stages so normalization and dropout follow their weights.
 
-use super::{Encoder, Variant, cnn6, efficientnet_dual, efficientnet_v2, mobilenet};
+use super::{Encoder, Family, cnn6, efficientnet_dual, efficientnet_v2, mobilenet};
 use crate::{ModelId, Result};
 use anyhow::ensure;
 use burn::module::Module;
@@ -10,17 +10,17 @@ impl ModelId {
     /// Input normalization and the stem belong to the first stage. The last stage
     /// includes any final projection and pooling. Task heads always train.
     pub fn backbone_stages(self) -> usize {
-        match self {
-            Self::AstTiny | Self::AstBase => super::ast::DEPTH,
-            Self::TinyCnn | Self::DsCnn | Self::ResNet => 3,
-            Self::Cnn6 => cnn6::BLOCKS.len(),
-            Self::MobileNetV1 => mobilenet::STAGES.len(),
-            Self::Mn04 | Self::Mn10 | Self::Fmn04 | Self::Fmn10 => super::fmn::STAGES,
-            Self::EfficientNetB0 | Self::EfficientNetB3 => Variant::B0.stages().1.len(),
-            Self::EfficientNetV2S => efficientnet_v2::FUSED.len() + efficientnet_v2::STAGES.len(),
-            Self::EfficientNetDual => efficientnet_dual::STAGES.len(),
-            Self::Net2d => 7, // Three reductions, temporal context, three expansions.
-            Self::Yolo11n | Self::Yolo11s => super::yolo11::STAGES,
+        match self.family() {
+            Family::Compact => 3,
+            Family::Ast(_) => super::ast::DEPTH,
+            Family::Cnn6 => cnn6::BLOCKS.len(),
+            Family::MobileNetV1 => mobilenet::STAGES.len(),
+            Family::MobileNetV3 => super::fmn::STAGES,
+            Family::Net2d => 7, // Three reductions, temporal context, three expansions.
+            Family::Yolo11 => super::yolo11::STAGES,
+            Family::EfficientNet(variant) => variant.stages().1.len(),
+            Family::EfficientNetV2S => efficientnet_v2::FUSED.len() + efficientnet_v2::STAGES.len(),
+            Family::EfficientNetDual => efficientnet_dual::STAGES.len(),
         }
     }
 }
@@ -49,10 +49,8 @@ impl Encoder {
         } else if let Some(model) = &mut self.mobilenet {
             model.freeze_first(count);
         } else if let Some(model) = &mut self.efficientnet {
-            let variant = if id == ModelId::EfficientNetB3 {
-                Variant::B3
-            } else {
-                Variant::B0
+            let Family::EfficientNet(variant) = id.family() else {
+                unreachable!("mismatched encoder family")
             };
             model.freeze_first(variant, count);
         } else if let Some(model) = &mut self.efficientnet_v2 {

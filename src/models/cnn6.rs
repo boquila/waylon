@@ -10,7 +10,8 @@ use burn::{
     tensor::{Device, Tensor, activation::relu},
 };
 
-pub(super) const BLOCKS: [(usize, usize); 4] = [(1, 64), (64, 128), (128, 256), (256, 512)];
+pub(super) const CHANNELS: usize = 512;
+pub(super) const BLOCKS: [(usize, usize); 4] = [(1, 64), (64, 128), (128, 256), (256, CHANNELS)];
 
 #[derive(Module, Debug)]
 pub struct Cnn6 {
@@ -37,7 +38,7 @@ impl Cnn6 {
         Self {
             mel_norm: BatchNormConfig::new(bins).init(device),
             blocks,
-            dense: LinearConfig::new(512, 512).init(device),
+            dense: LinearConfig::new(CHANNELS, CHANNELS).init(device),
             dropout: (0..BLOCKS.len())
                 .map(|_| DropoutConfig::new(0.2).init())
                 .collect(),

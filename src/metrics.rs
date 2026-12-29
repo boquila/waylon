@@ -277,7 +277,7 @@ impl Metrics {
     /// pass one true ID. Tagging accepts any set of IDs, including an empty set.
     pub fn update_scores(&mut self, truth: &[usize], scores: &[f32]) -> Result<()> {
         ensure!(
-            matches!(self.task, ModelTask::Classify | ModelTask::Tag),
+            self.task.is_clip_classifier(),
             "update_scores requires classification or tagging"
         );
         self.check_scores(scores)?;

@@ -149,22 +149,33 @@ impl MbConv {
         }
         x = silu(self.depthwise.forward(x));
 
-        let [batch, channels, freq, time] = x.dims();
-        let pooled = x
-            .clone()
-            .reshape([batch, channels, freq * time])
-            .mean_dim(2)
-            .reshape([batch, channels]);
-        let gate = sigmoid(self.excite.forward(silu(self.reduce.forward(pooled))));
         x = self
             .project
-            .forward(x * gate.reshape([batch, channels, 1, 1]));
+            .forward(squeeze_excite(x, &self.reduce, &self.excite, silu));
 
         if self.residual {
             x = stochastic_depth(x, &self.drop_path) + input;
         }
         x
     }
+}
+
+// Keep one spatial reduction, including for non-square feature grids.
+pub(super) fn squeeze_excite(
+    x: Tensor<4>,
+    reduce: &Linear,
+    excite: &Linear,
+    activate: impl FnOnce(Tensor<2>) -> Tensor<2>,
+) -> Tensor<4> {
+    let [batch, channels, bins, frames] = x.dims();
+    let pooled = x
+        .clone()
+        .reshape([batch, channels, bins * frames])
+        .mean_dim(2)
+        .reshape([batch, channels]);
+    let hidden = activate(reduce.forward(pooled));
+    let gate = sigmoid(excite.forward(hidden));
+    x * gate.reshape([batch, channels, 1, 1])
 }
 
 /// Drop an entire residual branch separately for each clip.

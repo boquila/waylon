@@ -32,10 +32,7 @@ impl SelectionMetric {
     pub(super) fn validate(self, task: ModelTask) -> Result<()> {
         let valid = match self {
             Self::Auto => true,
-            Self::F1 | Self::BestF1 => matches!(
-                task,
-                ModelTask::Tag | ModelTask::Segment | ModelTask::Detect
-            ),
+            Self::F1 | Self::BestF1 => task.supports_threshold_tuning(),
             Self::MacroF1 => task != ModelTask::Embeddings,
             Self::Map50 => task == ModelTask::Detect,
         };

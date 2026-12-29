@@ -21,7 +21,7 @@ use burn::{
 
 /// Spatial depth and dimension of the global embedding.
 pub const CHANNELS: usize = 1280;
-const HIDDEN: usize = 1024;
+pub(super) const HIDDEN: usize = 1024;
 const MIN_RATIO: f32 = 1. / 16384.;
 pub(super) const FUSED: [(usize, usize, usize); 3] = [(24, 2, 1), (48, 4, 4), (64, 4, 4)];
 pub(super) const STAGES: [(usize, usize, usize, usize); 3] =

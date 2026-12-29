@@ -19,6 +19,14 @@ use burn::{
 #[cfg(feature = "training")]
 pub(crate) const STAGES: usize = 6;
 
+pub(super) fn channels(id: ModelId) -> usize {
+    match id {
+        ModelId::Yolo11n => 256,
+        ModelId::Yolo11s => 512,
+        _ => unreachable!("YOLO11 scale"),
+    }
+}
+
 fn palette(device: &Device) -> Tensor<2> {
     let table = INFERNO.map(|pixel| pixel.map(|byte| f32::from(byte) / 255.));
     Tensor::from_data(table, device)
@@ -114,11 +122,8 @@ pub(crate) struct Yolo11 {
 
 impl Yolo11 {
     pub(crate) fn new(id: ModelId, classes: usize, device: &Device) -> Self {
-        let w = match id {
-            ModelId::Yolo11n => 16,
-            ModelId::Yolo11s => 32,
-            _ => unreachable!("YOLO11 scale"),
-        };
+        // The last backbone stage has 16 times the stem width.
+        let w = channels(id) / 16;
         let down = |input, output| conv(input, output, 3, 2, device);
         let stage = |input: usize, output: usize, divisor, c3k| {
             Box::new(C3k2::new(input * w, output * w, divisor, c3k, device))

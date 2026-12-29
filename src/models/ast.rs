@@ -57,7 +57,7 @@ impl Variant {
     }
 }
 
-fn norm(width: usize, device: &Device) -> LayerNorm {
+pub(super) fn norm(width: usize, device: &Device) -> LayerNorm {
     LayerNormConfig::new(width)
         .with_epsilon(LAYER_NORM_EPS)
         .init(device)

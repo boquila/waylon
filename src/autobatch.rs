@@ -199,7 +199,7 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
         _ => 262_144,
     };
     let mut cap = (cells / (config.n_bins * config.frames()) / views).clamp(minimum, 128);
-    if matches!(task, ModelTask::Classify | ModelTask::Tag) {
+    if task.is_clip_classifier() {
         cap = cap.min(dataset.train.len());
     }
     let mut probe = Probe {

@@ -1,131 +1,168 @@
+//! Public names are shared by the CLI, dataset manifests and saved models.
+
+use crate::models::{Family, ast};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// The prediction contract of a trained model.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum ModelTask {
-    /// One mutually exclusive class per window.
-    Classify,
-    /// Independent, potentially simultaneous labels per window.
-    Tag,
-    /// Localize sound events in time and frequency.
-    Detect,
-    /// Label time intervals, including simultaneous sounds.
-    Segment,
-    /// Learn or extract a representation for each window.
-    Embeddings,
+// Keep each spelling in one place, including irregular names such as "resnet".
+macro_rules! catalog_enum {
+    ($(#[$doc:meta])* pub enum $name:ident {
+        $($(#[$help:meta])* $variant:ident = $text:literal,)+
+    }) => {
+        $(#[$doc])*
+        #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
+        pub enum $name {
+            $(
+                $(#[$help])*
+                #[serde(rename = $text)]
+                #[value(name = $text)]
+                $variant,
+            )+
+        }
+
+        impl $name {
+            /// Stable CLI and artifact spelling.
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $text,)+ }
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(self.as_str())
+            }
+        }
+
+        impl std::str::FromStr for $name {
+            type Err = String;
+
+            fn from_str(name: &str) -> Result<Self, Self::Err> {
+                <Self as ValueEnum>::from_str(name, false)
+            }
+        }
+    };
 }
 
-impl fmt::Display for ModelTask {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ModelTask {
-    type Err = String;
-
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        <Self as ValueEnum>::from_str(name, false)
+catalog_enum! {
+    /// The prediction contract of a trained model.
+    pub enum ModelTask {
+        /// One mutually exclusive class per window.
+        Classify = "classify",
+        /// Independent, potentially simultaneous labels per window.
+        Tag = "tag",
+        /// Localize sound events in time and frequency.
+        Detect = "detect",
+        /// Label time intervals, including simultaneous sounds.
+        Segment = "segment",
+        /// Learn or extract a representation for each window.
+        Embeddings = "embeddings",
     }
 }
 
 impl ModelTask {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Classify => "classify",
-            Self::Tag => "tag",
-            Self::Detect => "detect",
-            Self::Segment => "segment",
-            Self::Embeddings => "embeddings",
-        }
+    /// One class score vector per window, for classification or tagging.
+    pub const fn is_clip_classifier(self) -> bool {
+        matches!(self, Self::Classify | Self::Tag)
+    }
+
+    /// Validation can select a confidence cutoff by F1 for this task.
+    pub const fn supports_threshold_tuning(self) -> bool {
+        matches!(self, Self::Tag | Self::Detect | Self::Segment)
     }
 }
 
-/// A reusable audio backbone. The task is selected by the dataset or the artifact.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, ValueEnum)]
-#[serde(rename_all = "kebab-case")]
-pub enum ModelId {
-    /// Three small convolutional stages for fast experiments.
-    TinyCnn,
-    /// Depthwise separable convolutions with pointwise channel mixing.
-    DsCnn,
-    /// A small residual network.
-    #[serde(rename = "resnet")]
-    #[value(name = "resnet")]
-    ResNet,
-    /// Audio Spectrogram Transformer with three attention heads per block.
-    AstTiny,
-    /// Audio Spectrogram Transformer with twelve attention heads per block.
-    AstBase,
-    /// Four 5×5 convolution blocks, temporal max + mean and a dense embedding.
-    Cnn6,
-    /// Depthwise MobileNet V1 audio encoder with global average pooling.
-    #[serde(rename = "mobilenet-v1")]
-    #[value(name = "mobilenet-v1")]
-    MobileNetV1,
-    /// EfficientAT MobileNetV3 at 0.4 width for compact audio tagging.
-    Mn04,
-    /// Full-width EfficientAT MobileNetV3 with a 1,280-unit hidden layer.
-    Mn10,
-    /// Frame-wise MobileNetV3 at 0.4 width with a 40 ms output step.
-    Fmn04,
-    /// Frame-wise MobileNetV3 at full width with a 40 ms output step.
-    Fmn10,
-    /// Coordinate convolutions, temporal self-attention and a skip decoder.
-    Net2d,
-    /// Nano three-scale detector on log-floor mel spectrograms.
-    #[serde(rename = "yolo11n")]
-    #[value(name = "yolo11n")]
-    Yolo11n,
-    /// Small three-scale detector on log-floor mel spectrograms.
-    #[serde(rename = "yolo11s")]
-    #[value(name = "yolo11s")]
-    Yolo11s,
-    /// EfficientNet-B0 with a single input channel.
-    #[serde(rename = "efficientnet-b0")]
-    #[value(name = "efficientnet-b0")]
-    EfficientNetB0,
-    /// EfficientNet-B3 with a single input channel.
-    #[serde(rename = "efficientnet-b3")]
-    #[value(name = "efficientnet-b3")]
-    EfficientNetB3,
-    /// EfficientNetV2-S with generalized mean pooling and two attention heads.
-    #[serde(rename = "efficientnet-v2-s")]
-    #[value(name = "efficientnet-v2-s")]
-    EfficientNetV2S,
-    /// Two-resolution mel input, inverted bottlenecks and a pooled 1024-D vector.
-    #[serde(rename = "efficientnet-dual")]
-    #[value(name = "efficientnet-dual")]
-    EfficientNetDual,
+catalog_enum! {
+    /// A reusable audio backbone. The task is selected by the dataset or the artifact.
+    pub enum ModelId {
+        /// Three small convolutional stages for fast experiments.
+        TinyCnn = "tiny-cnn",
+        /// Depthwise separable convolutions with pointwise channel mixing.
+        DsCnn = "ds-cnn",
+        /// A small residual network.
+        ResNet = "resnet",
+        /// Audio Spectrogram Transformer with three attention heads per block.
+        AstTiny = "ast-tiny",
+        /// Audio Spectrogram Transformer with twelve attention heads per block.
+        AstBase = "ast-base",
+        /// Four 5×5 convolution blocks, temporal max + mean and a dense embedding.
+        Cnn6 = "cnn6",
+        /// Depthwise MobileNet V1 audio encoder with global average pooling.
+        MobileNetV1 = "mobilenet-v1",
+        /// EfficientAT MobileNetV3 at 0.4 width for compact audio tagging.
+        Mn04 = "mn04",
+        /// Full-width EfficientAT MobileNetV3 with a 1,280-unit hidden layer.
+        Mn10 = "mn10",
+        /// Frame-wise MobileNetV3 at 0.4 width with a 40 ms output step.
+        Fmn04 = "fmn04",
+        /// Frame-wise MobileNetV3 at full width with a 40 ms output step.
+        Fmn10 = "fmn10",
+        /// Coordinate convolutions, temporal self-attention and a skip decoder.
+        Net2d = "net2d",
+        /// Nano three-scale detector on log-floor mel spectrograms.
+        Yolo11n = "yolo11n",
+        /// Small three-scale detector on log-floor mel spectrograms.
+        Yolo11s = "yolo11s",
+        /// EfficientNet-B0 with a single input channel.
+        EfficientNetB0 = "efficientnet-b0",
+        /// EfficientNet-B3 with a single input channel.
+        EfficientNetB3 = "efficientnet-b3",
+        /// EfficientNetV2-S with generalized mean pooling and two attention heads.
+        EfficientNetV2S = "efficientnet-v2-s",
+        /// Two-resolution mel input, inverted bottlenecks and a pooled 1024-D vector.
+        EfficientNetDual = "efficientnet-dual",
+    }
+}
+
+// A checkpoint's source and available heads are one decision.
+enum Download {
+    Unavailable,
+    Official(&'static [ModelTask]),
+    Converted(&'static [ModelTask]),
 }
 
 impl ModelId {
-    pub const fn as_str(self) -> &'static str {
+    const fn download(self) -> Download {
+        use ModelTask::{Classify, Detect, Embeddings, Segment, Tag};
         match self {
-            Self::TinyCnn => "tiny-cnn",
-            Self::DsCnn => "ds-cnn",
-            Self::ResNet => "resnet",
-            Self::AstTiny => "ast-tiny",
-            Self::AstBase => "ast-base",
-            Self::Cnn6 => "cnn6",
-            Self::MobileNetV1 => "mobilenet-v1",
-            Self::Mn04 => "mn04",
-            Self::Mn10 => "mn10",
-            Self::Fmn04 => "fmn04",
-            Self::Fmn10 => "fmn10",
-            Self::Net2d => "net2d",
-            Self::Yolo11n => "yolo11n",
-            Self::Yolo11s => "yolo11s",
-            Self::EfficientNetB0 => "efficientnet-b0",
-            Self::EfficientNetB3 => "efficientnet-b3",
-            Self::EfficientNetV2S => "efficientnet-v2-s",
-            Self::EfficientNetDual => "efficientnet-dual",
+            Self::Cnn6 => Download::Official(&[Tag]),
+            Self::Fmn04 | Self::Fmn10 => Download::Official(&[Segment, Embeddings]),
+            Self::Mn04
+            | Self::Mn10
+            | Self::MobileNetV1
+            | Self::AstBase
+            | Self::EfficientNetV2S
+            | Self::EfficientNetDual => Download::Official(&[Tag, Classify, Embeddings]),
+            Self::EfficientNetB3 => Download::Converted(&[Classify, Tag, Embeddings]),
+            Self::Net2d | Self::Yolo11s => Download::Converted(&[Detect]),
+            Self::TinyCnn
+            | Self::DsCnn
+            | Self::ResNet
+            | Self::AstTiny
+            | Self::Yolo11n
+            | Self::EfficientNetB0 => Download::Unavailable,
         }
     }
 
+    /// The authors' checkpoint and class table are available for download.
+    pub const fn has_official_weights(self) -> bool {
+        matches!(self.download(), Download::Official(_))
+    }
+
+    /// A verified download is available, directly or via a format conversion.
+    pub const fn has_pretrained_weights(self) -> bool {
+        !self.pretrained_tasks().is_empty()
+    }
+
+    /// Downloadable tasks, with the converter default first.
+    pub const fn pretrained_tasks(self) -> &'static [ModelTask] {
+        match self.download() {
+            Download::Official(tasks) | Download::Converted(tasks) => tasks,
+            Download::Unavailable => &[],
+        }
+    }
+
+    /// Default filename for a native model.
     pub fn artifact_filename(self) -> String {
         format!("{self}.bpk")
     }
@@ -134,49 +171,43 @@ impl ModelId {
         matches!(self, Self::Mn04 | Self::Mn10)
     }
 
-    pub(crate) const fn is_mobile_v3(self) -> bool {
-        self.is_efficient_at() || matches!(self, Self::Fmn04 | Self::Fmn10)
-    }
-
     pub(crate) const fn is_yolo11(self) -> bool {
-        matches!(self, Self::Yolo11n | Self::Yolo11s)
+        matches!(self.family(), Family::Yolo11)
     }
 
     /// Architectures with mixed-precision GPU inference. EfficientNet
     /// requires a prototype or multi-head classifier in the loaded model.
     pub const fn supports_fp16(self) -> bool {
         matches!(
-            self,
-            Self::AstBase | Self::EfficientNetB0 | Self::EfficientNetB3 | Self::EfficientNetV2S
+            self.family(),
+            Family::Ast(ast::Variant::Base) | Family::EfficientNet(_) | Family::EfficientNetV2S
         )
     }
 
+    /// Can this architecture train a new head for the task?
     pub const fn supports(self, task: ModelTask) -> bool {
-        match self {
-            Self::Net2d | Self::Yolo11n | Self::Yolo11s => matches!(task, ModelTask::Detect),
-            Self::TinyCnn | Self::DsCnn | Self::ResNet => true,
+        match self.family() {
+            Family::Net2d | Family::Yolo11 => matches!(task, ModelTask::Detect),
+            Family::Compact => true,
             _ => !matches!(task, ModelTask::Detect),
         }
-    }
-}
-
-impl fmt::Display for ModelId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-impl std::str::FromStr for ModelId {
-    type Err = String;
-
-    fn from_str(name: &str) -> Result<Self, Self::Err> {
-        <Self as ValueEnum>::from_str(name, false)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_heads_are_supported_by_the_architecture() {
+        for &id in ModelId::value_variants() {
+            assert!(!id.has_official_weights() || id.has_pretrained_weights());
+            for &task in id.pretrained_tasks() {
+                assert!(id.supports(task), "{id} cannot run its {task} checkpoint");
+            }
+        }
+    }
+
     #[test]
     fn cli_and_serialization_names_agree() {
         for &id in ModelId::value_variants() {

@@ -9,14 +9,14 @@
 //! reduces 128 mel bins to one, keeping a 40 ms prediction grid. Its basic
 //! checkpoints use a linear classifier at each frame without a sequence model.
 
-use super::efficientnet::ConvNorm;
+use super::efficientnet::{ConvNorm, squeeze_excite};
 use crate::ModelId;
 use burn::{
     module::Module,
     nn::{BatchNormConfig, Initializer, Linear, PaddingConfig2d, conv::Conv2dConfig},
     tensor::{
         Device, Tensor,
-        activation::{hard_swish, relu, sigmoid},
+        activation::{hard_swish, relu},
     },
 };
 
@@ -103,18 +103,6 @@ impl Excitation {
             excite: linear(hidden, width, device),
         }
     }
-
-    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let [batch, channels, bins, frames] = x.dims();
-        let pooled = x
-            .clone()
-            .reshape([batch, channels, bins * frames])
-            .mean_dim(2)
-            .reshape([batch, channels]);
-        let hidden = relu(self.reduce.forward(pooled));
-        let gate = sigmoid(self.excite.forward(hidden));
-        x * gate.reshape([batch, channels, 1, 1])
-    }
 }
 
 #[derive(Module, Debug)]
@@ -163,7 +151,7 @@ impl Block {
         }
         x = activate(self.depthwise.forward(x));
         if let Some(se) = &self.se {
-            x = se.forward(x);
+            x = squeeze_excite(x, &se.reduce, &se.excite, relu);
         }
         let x = self.project.forward(x);
         if self.residual { x + input } else { x }

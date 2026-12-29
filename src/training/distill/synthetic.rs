@@ -98,7 +98,7 @@ pub fn distill(
     crate::training::validate_learning_rate(options.learning_rate)?;
     let source = ModelSpec::from_burnpack(&teacher)?;
     ensure!(
-        matches!(source.task, ModelTask::Classify | ModelTask::Tag),
+        source.task.is_clip_classifier(),
         "distill requires a classification or tagging teacher"
     );
     let spec = ModelSpec {

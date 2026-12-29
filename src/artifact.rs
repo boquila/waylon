@@ -9,7 +9,7 @@ use std::{
 use crate::{
     AudioConfig, Device, ModelId, ModelTask, Result,
     features::{Compression, Framing},
-    models::AudioNet,
+    models::{AudioNet, Family, ast},
     validation::{Split, ValidationOptions},
 };
 use anyhow::{Context, ensure};
@@ -117,19 +117,19 @@ pub struct ModelSpec {
 impl ModelId {
     /// Architecture defaults for training and packing a checkpoint.
     pub fn audio_config(self) -> AudioConfig {
-        match self {
-            Self::AstTiny => AudioConfig::ast_tiny(),
-            Self::AstBase => AudioConfig::ast(),
-            Self::Cnn6 => AudioConfig::cnn6(),
-            Self::MobileNetV1 => AudioConfig::mobilenet_v1(),
-            Self::Mn04 | Self::Mn10 => AudioConfig::efficient_mel(),
-            Self::Fmn04 | Self::Fmn10 => AudioConfig::frame_mel(),
-            Self::Net2d => AudioConfig::net2d(),
-            Self::Yolo11n | Self::Yolo11s => AudioConfig::yolo11(),
-            Self::EfficientNetV2S => AudioConfig::efficientnet_v2_s(),
-            Self::EfficientNetDual => AudioConfig::efficientnet_dual(),
-            Self::EfficientNetB0 | Self::EfficientNetB3 => AudioConfig::efficientnet_b3(),
-            _ => AudioConfig::default(),
+        match self.family() {
+            Family::Compact => AudioConfig::default(),
+            Family::Ast(ast::Variant::Tiny) => AudioConfig::ast_tiny(),
+            Family::Ast(ast::Variant::Base) => AudioConfig::ast(),
+            Family::Cnn6 => AudioConfig::cnn6(),
+            Family::MobileNetV1 => AudioConfig::mobilenet_v1(),
+            Family::MobileNetV3 if self.is_efficient_at() => AudioConfig::efficient_mel(),
+            Family::MobileNetV3 => AudioConfig::frame_mel(),
+            Family::Net2d => AudioConfig::net2d(),
+            Family::Yolo11 => AudioConfig::yolo11(),
+            Family::EfficientNetV2S => AudioConfig::efficientnet_v2_s(),
+            Family::EfficientNetDual => AudioConfig::efficientnet_dual(),
+            Family::EfficientNet(_) => AudioConfig::efficientnet_b3(),
         }
     }
 
@@ -152,7 +152,7 @@ impl ModelId {
                 "efficient-mel"
             }
             Self::Fmn04 | Self::Fmn10 if audio.compression != Compression::FrameMel => "frame-mel",
-            Self::Yolo11n | Self::Yolo11s if audio.framing != Framing::Clip => "log-floor clip",
+            id if id.is_yolo11() && audio.framing != Framing::Clip => "log-floor clip",
             _ => return Ok(()),
         };
         anyhow::bail!("{self} requires its {required} frontend")
@@ -187,10 +187,8 @@ impl ModelSpec {
         self.audio.validate()?;
         if let Some(settings) = self.best_f1_settings {
             ensure!(
-                matches!(
-                    self.task,
-                    ModelTask::Tag | ModelTask::Detect | ModelTask::Segment
-                ) && settings.split == Split::Val
+                self.task.supports_threshold_tuning()
+                    && settings.split == Split::Val
                     && settings.stride.is_none()
                     && !settings.rolling_floor,
                 "expected validation settings at the model's training stride"
