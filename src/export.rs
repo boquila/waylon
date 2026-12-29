@@ -38,6 +38,7 @@ pub struct OnnxExportOptions {
     #[arg(long, default_value = "portable")]
     pub profile: OnnxProfile,
     /// Use FP16 for learned convolutions and matrices. Waveforms and outputs stay FP32.
+    /// Near ties can change class rankings and detection peaks.
     #[arg(long, default_value = "fp32")]
     pub precision: OnnxPrecision,
     /// Store large tensors beside the graph. Auto splits graphs above 1 GiB.
@@ -83,8 +84,8 @@ impl Default for OnnxExportOptions {
 }
 
 /// A verified export and its maximum absolute deviation per checked tensor.
-/// Detection fields compare matched peaks on the waveform and controlled
-/// dense inputs. Their coordinates use seconds and Hz, as in prediction.
+/// Detection fields compare the Rust and ONNX decoders on the same dense
+/// scores, in seconds and Hz. Precision changes in the encoder can move peaks.
 #[derive(Debug, Clone, Serialize)]
 pub struct OnnxExport {
     pub output: PathBuf,

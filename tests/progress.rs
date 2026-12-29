@@ -39,6 +39,40 @@ fn fixed_frontends_can_train_from_an_ordinary_dataset_manifest() {
 }
 
 #[test]
+fn augmentation_overrides_only_replace_the_settings_given() -> Result<()> {
+    let p = Project::demo("classify");
+    fs::write(
+        p.path().join("input.yaml"),
+        "architecture: tiny-cnn\ndata: demo\ntraining:\n  epochs: 1\n  augment:\n    shift: 0.21\n    gain_db: 10\n    mixup: 0.2\n",
+    )?;
+    let changes = p.path().join("changes.yaml");
+    fs::write(&changes, "speed: 0.1\nnoise_snr_db: null\ngain_db: 2\n")?;
+    let command = [
+        "train",
+        "--config",
+        "input.yaml",
+        "--augment",
+        "changes.yaml",
+        "--gain-db",
+        "7",
+    ];
+    p.run(&command);
+    let settings = TrainingRequest::from_config(p.path().join("runs/train/args.yaml"))?
+        .options
+        .augment;
+    assert_eq!(settings.shift, 0.21);
+    assert_eq!(settings.mixup, 0.2);
+    assert_eq!(settings.speed, 0.1);
+    assert_eq!(settings.noise_snr_db, None);
+    assert_eq!(settings.gain_db, 7.);
+    fs::write(&changes, "speeed: 0.3\n")?;
+    let result = p.invoke(&command);
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("speeed"));
+    Ok(())
+}
+
+#[test]
 fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
     let p = Project::demo("classify");
     let config = p.path().join("input.yaml");

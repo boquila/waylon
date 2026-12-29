@@ -160,6 +160,35 @@ fn model(root: &Path, task: ModelTask) -> Result<()> {
 }
 
 #[test]
+fn predict_recognizes_single_file_output_suffixes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    model(root, ModelTask::Detect)?;
+    clip(&root.join("clip.wav"))?;
+    for (name, prefix) in [
+        ("events.CSV", "path,label,start_time"),
+        ("clip.wav.selections.txt", "Selection\tView\tChannel"),
+        ("result.svg", "<svg "),
+        ("result.json", "["),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(root)
+            .args([
+                "predict", "--model", "best.bpk", "--source", "clip.wav", "-o", name, "--quiet",
+            ])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let contents = fs::read_to_string(root.join(name))?;
+        assert!(contents.starts_with(prefix), "{name}");
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_combined_csv_is_atomic_across_batches_and_skips_bad_audio_on_request() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

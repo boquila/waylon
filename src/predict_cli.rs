@@ -73,10 +73,10 @@ pub struct PredictArgs {
     /// Include spatial features and shape. Implies --embeddings.
     #[arg(long, hide_short_help = true, help_heading = "Embeddings")]
     patch_embeddings: bool,
-    /// Write a new file, or a directory of per-source files for a folder.
+    /// Save a file (.json, .csv, .selections.txt or .svg) or a directory for a folder.
     #[arg(short, long)]
     output: Option<PathBuf>,
-    /// File format for --output. Defaults to JSON. Raven requires detections.
+    /// Override the output format. Default JSON. Raven requires detections.
     #[arg(long, value_enum, requires = "output")]
     format: Option<Format>,
     /// Write one new CSV for all recordings, with one row per result.
@@ -125,7 +125,25 @@ impl Job {
 }
 
 impl PredictArgs {
-    pub fn run(self) -> Result<()> {
+    pub fn run(mut self) -> Result<()> {
+        let folder = self.source.is_dir();
+        if !folder && let Some(file) = self.output.as_ref().and_then(|p| p.file_name()) {
+            let file = file.to_ascii_lowercase();
+            let name = file.to_string_lossy();
+            if name.ends_with(".svg") {
+                ensure!(
+                    self.format.is_none() && self.plot.is_none(),
+                    "use --plot for the SVG and --output for a separate results file"
+                );
+                self.plot = self.output.take();
+            } else if self.format.is_none() {
+                if name.ends_with(".csv") {
+                    self.format = Some(Format::Csv);
+                } else if name.ends_with(RAVEN_SUFFIX) {
+                    self.format = Some(Format::Raven);
+                }
+            }
+        }
         let options = PredictOptions {
             confidence: self.confidence,
             iou: self.iou,
@@ -192,7 +210,6 @@ impl PredictArgs {
             embeddings: self.embeddings,
             patch_embeddings: self.patch_embeddings,
         };
-        let folder = self.source.is_dir();
         ensure!(
             folder || !(self.skip_errors || self.skip_existing),
             "--skip-errors and --skip-existing require a source folder"

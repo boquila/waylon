@@ -196,10 +196,19 @@ impl Settings {
             options.augment = AugmentConfig::disabled();
             options.background = None;
         } else if let Some(path) = self.augment {
-            options.augment = serde_yaml::from_slice(
-                &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
-            )
-            .with_context(|| format!("invalid augmentation settings in {}", path.display()))?;
+            let bytes =
+                std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+            // Only replace keys supplied by this file. In particular, absent
+            // noise_snr_db inherits the run's value while an explicit null disables it.
+            let mut merged = serde_yaml::to_value(&options.augment)?;
+            let update: serde_yaml::Mapping = serde_yaml::from_slice(&bytes)
+                .with_context(|| format!("invalid augmentation settings in {}", path.display()))?;
+            merged
+                .as_mapping_mut()
+                .context("expected augmentation settings")?
+                .extend(update);
+            options.augment = serde_yaml::from_value(merged)
+                .with_context(|| format!("invalid augmentation settings in {}", path.display()))?;
         }
         if let Some(prob) = self.mixup {
             options.augment.mixup = prob;

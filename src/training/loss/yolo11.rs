@@ -1,7 +1,7 @@
 //! Task-aligned assignment, complete IoU and distribution focal loss.
 //! Matches Montgomery's YOLO11 objective on a fixed three-level audio grid.
-//! https://github.com/ultralytics/ultralytics/blob/v8.4.84/ultralytics/utils/tal.py
-//! https://github.com/ultralytics/ultralytics/blob/v8.4.84/ultralytics/utils/loss.py
+//! See the [assigner](https://github.com/ultralytics/ultralytics/blob/v8.4.84/ultralytics/utils/tal.py)
+//! and [loss](https://github.com/ultralytics/ultralytics/blob/v8.4.84/ultralytics/utils/loss.py).
 
 use crate::{
     ModelSpec, Result,
