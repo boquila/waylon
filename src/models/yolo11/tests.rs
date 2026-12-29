@@ -7,7 +7,7 @@ fn inferno_uses_upper_left_high_frequency_and_clips_both_ends() {
         [[[[0.5, 0.499, -0.1], [1., 1.1, 1. / 256.]]]],
         &Device::flex(),
     );
-    let pixels = colorize(input);
+    let pixels = colorize(input, palette(&Device::flex()));
     assert_eq!(pixels.dims(), [1, 3, 2, 3]);
     let rgb = pixels.permute([0, 2, 3, 1]).into_data();
     let expected = [255, 255, 1, 128, 127, 0]

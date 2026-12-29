@@ -33,14 +33,17 @@ fn conv(input: usize, output: usize, device: &Device) -> Conv2d {
         .init(device)
 }
 
-/// Append an absolute frequency coordinate to every time column.
-fn coordinates(x: Tensor<4>) -> Tensor<4> {
-    let [batch, _, bins, frames] = x.dims();
+fn frequency_axis(bins: usize, device: &Device) -> Tensor<4> {
     let row = (0..bins)
         .map(|i| (2.0 * i as f64 / (bins - 1) as f64 - 1.0) as f32)
         .collect();
-    let freq = Tensor::<4>::from_data(TensorData::new(row, [1, 1, bins, 1]), &x.device())
-        .expand([batch, 1, bins, frames]);
+    Tensor::from_data(TensorData::new(row, [1, 1, bins, 1]), device)
+}
+
+/// Append an absolute frequency coordinate to every time column.
+fn coordinates(x: Tensor<4>, axis: &Tensor<4>) -> Tensor<4> {
+    let [batch, _, bins, frames] = x.dims();
+    let freq = axis.clone().expand([batch, 1, bins, frames]);
     Tensor::cat(vec![x, freq], 1)
 }
 
@@ -58,8 +61,8 @@ impl Down {
         }
     }
 
-    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let x = self.conv.forward(coordinates(x));
+    fn forward(&self, x: Tensor<4>, axis: &Tensor<4>) -> Tensor<4> {
+        let x = self.conv.forward(coordinates(x, axis));
         let pooled = MaxPool2dConfig::new([2, 2]).init().forward(x);
         relu(self.norm.forward(pooled))
     }
@@ -97,7 +100,7 @@ impl Attention {
     }
 }
 
-fn upsample(x: Tensor<4>, conv: &Conv2d) -> Tensor<4> {
+fn upsample(x: Tensor<4>, conv: &Conv2d, axis: &Tensor<4>) -> Tensor<4> {
     let [_, _, h, w] = x.dims();
     let doubled = interpolate(
         x,
@@ -106,7 +109,7 @@ fn upsample(x: Tensor<4>, conv: &Conv2d) -> Tensor<4> {
         })
         .with_output_size([h * 2, w * 2]),
     );
-    relu(conv.forward(coordinates(doubled)))
+    relu(conv.forward(coordinates(doubled, axis)))
 }
 
 /// Three-level encoder-decoder with temporal self-attention and two dense heads.
@@ -115,6 +118,9 @@ fn upsample(x: Tensor<4>, conv: &Conv2d) -> Tensor<4> {
 /// checkpoints the other normalizations are folded into convolution weights.
 #[derive(Module, Debug)]
 pub struct Net2d {
+    // The encoder and decoder use the same fixed frequency grids. Keep
+    // them on device across forwards and out of the learned weights.
+    axes: [Tensor<4>; 3],
     down: Vec<Down>,
     context: Conv2d,
     vertical: Conv2d,
@@ -150,6 +156,7 @@ impl Net2d {
             device,
         )));
         Self {
+            axes: [128, 64, 32].map(|bins| frequency_axis(bins, device)),
             down: [(1, 32), (32, 64), (64, 128)]
                 .into_iter()
                 .map(|(i, o)| Down::new(i, o, device))
@@ -177,15 +184,16 @@ impl Net2d {
         } else {
             x.pad((0, tail, 0, 0), 0.0)
         };
-        let fine = self.down[0].forward(x);
-        let mid = self.down[1].forward(fine.clone());
-        let coarse = relu(self.context.forward(self.down[2].forward(mid.clone())));
+        let [hi, med, lo] = &self.axes;
+        let fine = self.down[0].forward(x, hi);
+        let mid = self.down[1].forward(fine.clone(), med);
+        let coarse = relu(self.context.forward(self.down[2].forward(mid.clone(), lo)));
         let attention = self
             .attention
             .forward(relu(self.vertical.forward(coarse.clone())));
-        let x = upsample(coarse + attention, &self.up[0]);
-        let x = upsample(x + mid, &self.up[1]);
-        let x = upsample(x + fine, &self.up[2]);
+        let x = upsample(coarse + attention, &self.up[0], lo);
+        let x = upsample(x + mid, &self.up[1], med);
+        let x = upsample(x + fine, &self.up[2], hi);
         relu(self.refine.forward(x)).slice([0..batch, 0..32, 0..bins, 0..frames])
     }
 

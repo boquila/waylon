@@ -19,10 +19,13 @@ use burn::{
 #[cfg(feature = "training")]
 pub(crate) const STAGES: usize = 6;
 
-fn colorize(x: Tensor<4>) -> Tensor<4> {
-    let [n, _, h, w] = x.dims();
+fn palette(device: &Device) -> Tensor<2> {
     let table = INFERNO.map(|pixel| pixel.map(|byte| f32::from(byte) / 255.));
-    let colors = Tensor::<2>::from_data(table, &x.device());
+    Tensor::from_data(table, device)
+}
+
+fn colorize(x: Tensor<4>, colors: Tensor<2>) -> Tensor<4> {
+    let [n, _, h, w] = x.dims();
     let indices = (x.flip([2]) * 256.).floor().clamp(0., 255.).int();
     colors
         .select(0, indices.flatten(0, 3))
@@ -86,6 +89,9 @@ impl Detect {
 /// The two small variants have one repeat per C3k2 / C2PSA stage.
 #[derive(Module, Debug)]
 pub(crate) struct Yolo11 {
+    // A constant device tensor, outside checkpoint parameters. Upload once
+    // so the forward pass can be captured without any host reads or writes.
+    colors: Tensor<2>,
     model_0: ConvNorm,
     model_1: ConvNorm,
     model_2: Box<C3k2>,
@@ -118,6 +124,7 @@ impl Yolo11 {
             Box::new(C3k2::new(input * w, output * w, divisor, c3k, device))
         };
         Self {
+            colors: palette(device),
             model_0: down(3, w),
             model_1: down(w, 2 * w),
             model_2: stage(2, 4, 4, false),
@@ -143,7 +150,7 @@ impl Yolo11 {
     }
 
     fn backbone(&self, input: Tensor<4>) -> [Tensor<4>; 3] {
-        let x = silu(self.model_0.forward(colorize(input)));
+        let x = silu(self.model_0.forward(colorize(input, self.colors.clone())));
         let x = self.model_2.forward(silu(self.model_1.forward(x)));
         let p3 = self.model_4.forward(silu(self.model_3.forward(x)));
         let p4 = self.model_6.forward(silu(self.model_5.forward(p3.clone())));
