@@ -1,4 +1,4 @@
-use super::{Counts, Metrics, Score};
+use super::{Counts, Metrics};
 use crate::{ModelTask, Result, Segment, WindowScores, dataset::Interval};
 use anyhow::ensure;
 
@@ -22,7 +22,9 @@ impl Metrics {
     }
 
     pub(crate) fn skip_segment_sweep(&mut self) {
-        self.segment_grid = None;
+        if let Some(grid) = &mut self.segment_grid {
+            grid.trials.retain(|t| t.cutoff == self.confidence);
+        }
     }
 
     /// Score one recording with segments decoded at the configured confidence
@@ -55,61 +57,133 @@ impl Metrics {
             last_end = frame.end_time;
         }
 
-        let mut groups = vec![(Vec::new(), Vec::new()); self.classes.len()];
-        for &event in truth {
-            event.validate()?;
-            ensure!(event.class_id < groups.len(), "unknown reference class ID");
-            groups[event.class_id].0.push(event);
-        }
+        let mut recording = self.segment_recording(truth)?;
+        // Validate every event before modifying the split-level accumulator.
+        let mut supplied: Vec<Matcher> = (0..self.classes.len())
+            .map(|_| Matcher::default())
+            .collect();
         for prediction in predictions {
             let event = prediction.interval();
             event.validate()?;
-            ensure!(event.class_id < groups.len(), "unknown segment class ID");
+            ensure!(event.class_id < supplied.len(), "unknown segment class ID");
             ensure!(
                 (0.0..=1.0).contains(&prediction.confidence),
                 "invalid segment confidence"
             );
             if prediction.confidence >= self.confidence {
-                groups[event.class_id].1.push(event);
+                supplied[event.class_id].add(&recording.tracks[event.class_id].targets, event);
             }
         }
+        for frame in frames {
+            recording.push(self, frame.start_time, frame.end_time, &frame.scores)?;
+        }
+        recording.finish_with(self, Some(&supplied))
+    }
 
-        for (id, (mut targets, mut estimates)) in groups.into_iter().enumerate() {
-            let by_onset = |a: &Interval, b: &Interval| a.start_time.total_cmp(&b.start_time);
-            targets.sort_unstable_by(by_onset);
-            estimates.sort_unstable_by(by_onset);
-            let class = &mut self.classes[id];
-            class.counts.positives += targets.len();
-            class.counts.predicted += estimates.len();
-            class.counts.correct += matches(&targets, &estimates);
+    pub(crate) fn skip_frame_ap(&mut self) {
+        self.frame_ap = None;
+    }
 
-            // The first unexpired reference starts earliest, even when
-            // same-class events overlap or nest. Frame intervals are half-open.
-            let mut active = targets.as_slice();
-            class.scores.reserve(frames.len());
-            for frame in frames {
-                if let Some(grid) = &mut self.segment_grid {
-                    grid.push(id, frame);
-                }
-                while active
-                    .first()
-                    .is_some_and(|t| t.end_time <= frame.start_time)
+    pub(crate) fn segment_recording(&self, truth: &[Interval]) -> Result<SegmentRecording> {
+        let template = self.segment_grid.as_ref().expect("segment evaluator");
+        let mut tracks: Vec<_> = (0..self.classes.len())
+            .map(|_| Track {
+                targets: Vec::new(),
+                first: 0,
+                grid: Grid {
+                    trials: template
+                        .trials
+                        .iter()
+                        .map(|trial| Trial {
+                            cutoff: trial.cutoff,
+                            low: trial.low,
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        for &event in truth {
+            event.validate()?;
+            ensure!(event.class_id < tracks.len(), "unknown reference class ID");
+            tracks[event.class_id].targets.push(event);
+        }
+        for track in &mut tracks {
+            track
+                .targets
+                .sort_unstable_by(|a, b| a.start_time.total_cmp(&b.start_time));
+        }
+        Ok(SegmentRecording { tracks, end: 0. })
+    }
+}
+
+struct Track {
+    targets: Vec<Interval>,
+    first: usize,
+    grid: Grid,
+}
+
+pub(crate) struct SegmentRecording {
+    tracks: Vec<Track>,
+    end: f32,
+}
+
+impl SegmentRecording {
+    pub(crate) fn push(
+        &mut self,
+        metrics: &mut Metrics,
+        start: f32,
+        end: f32,
+        scores: &[f32],
+    ) -> Result<()> {
+        ensure!(
+            self.end <= start && start < end && end.is_finite(),
+            "invalid frame bounds"
+        );
+        metrics.check_scores(scores)?;
+        self.end = end;
+        for (id, (track, &score)) in self.tracks.iter_mut().zip(scores).enumerate() {
+            track.grid.push(&track.targets, start, end, score);
+            if let Some(ap) = &mut metrics.frame_ap {
+                // Earliest unexpired reference, including nested events.
+                while track
+                    .targets
+                    .get(track.first)
+                    .is_some_and(|t| t.end_time <= start)
                 {
-                    active = &active[1..];
+                    track.first += 1;
                 }
-                let hit = active
-                    .first()
-                    .is_some_and(|t| t.start_time < frame.end_time);
-                class.scores.push(Score {
-                    confidence: frame.scores[id],
-                    hits: u16::from(hit),
-                });
-            }
-            if let Some(grid) = &mut self.segment_grid {
-                grid.finish_class(id, &targets);
+                let hit = track
+                    .targets
+                    .get(track.first)
+                    .is_some_and(|t| t.start_time < end);
+                ap.push(id, score, hit)?;
             }
         }
-        self.recordings += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self, metrics: &mut Metrics) -> Result<()> {
+        self.finish_with(metrics, None)
+    }
+
+    fn finish_with(self, metrics: &mut Metrics, supplied: Option<&[Matcher]>) -> Result<()> {
+        ensure!(self.end > 0., "expected at least one frame");
+        let grid = metrics.segment_grid.as_mut().expect("segment evaluator");
+        for (id, mut track) in self.tracks.into_iter().enumerate() {
+            track.grid.close(&track.targets, 0);
+            for (trial, total) in track.grid.trials.iter().zip(&mut grid.trials) {
+                trial
+                    .matcher
+                    .accumulate(track.targets.len(), &mut total.counts);
+                if trial.cutoff == metrics.confidence {
+                    let fixed = supplied.map_or(&trial.matcher, |events| &events[id]);
+                    fixed.accumulate(track.targets.len(), &mut metrics.classes[id].counts);
+                }
+            }
+        }
+        metrics.recordings += 1;
         Ok(())
     }
 }
@@ -132,8 +206,7 @@ struct Trial {
     low: f32,
     counts: Counts,
     start: f32,
-    // Scratch space for a single class in a single recording.
-    events: Vec<Interval>,
+    matcher: Matcher,
 }
 
 impl Grid {
@@ -155,50 +228,42 @@ impl Grid {
         }
     }
 
-    fn push(&mut self, id: usize, frame: &WindowScores) {
-        let score = frame.scores[id];
+    fn push(&mut self, targets: &[Interval], start: f32, end: f32, score: f32) {
         if self.active == 0 && score < self.trials[0].low {
             return;
         }
-        if frame.start_time != self.end {
-            self.close(id, 0);
+        if start != self.end {
+            self.close(targets, 0);
         }
         let next = self.trials.partition_point(|trial| trial.low <= score);
         if next < self.active {
-            self.close(id, next);
+            self.close(targets, next);
         } else {
             for trial in &mut self.trials[self.active..next] {
-                trial.start = frame.start_time;
+                trial.start = start;
             }
             self.active = next;
         }
         // A peak can arrive after several low frames. Keep the original onset.
         let pending = &self.trials[self.qualified..next];
         self.qualified += pending.partition_point(|trial| trial.cutoff <= score);
-        self.end = frame.end_time;
+        self.end = end;
     }
 
-    fn close(&mut self, id: usize, keep: usize) {
+    fn close(&mut self, targets: &[Interval], keep: usize) {
         let retained = keep.min(self.qualified);
         for trial in &mut self.trials[retained..self.qualified] {
-            trial.events.push(Interval {
-                class_id: id,
-                start_time: trial.start,
-                end_time: self.end,
-            });
+            trial.matcher.add(
+                targets,
+                Interval {
+                    class_id: 0,
+                    start_time: trial.start,
+                    end_time: self.end,
+                },
+            );
         }
         self.qualified = retained;
         self.active = keep;
-    }
-
-    fn finish_class(&mut self, id: usize, targets: &[Interval]) {
-        self.close(id, 0);
-        for trial in &mut self.trials {
-            trial.counts.positives += targets.len();
-            trial.counts.predicted += trial.events.len();
-            trial.counts.correct += matches(targets, &trial.events);
-            trial.events.clear();
-        }
     }
 
     pub(super) fn best(self) -> Option<(f64, f32)> {
@@ -215,59 +280,77 @@ impl Grid {
 // https://dcase.community/challenge2023/task-sound-event-detection-with-weak-labels-and-synthetic-soundscapes
 const COLLAR: f32 = 0.2;
 
-/// Maximum bipartite matching without a recording-length adjacency matrix.
-/// Find an augmenting path for each reference, revisiting earlier assignments
-/// when needed. Both lists are sorted by onset.
-fn matches(targets: &[Interval], estimates: &[Interval]) -> usize {
-    if targets.is_empty() || estimates.is_empty() {
-        return 0;
+// Grow a maximum matching as estimates arrive. Only matched estimates
+// can participate in a later augmenting path. Storage depends on the
+// number of references, even if a noisy threshold fires on every other frame.
+#[derive(Default)]
+struct Matcher {
+    predicted: usize,
+    correct: usize,
+    slots: Vec<Slot>,
+    queue: Vec<(Interval, Option<usize>)>,
+}
+
+#[derive(Default)]
+struct Slot {
+    owner: Option<Interval>,
+    seen: usize,
+    parent: usize,
+}
+
+impl Matcher {
+    fn accumulate(&self, positives: usize, counts: &mut Counts) {
+        counts.positives += positives;
+        counts.predicted += self.predicted;
+        counts.correct += self.correct;
     }
-    let mut owner = vec![None; estimates.len()];
-    let mut seen = vec![usize::MAX; estimates.len()];
-    let mut previous = vec![None; targets.len()];
-    let mut queue = Vec::new();
-    let mut count = 0;
-    for root in 0..targets.len() {
-        if count == estimates.len() {
-            break;
+
+    fn add(&mut self, targets: &[Interval], estimate: Interval) {
+        self.predicted += 1;
+        if self.correct == targets.len() {
+            return;
         }
-        queue.clear();
-        queue.push(root);
+        self.queue.clear();
+        self.queue.push((estimate, None));
         let mut cursor = 0;
-        'search: while let Some(&current) = queue.get(cursor) {
-            cursor += 1;
-            let event = targets[current];
-            let offset = COLLAR.max(0.2 * (event.end_time - event.start_time));
-            let first = estimates.partition_point(|e| e.start_time + COLLAR < event.start_time);
-            for slot in first..estimates.len() {
-                let estimate = estimates[slot];
-                if estimate.start_time > event.start_time + COLLAR {
+        while let Some(&(event, _)) = self.queue.get(cursor) {
+            let first = targets.partition_point(|t| t.start_time + COLLAR < event.start_time);
+            for (index, target) in targets.iter().enumerate().skip(first) {
+                if target.start_time > event.start_time + COLLAR {
                     break;
                 }
-                if seen[slot] == root
-                    || estimate.end_time + offset < event.end_time
-                    || event.end_time + offset < estimate.end_time
+                let offset = COLLAR.max(0.2 * (target.end_time - target.start_time));
+                if event.end_time + offset < target.end_time
+                    || target.end_time + offset < event.end_time
                 {
                     continue;
                 }
-                seen[slot] = root;
-                if let Some(displaced) = owner[slot] {
-                    previous[displaced] = Some((current, slot));
-                    queue.push(displaced);
+                if self.slots.is_empty() {
+                    self.slots.resize_with(targets.len(), Slot::default);
+                }
+                let slot = &mut self.slots[index];
+                if slot.seen == self.predicted {
+                    continue;
+                }
+                slot.seen = self.predicted;
+                slot.parent = cursor;
+                if let Some(displaced) = slot.owner {
+                    self.queue.push((displaced, Some(index)));
                 } else {
-                    owner[slot] = Some(current);
-                    let mut index = current;
-                    while let Some((parent, occupied)) = previous[index] {
-                        owner[occupied] = Some(parent);
-                        index = parent;
+                    let mut current = Some(index);
+                    while let Some(i) = current {
+                        let slot = &mut self.slots[i];
+                        let (owner, previous) = self.queue[slot.parent];
+                        slot.owner = Some(owner);
+                        current = previous;
                     }
-                    count += 1;
-                    break 'search;
+                    self.correct += 1;
+                    return;
                 }
             }
+            cursor += 1;
         }
     }
-    count
 }
 
 #[cfg(test)]

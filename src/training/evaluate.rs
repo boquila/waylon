@@ -188,6 +188,7 @@ pub(super) fn evaluate_with_cache(
         return validation::validate(predictor, dataset, options)
             .map(ValidationSummary::Supervised);
     }
+    ensure!(!options.events_only, "--events-only requires segmentation");
     ensure!(!options.trim_overlap, "trim-overlap requires a detector");
     ensure!(
         options.max_detections.is_none(),

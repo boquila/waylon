@@ -392,6 +392,9 @@ pub struct ValArgs {
     /// Keep detections from the nearest window center in overlapping regions.
     #[arg(long, hide_short_help = true)]
     trim_overlap: bool,
+    /// Report segmentation event metrics without frame average precision.
+    #[arg(long)]
+    events_only: bool,
     /// Print metrics as JSON.
     #[arg(long)]
     json: bool,
@@ -437,6 +440,7 @@ impl ValArgs {
                 trim_overlap: self.trim_overlap || defaults.trim_overlap,
                 batch: self.batch.unwrap_or(defaults.batch),
                 stride: self.stride.or(defaults.stride),
+                events_only: self.events_only,
                 split: self.split,
             },
         )?;
