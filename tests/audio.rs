@@ -537,3 +537,56 @@ fn pcen_emphasizes_onsets_and_resets_state_per_window() -> Result<()> {
     assert_eq!(y, frontend.extract(&samples)?);
     Ok(())
 }
+
+// Three silent AAC-LC packets. Generated offline with FFmpeg:
+// -f lavfi -i anullsrc=r=16000:cl=mono -af atrim=end_sample=1111
+// -c:a aac -flags:a +bitexact -fflags +bitexact clip.m4a
+#[test]
+fn m4a_removes_encoder_priming_and_rounds_the_tail_to_media_samples() -> Result<()> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let encoded = STANDARD.decode(concat!(
+        "AAAAHGZ0eXBNNEEgAAACAE00QSBpc29taXNvMgAAAAhmcmVlAAAAFG1kYXQBGCAHARggBwEYIAcAAALWbW9vdgAA",
+        "AGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAAEYAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAA",
+        "AAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAiV0cmFrAAAAXHRraGQAAAADAAAAAAAA",
+        "AAAAAAABAAAAAAAAAEYAAAAAAAAAAAAAAAEBAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAA",
+        "AAAAAAAAAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAABGAAAEAAABAAAAAAGdbWRpYQAAACBtZGhkAAAAAAAA",
+        "AAAAAAAAAAA+gAAACFdVxAAAAAAALWhkbHIAAAAAAAAAAHNvdW4AAAAAAAAAAAAAAABTb3VuZEhhbmRsZXIAAAAB",
+        "SG1pbmYAAAAQc21oZAAAAAAAAAAAAAAAJGRpbmYAAAAcZHJlZgAAAAAAAAABAAAADHVybCAAAAABAAABDHN0YmwA",
+        "AABqc3RzZAAAAAAAAAABAAAAWm1wNGEAAAAAAAAAAQAAAAAAAAAAAAEAEAAAAAA+gAAAAAAANmVzZHMAAAAAA4CA",
+        "gCUAAQAEgICAF0AVAAAAAAENiAAAAs8FgICABRQIVuUABoCAgAECAAAAIHN0dHMAAAAAAAAAAgAAAAIAAAQAAAAA",
+        "AQAAAFcAAAAcc3RzYwAAAAAAAAABAAAAAQAAAAMAAAABAAAAFHN0c3oAAAAAAAAABAAAAAMAAAAUc3RjbwAAAAAA",
+        "AAABAAAALAAAABpzZ3BkAQAAAHJvbGwAAAACAAAAAf//AAAAHHNiZ3AAAAAAcm9sbAAAAAEAAAADAAAAAQAAAD11",
+        "ZHRhAAAANW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAACGlsc3Q=",
+    ))?;
+    // The movie duration rounds to 70 ms (1120 samples). Media timing gives
+    // 2135 samples, including the first 1024 samples of encoder delay.
+    let audio = Audio::from_bytes(&encoded)?;
+    assert_eq!(audio.sample_rate, 16_000);
+    assert_eq!(audio.samples, vec![0.; 1111]);
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("clip.m4a");
+    std::fs::write(&path, &encoded)?;
+    let source = AudioSource::from(&path);
+    let mut valid = Vec::new();
+    let info = source.visit_windows(16_000, 1024, 1024, |window| {
+        valid.push(window.valid_samples);
+        Ok(())
+    })?;
+    assert_eq!(valid, [1024, 87]);
+    assert_eq!(info.source_samples, 1111);
+    assert_eq!(Audio::from_vec(encoded.clone())?, audio);
+
+    // High-rate AAC can advertise half the decoded rate in the MP4 sample entry.
+    let mut altered = encoded;
+    let entry = altered.windows(4).position(|w| w == b"mp4a").unwrap() + 28;
+    altered[entry..entry + 2].copy_from_slice(&8000u16.to_be_bytes());
+    assert_eq!(Audio::from_bytes(&altered)?, audio);
+    let scale = altered.windows(4).position(|w| w == b"mdhd").unwrap() + 16;
+    altered[scale..scale + 4].fill(0);
+    assert!(Audio::from_bytes(&altered).is_err());
+
+    // Remuxing the same packets to ADTS removes the timing metadata.
+    let adts = STANDARD.decode("//FgQAF//AEYIAf/8WBAAX/8ARggB//xYEABf/wBGCAH")?;
+    assert_eq!(Audio::from_bytes(&adts)?.samples.len(), 3 * 1024);
+    Ok(())
+}

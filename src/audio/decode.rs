@@ -16,6 +16,8 @@ use symphonia::core::{
 
 use super::{AudioSource, Result};
 
+mod mp4;
+
 impl AudioSource<'_> {
     pub(crate) fn decode_chunks(
         self,
@@ -65,6 +67,11 @@ fn packets(
     stream.seek_buffered_rev(header.len());
     // RIFF streams written to pipes may use a placeholder length of u32::MAX.
     let wave = &header[..4] == b"RIFF" && &header[8..] == b"WAVE" && header[4..8] != [0xff; 4];
+    let mut movie = if &header[4..8] == b"ftyp" && stream.is_seekable() {
+        Some(mp4::Movie::read(&mut stream)?)
+    } else {
+        None
+    };
     let options = FormatOptions {
         enable_gapless: true,
         ..Default::default()
@@ -88,6 +95,7 @@ fn packets(
             Some((track.id, frames, decoder))
         })
         .context("no supported audio track")?;
+    let mut timeline = mp4::Timeline::default();
     let mut rate = None;
     let mut decoded_frames = 0u64;
     let mut mono = Vec::new();
@@ -113,7 +121,11 @@ fn packets(
         if decoded.frames() == 0 {
             continue;
         }
-        decoded_frames += decoded.frames() as u64;
+        // MP4 sample entries have only 16 integer bits for the rate. For
+        // 96 kHz files they can say 48 kHz. Trust the decoded audio clock.
+        if let Some(movie) = movie.take() {
+            timeline = movie.timeline(&mut *format, id, spec.rate)?;
+        }
         let needed = decoded.frames() * channels;
         if interleaved
             .as_ref()
@@ -133,7 +145,10 @@ fn packets(
             mono.iter().all(|v| v.is_finite()),
             "audio contains a non-finite sample"
         );
-        emit(&mono, spec.rate)?;
+        decoded_frames += timeline.push(&mono, spec.rate, &mut emit)? as u64;
+        if timeline.finished() {
+            break;
+        }
     }
     // Symphonia signals both a normal end and a short read with UnexpectedEof.
     if let Some(expected) = declared_frames {
