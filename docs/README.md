@@ -51,7 +51,7 @@ For detections, discard zero scores, add window offsets, clip to real audio and 
 ## Speed
 
 ```console
-waylon bench --model runs/detector/exports/best.bpk --batch 1,4 --save baseline.json
+waylon bench --model runs/detector/exports/best.bpk --batch 1,4 --threads 1,4,8 --save baseline.json
 waylon bench --compare baseline.json --fail-on-regression 5
 waylon bench train --architecture tiny-cnn,ds-cnn --steps 2
 ```

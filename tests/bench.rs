@@ -59,8 +59,12 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
         "0",
         "--iterations",
         "1",
+        "--threads",
+        "1",
         "--json",
     ]))?;
+    assert_eq!(prediction["threads"], 1);
+    assert!(prediction.get("rows").is_none());
     assert_eq!(prediction["timed_runs"], 1);
     assert_eq!(prediction["input"]["fixture"], Predictor::BENCHMARK_FIXTURE);
     assert_eq!(prediction["warmup_runs"], 0);
@@ -135,6 +139,53 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
     let partial: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(partial["failures"].as_array().unwrap().len(), 1);
     assert_eq!(partial["rows"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn thread_sweeps_pair_each_batch_with_each_count_and_replay_them() -> Result<()> {
+    let p = with_weights()?;
+    let output = p.run(&[
+        "--threads",
+        "1,3",
+        "bench",
+        "--model",
+        "model.bpk",
+        "--batch",
+        "1,2",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+        "--save",
+        "threads.json",
+    ]);
+    assert_eq!(output.matches("threads 1").count(), 2);
+    assert_eq!(output.matches("threads 3").count(), 2);
+
+    // The test runner sets RAYON_NUM_THREADS=2. Replay must override it per worker.
+    let replay: Value =
+        serde_json::from_str(&p.run(&["bench", "--compare", "threads.json", "--json"]))?;
+    for data in [report(&p, "threads.json"), replay] {
+        let rows = data["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        for (row, (batch, threads)) in rows.iter().zip([(1, 1), (1, 3), (2, 1), (2, 3)]) {
+            assert_eq!(row["case"]["batch"], batch);
+            assert_eq!(row["case"]["threads"], threads);
+            assert_eq!(row["measurement"]["predict"]["threads"], threads);
+        }
+    }
+
+    for args in [
+        &["--threads", "1", "bench", "--compare", "threads.json"][..],
+        &["bench", "--compare", "threads.json", "--threads", "1,3"],
+        &["models", "--threads", "1,3"],
+        &["bench", "--model", "model.bpk", "--threads", "1,0"],
+    ] {
+        let result = p.invoke(args);
+        assert!(!result.status.success(), "{args:?}");
+        assert!(String::from_utf8_lossy(&result.stderr).contains("--threads"));
+    }
     Ok(())
 }
 
@@ -365,11 +416,13 @@ fn training_runs_real_updates_and_compares_training_data_only() -> Result<()> {
 #[test]
 fn generated_data_replays_from_a_fresh_directory() -> Result<()> {
     let p = Project::demo("detect");
-    p.run(&[
+    let output = p.run(&[
         "bench",
         "train",
         "--task",
         "detect",
+        "--threads",
+        "1,3",
         "--batch",
         "2",
         "--steps",
@@ -381,8 +434,12 @@ fn generated_data_replays_from_a_fresh_directory() -> Result<()> {
         "--save",
         "generated.json",
     ]);
+    assert!(output.contains("threads 1"));
+    assert!(output.contains("threads 3"));
     let replay: Value =
         serde_json::from_str(&p.run(&["bench", "--compare", "generated.json", "--json"]))?;
+    assert_eq!(replay["rows"][0]["case"]["threads"], 1);
+    assert_eq!(replay["rows"][1]["case"]["threads"], 3);
     assert!(replay["rows"][0]["change_percent"].is_number());
     assert_eq!(replay["rows"][0]["measurement"]["train"]["task"], "detect");
     assert!(!p.path().join("runs").exists());

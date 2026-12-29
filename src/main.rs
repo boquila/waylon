@@ -164,8 +164,15 @@ impl DeviceSelection {
 )]
 struct Args {
     /// CPU compute threads. Defaults to RAYON_NUM_THREADS or available cores.
-    #[arg(long, global = true, hide_short_help = true, value_name = "N")]
-    threads: Option<std::num::NonZeroUsize>,
+    /// With bench, sweep counts using --threads 1,4,8.
+    #[arg(
+        long,
+        global = true,
+        value_delimiter = ',',
+        hide_short_help = true,
+        value_name = "N"
+    )]
+    threads: Vec<std::num::NonZeroUsize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -287,8 +294,17 @@ fn print_pretty_json(value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-fn run(cmd: Command) -> Result<()> {
-    match cmd {
+fn run(Args { command, threads }: Args) -> Result<()> {
+    anyhow::ensure!(
+        threads.len() <= 1 || matches!(command, Command::Bench(_)),
+        "multiple --threads values require 'waylon bench'"
+    );
+    if let [count] = threads.as_slice() {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(count.get())
+            .build_global()?;
+    }
+    match command {
         Command::Models {
             task,
             pretrained,
@@ -348,7 +364,7 @@ fn run(cmd: Command) -> Result<()> {
         Command::Predict(args) => args.run()?,
         Command::Index(args) => args.run()?,
         Command::Search(args) => args.run()?,
-        Command::Bench(args) => args.run()?,
+        Command::Bench(args) => args.run(threads)?,
         Command::CheckGpu { json } => catalog_cli::check_gpu(json)?,
         Command::Data(args) => data_cli::run(args)?,
         Command::PackWeights(args) => args.run()?,
@@ -388,17 +404,8 @@ fn run(cmd: Command) -> Result<()> {
     Ok(())
 }
 
-fn start(args: Args) -> Result<()> {
-    if let Some(threads) = args.threads {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(threads.get())
-            .build_global()?;
-    }
-    run(args.command)
-}
-
 fn main() -> ExitCode {
-    match start(Args::parse()) {
+    match run(Args::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
             eprintln!("error: {error:#}");

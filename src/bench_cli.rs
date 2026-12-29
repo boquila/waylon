@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     fs, io,
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::Instant,
@@ -32,7 +33,7 @@ enum Mode {
 
 #[derive(Debug, Args)]
 #[command(after_help = "Examples:
-  waylon bench --model best.bpk --batch 1,4 --save predict.json
+  waylon bench --model best.bpk --batch 1,4 --threads 1,4,8 --save predict.json
   waylon bench train --architecture tiny-cnn --data sounds/data.yaml
   waylon bench train --suite --save training.json
   waylon bench --compare training.json --fail-on-regression 5")]
@@ -118,7 +119,7 @@ struct Case {
     #[serde(default)]
     fp16: bool,
     #[serde(default)]
-    threads: Option<std::num::NonZeroUsize>,
+    threads: Option<NonZeroUsize>,
     batch: usize,
     warmup: usize,
     runs: usize,
@@ -132,6 +133,11 @@ struct Case {
 }
 
 impl Case {
+    fn thread_count(&self) -> usize {
+        self.threads
+            .map_or_else(rayon::current_num_threads, NonZeroUsize::get)
+    }
+
     fn validate(&self) -> Result<()> {
         ensure!(
             !self.fp16
@@ -208,7 +214,7 @@ fn model_files(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 impl BenchArgs {
-    fn cases(&self) -> Result<Vec<Case>> {
+    fn cases(&self, mut threads: Vec<NonZeroUsize>) -> Result<Vec<Case>> {
         let mode = self.mode.unwrap_or(Mode::Predict);
         let training = mode == Mode::Train;
         ensure!(
@@ -281,17 +287,21 @@ impl BenchArgs {
         } else {
             &self.batch
         };
+        if threads.is_empty() {
+            threads.push(NonZeroUsize::new(rayon::current_num_threads()).unwrap());
+        }
+        let device = self.compute.selected();
         let mut cases = Vec::new();
         for (model, weights, task) in models {
             for &batch in batches {
-                cases.push(Case {
+                cases.extend(threads.iter().map(|&count| Case {
                     mode,
                     model,
                     weights: weights.clone(),
                     source: self.source.clone(),
-                    device: self.compute.selected(),
+                    device,
                     fp16: self.compute.fp16,
-                    threads: std::num::NonZeroUsize::new(rayon::current_num_threads()),
+                    threads: Some(count),
                     batch,
                     warmup: self.warmup.unwrap_or(if training { 2 } else { 3 }),
                     runs: self.runs.unwrap_or(if training { 5 } else { 20 }),
@@ -300,7 +310,7 @@ impl BenchArgs {
                     steps: self.steps.unwrap_or(16),
                     workers: self.workers.unwrap_or(4),
                     prefetch: self.prefetch.unwrap_or(if training { 2 } else { 0 }),
-                });
+                }));
             }
         }
         Ok(cases)
@@ -635,6 +645,10 @@ fn measure(case: Case, fingerprint: bool) -> Result<Row> {
         #[cfg(not(feature = "training"))]
         Mode::Train => anyhow::bail!("training benchmarks require --features training"),
     };
+    ensure!(
+        case.thread_count() == rayon::current_num_threads(),
+        "benchmark worker did not use the requested thread count"
+    );
     let (speed, real_time) = match &measurement {
         Measurement::Predict(p) => (
             p.inference.inferences_per_second,
@@ -673,12 +687,7 @@ fn measure(case: Case, fingerprint: bool) -> Result<Row> {
 fn isolated(case: &Case) -> Result<Row> {
     let mut child = Command::new(std::env::current_exe()?)
         .args(["bench", "--worker"])
-        .env(
-            "RAYON_NUM_THREADS",
-            case.threads
-                .map_or_else(rayon::current_num_threads, |n| n.get())
-                .to_string(),
-        )
+        .env("RAYON_NUM_THREADS", case.thread_count().to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -688,9 +697,10 @@ fn isolated(case: &Case) -> Result<Row> {
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     ensure!(
         output.status.success(),
-        "{} batch {} failed ({}) {}",
+        "{} batch {} threads {} failed ({}) {}",
         case.model,
         case.batch,
+        case.thread_count(),
         output.status,
         diagnostics.trim()
     );
@@ -714,6 +724,7 @@ impl Row {
                     && p.inference.warmup_runs == b.inference.warmup_runs
                     && p.inference.timed_runs == b.inference.timed_runs
                     && p.batch == b.batch
+                    && (b.threads == 0 || p.threads == b.threads)
                     && p.device == b.device
                     && p.fp16 == b.fp16
             }
@@ -781,10 +792,11 @@ impl Row {
         crate::stdout(|out| {
             writeln!(
                 out,
-                "{}  {}  batch {}  {detail}\n  {:.1} windows/s  {:.1}× real time{delta}",
+                "{}  {}  batch {}  threads {}  {detail}\n  {:.1} windows/s  {:.1}× real time{delta}",
                 self.case.model,
                 self.case.device.label(),
                 self.case.batch,
+                self.case.thread_count(),
                 self.windows_per_second,
                 self.audio_seconds_per_second
             )
@@ -793,8 +805,13 @@ impl Row {
 }
 
 impl BenchArgs {
-    pub fn run(self) -> Result<()> {
+    pub fn run(self, threads: Vec<NonZeroUsize>) -> Result<()> {
+        ensure!(
+            self.compare.is_none() || threads.is_empty(),
+            "--compare uses saved thread counts. Omit --threads"
+        );
         if self.worker {
+            ensure!(threads.is_empty(), "--worker cannot override --threads");
             let case = serde_json::from_reader(io::stdin().lock())?;
             serde_json::to_writer(io::stdout().lock(), &measure(case, true)?)?;
             return Ok(());
@@ -855,7 +872,7 @@ impl BenchArgs {
         };
         let cases = match &baseline {
             Some(old) => old.rows.iter().map(|r| r.case.clone()).collect(),
-            None => self.cases()?,
+            None => self.cases(threads)?,
         };
         for case in &cases {
             case.validate()?;
@@ -894,8 +911,11 @@ impl BenchArgs {
                         && delta < -limit
                     {
                         eprintln!(
-                            "{} batch {} throughput fell {:.2}% (limit {limit}%)",
-                            c.model, c.batch, -delta
+                            "{} batch {} threads {} throughput fell {:.2}% (limit {limit}%)",
+                            c.model,
+                            c.batch,
+                            c.thread_count(),
+                            -delta
                         );
                         regression = true;
                     }
