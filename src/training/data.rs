@@ -1,7 +1,7 @@
 use super::TrainOptions;
 use crate::{
-    Audio, AudioSource, Frontend, ModelSpec, ModelTask, Result,
-    augmentation::{AugmentConfig, blend},
+    AudioInfo, AudioSource, Frontend, ModelSpec, ModelTask, Result,
+    augmentation::{AugmentConfig, Background, blend},
     dataset::{Event, Interval, Recording},
 };
 use anyhow::{Context, ensure};
@@ -11,6 +11,7 @@ use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
+use std::path::Path;
 use tempfile::{NamedTempFile, TempPath};
 
 mod detector_probe;
@@ -29,6 +30,20 @@ impl Storage {
         match self {
             Self::Memory(pcm) => pcm.len(),
             Self::Disk(_, len) | Self::Source(len) => *len,
+        }
+    }
+}
+
+impl Background for Storage {
+    fn sample_count(&self) -> usize {
+        self.len()
+    }
+
+    fn copy_samples(&self, start: usize, out: &mut [f32]) -> Result<()> {
+        match self {
+            Self::Memory(pcm) => pcm.as_slice().copy_samples(start, out),
+            Self::Disk(path, _) => read_samples(path, start, out),
+            Self::Source(_) => anyhow::bail!("background PCM was not cached"),
         }
     }
 }
@@ -95,7 +110,7 @@ pub(super) struct Loader<'a> {
     cached: Option<probe::Features>,
     entries: Vec<Index>,
     balanced_draws: usize,
-    background: Option<Vec<f32>>,
+    background: Option<Storage>,
     frontend: Frontend,
     augment: &'a AugmentConfig,
     bag_size: usize,
@@ -143,61 +158,57 @@ struct Example {
     frames: Option<FrameLabels>,
 }
 
-/// Cache what fits. Spill a tiled recording as soon as it outgrows the
-/// remaining budget and one input window. A weakly labeled recording needs
-/// just one random crop per epoch and can stay in its original compressed file.
-fn cache_recording(
-    record: &Recording,
-    spec: &ModelSpec,
-    space: usize,
-    tiled: bool,
+/// Cache what fits. Repeated random access needs a seekable spill file.
+/// A recording used just once per epoch can stay in the original file.
+fn cache_pcm(
+    path: &Path,
+    rate: u32,
+    space: &mut usize,
+    spill_after: Option<usize>,
     mut span: Option<Range<usize>>,
-) -> Result<(Storage, usize)> {
-    let cfg = &spec.audio;
-    let limit = if tiled && span.is_none() {
-        space.max(cfg.window_samples())
-    } else {
-        space
-    };
+) -> Result<(Storage, AudioInfo)> {
+    let limit = (*space).max(spill_after.unwrap_or_default());
     let mut buffer = Vec::new();
     let mut count = 0usize;
     let mut disk: Option<BufWriter<NamedTempFile>> = None;
-    let info =
-        AudioSource::from(record.path.as_path()).visit_samples(cfg.sample_rate, |block| {
-            // Validate the full stream, but only cache the contiguous probe span.
-            let block = if let Some(span) = &mut span {
-                let part = &block[span.start.min(block.len())..span.end.min(block.len())];
-                span.start = span.start.saturating_sub(block.len());
-                span.end = span.end.saturating_sub(block.len());
-                part
-            } else {
-                block
-            };
-            if block.is_empty() {
-                return Ok(());
+    let info = AudioSource::from(path).visit_samples(rate, |block| {
+        // Validate the full stream, but only cache the contiguous probe span.
+        let block = if let Some(span) = &mut span {
+            let part = &block[span.start.min(block.len())..span.end.min(block.len())];
+            span.start = span.start.saturating_sub(block.len());
+            span.end = span.end.saturating_sub(block.len());
+            part
+        } else {
+            block
+        };
+        if block.is_empty() {
+            return Ok(());
+        }
+        count = count
+            .checked_add(block.len())
+            .context("audio is too long")?;
+        if count <= limit {
+            if count > buffer.capacity() {
+                // Grow geometrically, keeping even the last allocation in budget.
+                let target = count.max(buffer.capacity().saturating_mul(2)).min(limit);
+                buffer.try_reserve_exact(target - buffer.len())?;
             }
-            count = count
-                .checked_add(block.len())
-                .context("audio is too long")?;
-            if count <= limit {
-                buffer.try_reserve(block.len())?;
-                buffer.extend_from_slice(block);
-            } else if tiled {
-                if disk.is_none() {
-                    let mut file = BufWriter::new(NamedTempFile::new()?);
-                    write_samples(&mut file, &buffer)?;
-                    buffer = Vec::new();
-                    disk = Some(file);
-                }
-                if let Some(writer) = &mut disk {
-                    write_samples(writer, block)?;
-                }
+            buffer.extend_from_slice(block);
+        } else if spill_after.is_some() {
+            if disk.is_none() {
+                // A 1152-frame WAV packet would flush an 8 KiB writer on
+                // every block. Batch the writes while spooling this file.
+                let mut file = BufWriter::with_capacity(256 * 1024, NamedTempFile::new()?);
+                write_samples(&mut file, &buffer)?;
+                buffer = Vec::new();
+                disk = Some(file);
             }
-            Ok(())
-        })?;
-    if matches!(spec.task, ModelTask::Detect | ModelTask::Segment) {
-        record.validate_info(info, cfg)?;
-    }
+            if let Some(writer) = &mut disk {
+                write_samples(writer, block)?;
+            }
+        }
+        Ok(())
+    })?;
     let storage = if let Some(file) = disk {
         Storage::Disk(
             file.into_inner()
@@ -205,15 +216,19 @@ fn cache_recording(
                 .into_temp_path(),
             count,
         )
-    } else if count <= space {
+    } else if count <= *space {
+        *space = space.saturating_sub(buffer.capacity());
         Storage::Memory(buffer)
     } else {
         Storage::Source(count)
     };
-    Ok((storage, count))
+    Ok((storage, info))
 }
 
 fn write_samples(writer: &mut BufWriter<NamedTempFile>, samples: &[f32]) -> Result<()> {
+    #[cfg(target_endian = "little")]
+    writer.write_all(bytemuck::cast_slice(samples))?;
+    #[cfg(target_endian = "big")]
     for sample in samples {
         writer.write_all(&sample.to_le_bytes())?;
     }
@@ -251,19 +266,15 @@ fn crop(samples: &[f32], start: usize, size: usize) -> Vec<f32> {
     data
 }
 
-fn read_crop(path: &TempPath, start: usize, size: usize) -> Result<Vec<f32>> {
+fn read_samples(path: &TempPath, start: usize, out: &mut [f32]) -> Result<()> {
     let mut file = std::fs::File::open(path)?;
-    file.seek(SeekFrom::Start((start * 4) as u64))?;
-    let mut bytes = Vec::with_capacity(size * 4);
-    file.take((size * 4) as u64).read_to_end(&mut bytes)?;
-    let mut data = bytes
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&s| f32::from_le_bytes(s))
-        .collect::<Vec<_>>();
-    data.resize(size, 0.);
-    Ok(data)
+    file.seek(SeekFrom::Start(start as u64 * 4))?;
+    file.read_exact(bytemuck::cast_slice_mut(out))?;
+    #[cfg(target_endian = "big")]
+    for sample in out {
+        *sample = f32::from_bits(u32::from_le(sample.to_bits()));
+    }
+    Ok(())
 }
 
 // Cover the entire recording when the bag is wide enough. Otherwise take
@@ -350,10 +361,14 @@ impl<'a> Loader<'a> {
             } else {
                 (rec, None)
             };
-            let (cached, length) = cache_recording(rec, spec, space, tiled || bag_size > 1, span)?;
-            if matches!(cached, Storage::Memory(_)) {
-                space -= length;
+            // A whole short clip can be decoded on demand. A partial probe
+            // must keep its exact span, even when the RAM budget is zero.
+            let spill = (tiled || bag_size > 1).then_some(if span.is_none() { size } else { 0 });
+            let (cached, info) = cache_pcm(&rec.path, cfg.sample_rate, &mut space, spill, span)?;
+            if localized {
+                rec.validate_info(info, cfg)?;
             }
+            let length = cached.len();
             let windows = if tiled {
                 1 + length.saturating_sub(size).div_ceil(stride)
             } else {
@@ -372,9 +387,11 @@ impl<'a> Loader<'a> {
         ensure!(!entries.is_empty(), "no training examples");
         let background = options
             .background
-            .as_ref()
-            .map(|path| -> Result<_> {
-                Ok(Audio::from_file(path)?.resample(cfg.sample_rate)?.samples)
+            .as_deref()
+            .map(|path| {
+                cache_pcm(path, cfg.sample_rate, &mut space, Some(0), None)
+                    .map(|(storage, _)| storage)
+                    .with_context(|| format!("caching background {}", path.display()))
             })
             .transpose()?;
         let pool = rayon::ThreadPoolBuilder::new()
@@ -466,7 +483,12 @@ impl<'a> Loader<'a> {
                 let rec = &self.records[entry.recording];
                 stream_crop(rec, cfg.sample_rate, *len, start(*len), size)?
             }
-            Storage::Disk(path, _) => read_crop(path, entry.start.unwrap(), size)?,
+            Storage::Disk(path, len) => {
+                let offset = start(*len);
+                let mut samples = vec![0.; size];
+                read_samples(path, offset, &mut samples[..size.min(len - offset)])?;
+                samples
+            }
         })
     }
 
@@ -599,7 +621,7 @@ impl<'a> Loader<'a> {
                 &mut data,
                 &mut events,
                 cfg.sample_rate,
-                self.background.as_deref(),
+                self.background.as_ref(),
                 rng,
             )?;
             if self.spec.task == ModelTask::Segment {
@@ -776,7 +798,46 @@ impl<'a> Loader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ModelId;
+    use crate::{Audio, ModelId};
+
+    #[test]
+    fn background_shares_the_pcm_budget_and_disk_replays_the_same_draws() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = crate::dataset::Dataset::load(crate::dataset::demo(
+            dir.path().join("clips"),
+            ModelTask::Classify,
+        )?)?;
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, data.task, data.class_names);
+        spec.audio = data.audio.unwrap();
+        let path = dir.path().join("noise.wav");
+        let options = |cache_mb| TrainOptions {
+            background: Some(path.clone()),
+            cache_mb,
+            workers: 1,
+            ..Default::default()
+        };
+        // The larger resampled background fits in one MiB by itself but
+        // shares that budget with a 5120-sample training recording.
+        for (samples, disk_mb) in [(7, 0), (130_000, 1)] {
+            let noise = (0..samples).map(|i| (i % 37) as f32 / 37. - 0.5).collect();
+            Audio::new(noise, 8_000)?.write_wav(&path)?;
+            let (cached, spilled) = (options(2), options(disk_mb));
+            let memory = Loader::new(&data.train[..1], &spec, &cached)?;
+            let disk = Loader::new(&data.train[..1], &spec, &spilled)?;
+            assert!(matches!(memory.background, Some(Storage::Memory(_))));
+            assert!(matches!(disk.background, Some(Storage::Disk(_, len)) if len == samples * 2));
+            if disk_mb == 1 {
+                assert_eq!(memory.remaining_pcm_mb, 0);
+            }
+            for epoch in 1..=12 {
+                assert_eq!(
+                    disk.example(0, epoch)?.features,
+                    memory.example(0, epoch)?.features
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn balancing_interpolates_between_shuffled_recordings_and_classes() -> Result<()> {

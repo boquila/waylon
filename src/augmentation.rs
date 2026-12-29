@@ -14,6 +14,24 @@ use rubato::{
 };
 use serde::{Deserialize, Serialize};
 
+/// Random access to mono PCM at the training rate. A noise draw reads at
+/// most one window, even when the background is a day-long recording.
+pub(crate) trait Background {
+    fn sample_count(&self) -> usize;
+    fn copy_samples(&self, start: usize, out: &mut [f32]) -> Result<()>;
+}
+
+impl Background for [f32] {
+    fn sample_count(&self) -> usize {
+        self.len()
+    }
+
+    fn copy_samples(&self, start: usize, out: &mut [f32]) -> Result<()> {
+        out.copy_from_slice(&self[start..start + out.len()]);
+        Ok(())
+    }
+}
+
 /// Geometry of a sampled waveform transform. Playback changes precede
 /// translation. Samples lost at the first crop cannot reappear after shifting.
 #[derive(Clone, Copy)]
@@ -158,12 +176,12 @@ impl AugmentConfig {
             .map(drop)
     }
 
-    pub(crate) fn waveform_with_timing(
+    pub(crate) fn waveform_with_timing<B: Background + ?Sized>(
         &self,
         samples: &mut [f32],
         events: &mut Vec<Event>,
         rate: u32,
-        background: Option<&[f32]>,
+        background: Option<&B>,
         rng: &mut impl Rng,
     ) -> Result<Timing> {
         ensure!(rate > 0, "sample rate must be positive");
@@ -194,12 +212,25 @@ impl AugmentConfig {
             && rng.random_bool(0.5)
         {
             let snr = min_snr + rng.random_range(0.0..15.);
-            let mut noise = Vec::with_capacity(samples.len());
-            if let Some(bg) = background.filter(|x| !x.is_empty()) {
-                let offset = rng.random_range(0..bg.len());
-                noise.extend(bg.iter().cycle().skip(offset).take(samples.len()).copied());
+            let mut noise = vec![0.; samples.len()];
+            if let Some(bg) = background.filter(|x| x.sample_count() > 0) {
+                let len = bg.sample_count();
+                let offset = rng.random_range(0..len);
+                // Wrap once, then repeat the rotated period in memory. Even
+                // a very short loop takes at most two reads from disk.
+                let period = len.min(noise.len());
+                let first = (len - offset).min(period);
+                bg.copy_samples(offset, &mut noise[..first])?;
+                if first < period {
+                    bg.copy_samples(0, &mut noise[first..period])?;
+                }
+                for i in period..noise.len() {
+                    noise[i] = noise[i - period];
+                }
             } else {
-                noise.extend((0..samples.len()).map(|_| rng.random_range(-1f32..1.)));
+                noise
+                    .iter_mut()
+                    .for_each(|x| *x = rng.random_range(-1f32..1.));
             }
             mix_noise(samples, &noise, snr);
         }
@@ -315,6 +346,33 @@ mod tests {
     use rand_chacha::ChaCha8Rng;
 
     #[test]
+    fn background_crops_match_a_cyclic_slice_and_preserve_rng() -> Result<()> {
+        let cfg = AugmentConfig {
+            noise_snr_db: Some(10.),
+            ..AugmentConfig::disabled()
+        };
+        let mut actual = ChaCha8Rng::seed_from_u64(42);
+        let mut reference = actual.clone();
+        for len in [1, 7, 32, 63] {
+            let bg: Vec<_> = (0..len).map(|i| i as f32 - 2.).collect();
+            for _ in 0..24 {
+                let mut samples = [0.125; 32];
+                let mut expected = samples;
+                if reference.random_bool(0.5) {
+                    let snr = 10. + reference.random_range(0.0..15.);
+                    let start = reference.random_range(0..bg.len());
+                    let noise: Vec<_> = bg.iter().copied().cycle().skip(start).take(32).collect();
+                    mix_noise(&mut expected, &noise, snr);
+                }
+                cfg.waveform(&mut samples, &mut vec![], 16000, Some(&bg), &mut actual)?;
+                assert_eq!(samples, expected);
+            }
+        }
+        assert_eq!(actual.random::<u64>(), reference.random::<u64>());
+        Ok(())
+    }
+
+    #[test]
     fn overlay_skips_self_and_preserves_rng_when_disabled() -> Result<()> {
         let mut cfg = serde_json::from_str::<AugmentConfig>("{}")?;
         assert_eq!(cfg.overlay, 0.);
@@ -357,8 +415,13 @@ mod tests {
             };
             let mut events = vec![event];
             let mut samples = vec![0.; 8000];
-            let timing =
-                config.waveform_with_timing(&mut samples, &mut events, 8000, None, &mut rng)?;
+            let timing = config.waveform_with_timing(
+                &mut samples,
+                &mut events,
+                8000,
+                None::<&[f32]>,
+                &mut rng,
+            )?;
             assert_eq!(
                 timing.apply(event.into()),
                 events.first().copied().map(Interval::from)
