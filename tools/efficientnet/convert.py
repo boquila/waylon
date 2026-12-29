@@ -11,6 +11,7 @@ normalization. Inputs are read as data. No model code is imported or executed.
 import argparse
 import json
 import sys
+import tempfile
 from itertools import pairwise
 from pathlib import Path
 
@@ -20,7 +21,31 @@ from safetensors import SafetensorError, safe_open
 from safetensors.numpy import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import add_label_options, local_labels, read_bq, verify
+from weights import add_label_options, download, fetch, local_labels, parse_labels, read_bq, verify
+
+# Apache-2.0 SafeTensors conversion of the released weights by matijama.
+# https://huggingface.co/matijama/perch-v2-pytorch
+RELEASE = (
+    "https://huggingface.co/matijama/perch-v2-pytorch/"
+    "resolve/f1171a27d83ee4a4871289daf3a846e46d6961d6/"
+)
+ENCODER = "1c79a4af7cd9df9e4142d79d6cb2023ce723a71a5e462b00808ff8979e2c091e"
+MODEL = "5037ec18e98df023dbe6c570816f669ed99e7d41c1320772d934aeaf9188e097"
+LABELS = "880e19f39355a5e7d50f9c043311fc141f1b113c364cd3379114dd7c4f1151f2"
+
+
+def pretrained(root, task):
+    """Skip the prototype head and class table for an embedding-only import."""
+    encoder = task == "embeddings"
+    name = "encoder.safetensors" if encoder else "model.safetensors"
+    path = root / name
+    with path.open("xb") as output:
+        download(RELEASE + name, ENCODER if encoder else MODEL, output,
+                 44_000_000 if encoder else 408_000_000)
+    labels = [] if encoder else parse_labels(
+        fetch(RELEASE + "labels.csv", LABELS, 600_000), ".csv"
+    )
+    return path, labels
 
 
 class TorchWeights:
@@ -279,12 +304,13 @@ def convert(reader, task, labels, scale, bias):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument(
         "--source",
         type=Path,
-        required=True,
         help="local .safetensors, .onnx or .bq file",
     )
+    source.add_argument("--pretrained", action="store_true", help="fetch the pinned B3 checkpoint")
     parser.add_argument("--sha256", help="expected SHA-256 of source")
     add_label_options(parser)
     parser.add_argument("--task", choices=("classify", "tag", "embeddings"))
@@ -313,16 +339,28 @@ def main():
         )
     if not 0 < args.logit_scale < float("inf") or not np.isfinite(args.logit_bias):
         parser.error("logit scale must be finite and positive and bias must be finite")
-    verify(args.source, args.sha256)
+    labels = local_labels(args)
+    if args.pretrained:
+        if args.labels or args.sha256:
+            parser.error("--pretrained supplies its own labels and checksum")
+        with tempfile.TemporaryDirectory() as staging:
+            path, labels = pretrained(Path(staging), args.task)
+            write(args, path, labels, metadata, parser)
+    else:
+        verify(args.source, args.sha256)
+        write(args, args.source, labels, metadata, parser)
+
+
+def write(args, source, labels, metadata, parser):
     readers = {".safetensors": TorchWeights, ".bq": OnnxWeights, ".onnx": OnnxWeights}
-    kind = args.source.suffix.lower()
+    kind = source.suffix.lower()
     if kind not in readers:
         parser.error("expected a .safetensors, .bq, or .onnx file")
-    reader = readers[kind](args.source)
+    reader = readers[kind](source)
     task = args.task or ("classify" if reader.has_head else "embeddings")
     if task == "embeddings" and (args.logit_scale != 1 or args.logit_bias != 0):
         parser.error("logit calibration needs a classification or tagging head")
-    labels = local_labels(args) or reader.labels
+    labels = labels or reader.labels
     tensors, spec = convert(reader, task, labels, args.logit_scale, args.logit_bias)
     args.output.parent.mkdir(exist_ok=True, parents=True)
     save_file(tensors, args.output)

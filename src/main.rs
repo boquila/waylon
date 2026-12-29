@@ -87,8 +87,10 @@ enum Command {
         /// Only architectures trainable on this task.
         #[arg(long)]
         task: Option<ModelTask>,
-        /// Only models with a built-in pretrained download.
+        /// Only architectures with downloadable weights.
         #[arg(long)]
+        pretrained: bool,
+        #[arg(long, hide = true, conflicts_with = "pretrained")]
         official: bool,
         #[arg(long)]
         json: bool,
@@ -171,9 +173,10 @@ fn run(cmd: Command) -> Result<()> {
     match cmd {
         Command::Models {
             task,
+            pretrained,
             official,
             json,
-        } => catalog_cli::models(task, official, json)?,
+        } => catalog_cli::models(task, pretrained, official, json)?,
         #[cfg(feature = "training")]
         Command::BatchProbe => autobatch::run_probe()?,
         #[cfg(feature = "training")]

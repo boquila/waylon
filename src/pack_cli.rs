@@ -6,9 +6,10 @@ use waylon::{ImportOptions, ModelId, Result, WeightSource, import_weights, pack_
 #[derive(Debug, Args)]
 #[command(
     group(ArgGroup::new("input").required(true).multiple(false)
-        .args(["state", "source", "official"])),
+        .args(["state", "source", "pretrained", "official"])),
     after_help = "Examples:
-  waylon pack-weights --architecture mobilenet-v1 --official
+  waylon pack-weights --architecture mobilenet-v1 --pretrained
+  waylon pack-weights --architecture efficientnet-b3 --pretrained --task embeddings
   waylon pack-weights --architecture efficientnet-dual --source audio-model.h5 --labels labels.txt
   waylon pack-weights --architecture tiny-cnn --state weights.safetensors"
 )]
@@ -22,11 +23,14 @@ pub struct PackArgs {
     /// Original upstream checkpoint. Conversion uses uv or --python.
     #[arg(long)]
     source: Option<PathBuf>,
-    /// Fetch verified AudioSet weights for ast-base, cnn6 or mobilenet-v1.
+    /// Download verified weights. See 'waylon models --pretrained'.
     #[arg(long, conflicts_with = "labels")]
+    pretrained: bool,
+    /// Restrict downloads to original AudioSet checkpoints.
+    #[arg(long, conflicts_with = "labels", hide = true)]
     official: bool,
     /// Defaults to the state file with a .json extension.
-    #[arg(long, requires = "state", conflicts_with_all = ["source", "official"])]
+    #[arg(long, requires = "state", conflicts_with_all = ["source", "official", "pretrained"])]
     metadata: Option<PathBuf>,
     #[command(flatten)]
     conversion: ImportOptions,
@@ -48,7 +52,9 @@ impl PackArgs {
                 .unwrap_or_else(|| state.with_extension("json"));
             pack_weights_to(id, state, metadata, output)?
         } else {
-            let source = if self.official {
+            let source = if self.pretrained {
+                WeightSource::Pretrained
+            } else if self.official {
                 WeightSource::Official
             } else {
                 WeightSource::File(self.source.context("missing --source")?)

@@ -10,15 +10,26 @@ from pathlib import Path
 from urllib.request import urlopen
 
 
-def fetch(url, digest, limit=25_000_000):
-    """Return a size-limited, checksum-verified public checkpoint or label table."""
+def download(url, digest, output, limit):
+    """Stream a size-limited public checkpoint into a private staging file."""
+    hasher = hashlib.sha256()
+    remaining = limit
     with urlopen(url, timeout=90) as response:
-        contents = response.read(limit + 1)
-    if len(contents) > limit:
-        raise ValueError(f"download exceeds {limit} bytes for {url}")
-    if hashlib.sha256(contents).hexdigest() != digest:
+        while block := response.read(min(1024 * 1024, remaining + 1)):
+            remaining -= len(block)
+            if remaining < 0:
+                raise ValueError(f"download exceeds {limit} bytes for {url}")
+            hasher.update(block)
+            output.write(block)
+    if hasher.hexdigest() != digest:
         raise ValueError(f"SHA-256 mismatch for {url}")
-    return contents
+
+
+def fetch(url, digest, limit=25_000_000):
+    """Return a size-limited, checksum-verified checkpoint or label table."""
+    output = io.BytesIO()
+    download(url, digest, output, limit)
+    return output.getvalue()
 
 
 def verify(path, expected):

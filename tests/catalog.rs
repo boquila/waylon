@@ -35,6 +35,7 @@ fn filters_use_the_same_catalog_as_the_model_loader() {
         );
         assert_eq!(entry["embedding_dim"], id.embedding_dim());
         assert_eq!(entry["official"], id.has_official_weights());
+        assert_eq!(entry["pretrained"], id.has_pretrained_weights());
         for &task in ModelTask::value_variants() {
             assert_eq!(
                 entry["tasks"]
@@ -49,6 +50,13 @@ fn filters_use_the_same_catalog_as_the_model_loader() {
     let official = models(&["--official"]);
     assert!(!official.is_empty());
     assert!(official.iter().all(|e| e["official"] == true));
+    let downloads = models(&["--pretrained"]);
+    assert!(downloads.iter().all(|e| e["pretrained"] == true));
+    assert!(
+        downloads
+            .iter()
+            .any(|e| e["architecture"] == "efficientnet-b3" && e["official"] == false)
+    );
     let detectors = models(&["--task", "detect"]);
     assert!(detectors.iter().any(|e| e["architecture"] == "net2d"));
     assert!(
@@ -68,6 +76,9 @@ fn incompatible_weight_inputs_fail_before_conversion() {
         &["--official", "--labels", "b"],
         &["--source", "a", "--metadata", "b"],
         &["--official", "--source", "a"],
+        &["--pretrained", "--source", "a"],
+        &["--pretrained", "--labels", "b"],
+        &["--pretrained", "--official"],
         &["--source", "a", "--index-column", "id"],
         &[],
     ] {

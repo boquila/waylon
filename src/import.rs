@@ -1,5 +1,5 @@
 //! Convert a supported upstream checkpoint to a self-contained Burnpack.
-//! Local input is the default. Only [`WeightSource::Official`] fetches weights.
+//! Local input is the default. Downloads require an explicit preset.
 
 use crate::{ModelId, ModelTask, PackedWeights, Result, pack_weights_to, python};
 use anyhow::{Context, bail, ensure};
@@ -13,6 +13,8 @@ use std::{
 pub enum WeightSource {
     /// A local checkpoint or waveform graph.
     File(PathBuf),
+    /// A pinned, SHA-256 verified checkpoint, including published format conversions.
+    Pretrained,
     /// A pinned, SHA-256 verified public AudioSet checkpoint and its labels.
     Official,
 }
@@ -65,6 +67,11 @@ impl ModelId {
         matches!(self, Self::Cnn6 | Self::MobileNetV1 | Self::AstBase)
     }
 
+    /// A verified download is available, directly or via a format conversion.
+    pub const fn has_pretrained_weights(self) -> bool {
+        self.has_official_weights() || matches!(self, Self::EfficientNetB3)
+    }
+
     fn converter(self) -> Result<&'static str> {
         Ok(match self {
             Self::Cnn6 => include_str!("../tools/cnn6/convert.py"),
@@ -114,16 +121,24 @@ pub fn import_weights(
     fs::write(&entry, script)?;
     let mut command = python::script(options.python.as_deref(), &entry)?;
     match source {
-        WeightSource::Official => {
+        WeightSource::Official | WeightSource::Pretrained => {
             ensure!(
-                architecture.has_official_weights(),
-                "--official supports ast-base, cnn6 and mobilenet-v1. Use --source with local {architecture} weights"
+                !matches!(source, WeightSource::Official) || architecture.has_official_weights(),
+                "--official supports ast-base, cnn6 and mobilenet-v1. Run 'waylon models --pretrained' for more downloads"
+            );
+            ensure!(
+                architecture.has_pretrained_weights(),
+                "no download for {architecture}. Use --source with local weights or run 'waylon models --pretrained'"
             );
             ensure!(
                 options.labels.is_none(),
-                "official checkpoints supply their own labels"
+                "pretrained downloads supply their own labels"
             );
-            command.arg("--official");
+            command.arg(if architecture.has_official_weights() {
+                "--official"
+            } else {
+                "--pretrained"
+            });
         }
         WeightSource::File(path) => {
             ensure!(path.is_file(), "missing source file {}", path.display());

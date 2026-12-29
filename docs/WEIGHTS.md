@@ -5,22 +5,20 @@ Install `uv` for conversion. Inference needs only the `.bpk`. Check the upstream
 ## AudioSet
 
 ```console
-waylon pack-weights --architecture mobilenet-v1 --official
+waylon pack-weights --architecture mobilenet-v1 --pretrained
 waylon predict --model mobilenet-v1.bpk --source recording.wav
 ```
 
-Choose [MobileNet V1](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet), [CNN6](https://doi.org/10.5281/zenodo.3987831) or [AST Base](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593) with `waylon models --official`.
+See `waylon models --pretrained` for downloads, including [MobileNet V1](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet), [CNN6](https://doi.org/10.5281/zenodo.3987831) and [AST Base](https://huggingface.co/MIT/ast-finetuned-audioset-10-10-0.4593).
 
 ## EfficientNet-B3
 
-Get `encoder.safetensors` from the [Perch 2.0 PyTorch port](https://huggingface.co/matijama/perch-v2-pytorch/tree/f1171a27d83ee4a4871289daf3a846e46d6961d6).
-
 ```console
-waylon pack-weights --architecture efficientnet-b3 --source encoder.safetensors
-waylon predict --model efficientnet-b3.bpk --source recording.wav --embeddings
+waylon pack-weights --architecture efficientnet-b3 --pretrained --task embeddings
+waylon train --model efficientnet-b3.bpk --data sounds --train-backbone frozen --no-augment
 ```
 
-For classification use `--source model.safetensors --labels labels.csv` or a labeled `.bq`. For simultaneous tags add `--task tag --logit-scale 0.97 --logit-bias -10`. Calibrate thresholds locally.
+Uses the [Perch 2.0 PyTorch port](https://huggingface.co/matijama/perch-v2-pytorch). Omit `--task embeddings` to include the classifier. For tags use `--task tag --logit-scale 0.97 --logit-bias -10`. Calibrate thresholds locally.
 
 ## EfficientNet Dual
 

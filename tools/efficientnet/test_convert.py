@@ -5,15 +5,17 @@
 """Small synthetic conversion checks. No pretrained weights are needed."""
 
 import hashlib
+import io
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
-from convert import OnnxWeights, TorchWeights
+from convert import ENCODER, MODEL, OnnxWeights, TorchWeights, pretrained
 from onnx import TensorProto, helper, numpy_helper
 from safetensors.numpy import save_file
-from weights import parse_labels, read_bq, verify
+from weights import fetch, parse_labels, read_bq, verify
 
 
 def stem():
@@ -46,6 +48,27 @@ class Conversion(unittest.TestCase):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name)
+
+    def test_preset_skips_head_and_labels_for_embeddings(self):
+        with patch("convert.download") as transfer, patch("convert.fetch") as table:
+            path, labels = pretrained(self.root, "embeddings")
+            self.assertEqual((path.name, labels), ("encoder.safetensors", []))
+            self.assertEqual(transfer.call_args.args[1], ENCODER)
+            table.assert_not_called()
+            table.return_value = b"index,label\n0,click\n"
+            path, labels = pretrained(self.root, "tag")
+            self.assertEqual((path.name, labels), ("model.safetensors", ["click"]))
+            self.assertEqual(transfer.call_args.args[1], MODEL)
+
+    def test_download_size_and_digest_checks(self):
+        raw = b"abc" * 400_000
+        sha = hashlib.sha256(raw).hexdigest()
+        with patch("weights.urlopen", side_effect=lambda *a, **k: io.BytesIO(raw)):
+            self.assertEqual(fetch("mock", sha, len(raw)), raw)
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                fetch("mock", sha, len(raw) - 1)
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                fetch("mock", "0" * 64, len(raw))
 
     def test_folded_normalization(self):
         path = self.root / "source.onnx"

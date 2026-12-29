@@ -10,13 +10,15 @@ struct Entry {
     input_size: [usize; 2],
     embedding_dim: usize,
     tasks: Vec<ModelTask>,
+    pretrained: bool,
     official: bool,
 }
 
-pub fn models(task: Option<ModelTask>, official: bool, json: bool) -> Result<()> {
+pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: bool) -> Result<()> {
     let entries: Vec<_> = ModelId::value_variants()
         .iter()
         .copied()
+        .filter(|model| !pretrained || model.has_pretrained_weights())
         .filter(|model| !official || model.has_official_weights())
         .filter(|model| task.is_none_or(|t| model.supports(t)))
         .map(|architecture| {
@@ -33,6 +35,7 @@ pub fn models(task: Option<ModelTask>, official: bool, json: bool) -> Result<()>
                     .filter(|&task| architecture.supports(task))
                     .collect(),
                 official: architecture.has_official_weights(),
+                pretrained: architecture.has_pretrained_weights(),
             }
         })
         .collect();
@@ -55,7 +58,7 @@ pub fn models(task: Option<ModelTask>, official: bool, json: bool) -> Result<()>
         let name = format!(
             "{}{}",
             entry.architecture,
-            if entry.official { "*" } else { "" }
+            if entry.pretrained { "*" } else { "" }
         );
         let tasks = entry
             .tasks
@@ -68,10 +71,8 @@ pub fn models(task: Option<ModelTask>, official: bool, json: bool) -> Result<()>
             entry.window_size, entry.sample_rate
         );
     }
-    if entries.iter().any(|e| e.official) {
-        println!(
-            "\n* Pretrained weights available with 'waylon pack-weights --architecture <name> --official'"
-        );
+    if entries.iter().any(|e| e.pretrained) {
+        println!("\n* Download with 'waylon pack-weights --architecture <name> --pretrained'");
     }
     Ok(())
 }
