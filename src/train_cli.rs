@@ -85,6 +85,15 @@ struct Settings {
         help_heading = "Data loading"
     )]
     bag_size: Option<usize>,
+    /// Sample this fraction of each epoch evenly across classes (classification or tagging).
+    /// Try 0.5 for rare labels. Background clips form their own group.
+    #[arg(
+        long,
+        hide_short_help = true,
+        value_name = "FRACTION",
+        help_heading = "Data loading"
+    )]
+    balance: Option<f32>,
     /// Number of microbatches per optimizer update.
     #[arg(long, hide_short_help = true, help_heading = "Optimization")]
     accumulation: Option<usize>,
@@ -280,6 +289,7 @@ impl Settings {
         }
         assign!(
             bag_size,
+            balance,
             accumulation,
             seed,
             learning_rate,

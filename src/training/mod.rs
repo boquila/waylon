@@ -84,6 +84,9 @@ pub struct TrainOptions {
     /// Windows per weakly tagged recording. With multiple windows, each tag
     /// trains on its highest scoring window. The batch size counts recordings.
     pub bag_size: usize,
+    /// Fraction of a classification or tagging epoch sampled uniformly by class.
+    /// Background clips form their own group. Zero keeps the original shuffle.
+    pub balance: f32,
     pub accumulation: usize,
     pub learning_rate: f64,
     pub weight_decay: f32,
@@ -136,6 +139,7 @@ impl Default for TrainOptions {
             epochs: 100,
             batch_size: 8,
             bag_size: 1,
+            balance: 0.,
             accumulation: 1,
             learning_rate: 1e-3,
             weight_decay: 1e-4,
@@ -196,6 +200,14 @@ impl TrainOptions {
         ensure!(
             !self.asymmetric || matches!(task, ModelTask::Tag | ModelTask::Segment),
             "asymmetric loss requires a tag or segment dataset"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.balance),
+            "balance must be a fraction in [0,1]"
+        );
+        ensure!(
+            self.balance == 0. || matches!(task, ModelTask::Classify | ModelTask::Tag),
+            "class balancing requires classification or tagging"
         );
         ensure!(
             self.batch_size.checked_mul(self.bag_size).is_some(),

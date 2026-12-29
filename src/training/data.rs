@@ -94,6 +94,7 @@ pub(super) struct Loader<'a> {
     pub(super) remaining_pcm_mb: usize,
     cached: Option<probe::Features>,
     entries: Vec<Index>,
+    balanced_draws: usize,
     background: Option<Vec<f32>>,
     frontend: Frontend,
     augment: &'a AugmentConfig,
@@ -391,6 +392,7 @@ impl<'a> Loader<'a> {
             storage,
             remaining_pcm_mb: space / SAMPLES_PER_MIB,
             cached: None,
+            balanced_draws: (entries.len() as f64 * f64::from(options.balance)).round() as usize,
             entries,
             background,
             frontend,
@@ -408,7 +410,43 @@ impl<'a> Loader<'a> {
 
     pub fn order(&self, epoch: usize) -> Vec<usize> {
         let mut order: Vec<_> = (0..self.len()).collect();
-        order.shuffle(&mut rng(self.seed, epoch, u64::MAX));
+        let mut random = rng(self.seed, epoch, u64::MAX);
+        if self.balanced_draws < order.len() {
+            order.shuffle(&mut random);
+        }
+        if self.balanced_draws == 0 {
+            return order;
+        }
+
+        // PANNs IV-A (https://arxiv.org/abs/1912.10211). Each supported
+        // class gets one turn per shuffled round. Multilabel recordings
+        // participate in every matching bucket and retain all their tags.
+        let background = self.spec.class_names.len();
+        let mut buckets = vec![Vec::new(); background + 1];
+        for (id, recording) in self.records.iter().enumerate() {
+            if recording.labels.is_empty() {
+                buckets[background].push(id);
+            }
+            for &label in &recording.labels {
+                buckets[label].push(id);
+            }
+        }
+        buckets.retain(|bucket| !bucket.is_empty());
+        let draws = &mut order[..self.balanced_draws];
+        for (round, chunk) in draws.chunks_mut(buckets.len()).enumerate() {
+            buckets.shuffle(&mut random);
+            for (id, bucket) in chunk.iter_mut().zip(&mut buckets) {
+                // Shuffle independently, even when two classes share all clips.
+                let i = round % bucket.len();
+                if i == 0 {
+                    bucket.shuffle(&mut random);
+                }
+                *id = bucket[i];
+            }
+        }
+        if self.balanced_draws < order.len() {
+            order.shuffle(&mut random);
+        }
         order
     }
 
@@ -455,8 +493,13 @@ impl<'a> Loader<'a> {
         }
     }
 
+    #[cfg(test)]
     fn example(&self, index: usize, epoch: usize) -> Result<Example> {
-        let mut rng = rng(self.seed, epoch, index as u64);
+        self.example_at(index, epoch, index)
+    }
+
+    fn example_at(&self, index: usize, epoch: usize, stream: usize) -> Result<Example> {
+        let mut rng = rng(self.seed, epoch, stream as u64);
         let entry = &self.entries[index];
         let cfg = &self.spec.audio;
         let warmup = self.self_distill_after.is_some_and(|end| epoch <= end);
@@ -632,7 +675,7 @@ impl<'a> Loader<'a> {
         size: usize,
         prefetch: usize,
     ) -> impl Iterator<Item = Result<Batch<TensorData>>> + 's {
-        let chunks = order.chunks(size);
+        let chunks = order.chunks(size).enumerate();
         let queue = if prefetch == 0 || chunks.len() <= 1 {
             None
         } else {
@@ -640,8 +683,8 @@ impl<'a> Loader<'a> {
             let (send, receive) = std::sync::mpsc::sync_channel(prefetch.min(chunks.len()) - 1);
             let work = chunks.clone();
             scope.spawn(move || {
-                for ids in work {
-                    let batch = self.prepare(ids, epoch);
+                for (i, ids) in work {
+                    let batch = self.prepare_at(ids, epoch, i * size);
                     let failed = batch.is_err();
                     if send.send(batch).is_err() || failed {
                         break;
@@ -650,23 +693,38 @@ impl<'a> Loader<'a> {
             });
             Some(receive)
         };
-        chunks.map(move |ids| match &queue {
+        chunks.map(move |(i, ids)| match &queue {
             Some(receiver) => receiver.recv().context("training data worker stopped")?,
-            None => self.prepare(ids, epoch),
+            None => self.prepare_at(ids, epoch, i * size),
         })
     }
 
     pub fn prepare(&self, ids: &[usize], epoch: usize) -> Result<Batch<TensorData>> {
+        self.prepare_at(ids, epoch, 0)
+    }
+
+    fn prepare_at(&self, ids: &[usize], epoch: usize, offset: usize) -> Result<Batch<TensorData>> {
         if let Some(cache) = &self.cached {
             return Ok(cache.batch(self, ids));
         }
+        // Preserve the original per-recording streams for ordinary shuffles.
+        // Repeated draws need independent crops and augmentations, even when
+        // the same recording starts consecutive batches.
+        let stream = |i| {
+            if self.balanced_draws == 0 {
+                ids[i]
+            } else {
+                offset + i
+            }
+        };
         let mut rows = self.pool.install(|| {
             ids.par_iter()
-                .map(|&i| self.example(i, epoch))
+                .enumerate()
+                .map(|(i, &id)| self.example_at(id, epoch, stream(i)))
                 .collect::<Result<Vec<_>>>()
         })?;
         if self.augment.mixup > 0. {
-            let mut rng = rng(self.seed, epoch, u64::MAX - 1 - ids[0] as u64);
+            let mut rng = rng(self.seed, epoch, u64::MAX - 1 - stream(0) as u64);
             for [a, b] in rows.as_chunks_mut::<2>().0 {
                 if rng.random_bool(f64::from(self.augment.mixup)) {
                     let weight = rng.random_range(0.5..1.);
@@ -719,6 +777,117 @@ impl<'a> Loader<'a> {
 mod tests {
     use super::*;
     use crate::ModelId;
+
+    #[test]
+    fn balancing_interpolates_between_shuffled_recordings_and_classes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut data = crate::dataset::Dataset::load(crate::dataset::demo(
+            dir.path().join("clips"),
+            ModelTask::Classify,
+        )?)?;
+        let records = &mut data.train[..12];
+        for (i, record) in records.iter_mut().enumerate() {
+            record.labels = vec![usize::from(i == 0)];
+        }
+        data.class_names.push("unused".into());
+        let spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Classify, data.class_names);
+        let order = |balance, seed, epoch| -> Result<_> {
+            let options = TrainOptions {
+                balance,
+                seed,
+                workers: 1,
+                ..Default::default()
+            };
+            Ok(Loader::new(records, &spec, &options)?.order(epoch))
+        };
+        let mut original: Vec<_> = (0..records.len()).collect();
+        original.shuffle(&mut rng(42, 3, u64::MAX));
+        assert_eq!(order(0., 42, 3)?, original);
+        let half = order(0.5, 42, 3)?;
+        assert_eq!(half.len(), records.len());
+        // Three minority draws plus possibly its original shuffled slot.
+        assert!((3..=4).contains(&half.iter().filter(|&&id| id == 0).count()));
+        let full = order(1., 42, 3)?;
+        assert_eq!(full.len(), records.len());
+        assert!(full.as_chunks::<2>().0.iter().all(|pair| pair.contains(&0)));
+        assert_eq!(full.iter().filter(|&&id| id == 0).count(), 6);
+        assert_eq!(full, order(1., 42, 3)?);
+        assert_ne!(full, order(1., 43, 3)?);
+        assert_ne!(full, order(1., 42, 4)?);
+        Ok(())
+    }
+
+    #[test]
+    fn balanced_tags_keep_background_and_independent_reproducible_draws() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut data = crate::dataset::Dataset::load(crate::dataset::demo(
+            dir.path().join("tags"),
+            ModelTask::Tag,
+        )?)?;
+        let records = &mut data.train[..12];
+        for record in records.iter_mut() {
+            record.labels.clear();
+        }
+        records[0].labels = vec![0, 1];
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Tag, data.class_names);
+        spec.audio = data.audio.unwrap();
+        let run = |batch_size, workers, prefetch| -> Result<_> {
+            let options = TrainOptions {
+                balance: 1.,
+                workers,
+                batch_size,
+                ..Default::default()
+            };
+            let loader = Loader::new(records, &spec, &options)?;
+            let order = loader.order(7);
+            let mut positive = Vec::new();
+            std::thread::scope(|scope| -> Result<()> {
+                let mut ids = order.iter();
+                for batch in loader.batches(scope, &order, 7, batch_size, prefetch) {
+                    let batch = batch?;
+                    let features = batch.input.try_to_vec::<f32>()?;
+                    let width = spec.audio.n_bins * spec.audio.frames();
+                    for (row, &labels) in features
+                        .chunks_exact(width)
+                        .zip(batch.labels.as_chunks::<2>().0)
+                    {
+                        if ids.next() == Some(&0) {
+                            assert_eq!(labels, [1., 1.]);
+                            positive.push(row.to_vec());
+                        } else {
+                            assert_eq!(labels, [0., 0.]);
+                        }
+                    }
+                }
+                assert!(ids.next().is_none());
+                Ok(())
+            })?;
+            Ok(positive)
+        };
+        // Two positive buckets sharing one clip, and a background bucket.
+        let draws = run(1, 1, 0)?;
+        assert_eq!(draws.len(), 8);
+        assert!(draws.windows(2).all(|window| window[0] != window[1]));
+        assert!(draws == run(5, 3, 2)?);
+
+        for record in records.iter_mut() {
+            record.labels = vec![0, 1];
+        }
+        let options = TrainOptions {
+            balance: 1.,
+            workers: 1,
+            ..Default::default()
+        };
+        let order = Loader::new(records, &spec, &options)?.order(7);
+        assert!(
+            order
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|pair| pair[0] != pair[1])
+        );
+        Ok(())
+    }
 
     fn overlay_options() -> TrainOptions {
         TrainOptions {

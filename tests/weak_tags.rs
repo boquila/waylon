@@ -27,6 +27,8 @@ fn pooled_tag_training_preserves_recordings_on_disk_in_cache_and_on_resume() -> 
             "5",
             "--bag-size",
             "3",
+            "--balance",
+            "0.5",
             "--cache-mb",
             cache,
             "--seed",
@@ -57,6 +59,7 @@ fn pooled_tag_training_preserves_recordings_on_disk_in_cache_and_on_resume() -> 
     assert_eq!(fs::read(report("direct"))?, fs::read(report("spool"))?);
     let config = TrainingRequest::from_config(p.path().join("runs/spool/args.yaml"))?;
     assert_eq!(config.options.bag_size, 3);
+    assert_eq!(config.options.balance, 0.5);
     assert!(config.options.asymmetric);
     assert_eq!(config.options.augment.overlay, 0.6);
 
@@ -73,6 +76,8 @@ fn pooled_tag_training_preserves_recordings_on_disk_in_cache_and_on_resume() -> 
             "--no-augment",
             "--bag-size",
             "4",
+            "--balance",
+            "1",
             "--batch",
             "7",
             "--epochs",
@@ -138,4 +143,25 @@ fn asymmetric_loss_is_reserved_for_multi_label_tasks() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("asymmetric loss requires"));
     assert!(!other.path().join("runs").exists());
+}
+
+#[test]
+fn class_balance_checks_the_fraction_and_task() {
+    let args = [
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--dry-run",
+        "--balance",
+    ];
+    let classify = Project::demo("classify");
+    classify.run(&[&args[..], &["0.5"]].concat());
+    for fraction in ["1.1", "NaN"] {
+        let out = classify.invoke(&[&args[..], &[fraction]].concat());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("balance must be a fraction"));
+    }
+    let segment = Project::demo("segment").invoke(&[&args[..], &["1"]].concat());
+    assert!(String::from_utf8_lossy(&segment.stderr).contains("class balancing requires"));
 }
