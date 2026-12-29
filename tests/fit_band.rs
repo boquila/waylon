@@ -77,6 +77,32 @@ fn clips_only_frequency_edges_and_reuses_all_original_recordings() -> Result<()>
 }
 
 #[test]
+fn band_clipping_counts_only_distinct_output_boxes() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path();
+    let file = root.join("train.csv");
+    let out = root.join("fitted");
+    Audio::new(vec![0.; 16_000], 16_000)?.write_wav(root.join("a.wav"))?;
+    fs::write(
+        &file,
+        format!(
+            "{HEADER}a.wav,site,call,0,1,0,500\na.wav,site,call,0,1,10,750\na.wav,site,call,0,1,30,500\n"
+        ),
+    )?;
+    for dry_run in [true, false] {
+        let report = convert_with_options(&file, ModelTask::Detect, &out, detector(dry_run))?;
+        assert_eq!(report.clipped_events, 3);
+        assert_eq!(report.output_labels, 2);
+    }
+    assert_eq!(
+        fs::read_to_string(out.join("train.csv"))?.lines().count(),
+        3
+    );
+    assert_eq!(inspect(&out, true, 1)?.totals.labels, 2);
+    Ok(())
+}
+
+#[test]
 fn rejects_disjoint_boxes_and_never_repairs_invalid_sources() -> Result<()> {
     let temp = tempfile::tempdir()?;
     let root = temp.path();

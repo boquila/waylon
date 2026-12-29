@@ -4,7 +4,8 @@ use tempfile::tempdir;
 use waylon::{
     Audio, AudioConfig, AudioSource, ModelTask, Result,
     dataset::{
-        Dataset, InspectOptions, SplitOptions, convert, demo, inspect, inspect_with_options, split,
+        Dataset, InspectOptions, SplitOptions, convert, demo, inspect, inspect_with_options,
+        resample, split,
     },
 };
 
@@ -812,6 +813,57 @@ fn conversion_preserves_membership_and_bounds_and_handles_unsafe_class_names() -
 }
 
 #[test]
+fn single_tag_csv_keeps_its_task_after_every_transform() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let source = root.join("source");
+    for label in ["call", "sweep"] {
+        for i in 0..2 {
+            wav(&source.join(label).join(format!("{i}.wav")))?;
+        }
+    }
+    let tags = root.join("tags");
+    let splits = root.join("splits");
+    let mono = root.join("mono");
+    convert(source, ModelTask::Tag, &tags, 0., false)?;
+    split(&tags, &splits, SplitOptions::default())?;
+    resample(&tags, &mono, 8000, false)?;
+    for output in [tags, splits, mono] {
+        let csv = output.join("train.csv");
+        let table = Dataset::load(&csv)?;
+        assert_eq!(table.task, ModelTask::Tag);
+        assert_eq!(table.train, Dataset::load(output)?.train);
+        #[cfg(feature = "training")]
+        assert_eq!(Dataset::for_training(&csv, false)?.task, ModelTask::Tag);
+    }
+    Ok(())
+}
+
+#[test]
+fn whole_recording_tags_reject_invalid_event_bounds_before_dropping_them() -> Result<()> {
+    let tmp = tempdir()?;
+    let input = tmp.path().join("events.csv");
+    let output = tmp.path().join("tags");
+    wav(&tmp.path().join("a.wav"))?;
+    for (columns, bounds, reason) in [
+        ("start,end", "1,2", "duration"),
+        ("start,end,low_hz,high_hz", "1,2,100,200", "duration"),
+        ("start,end,low_hz,high_hz", "0,1,100,8100", "Nyquist"),
+    ] {
+        fs::write(
+            &input,
+            format!("path,label,{columns}\na.wav,call,{bounds}\n"),
+        )?;
+        for dry_run in [true, false] {
+            let error = convert(&input, ModelTask::Tag, &output, 0., dry_run).unwrap_err();
+            assert!(format!("{error:#}").contains(reason), "{error:#}");
+            assert!(!output.exists());
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn failed_transform_never_publishes_partial_data_or_writes_under_scanned_sources() -> Result<()> {
     let tmp = tempdir()?;
     let source = tmp.path().join("source");
@@ -826,6 +878,32 @@ fn failed_transform_never_publishes_partial_data_or_writes_under_scanned_sources
     assert!(convert(manifest, ModelTask::Classify, &dest, 0.0, false).is_err());
     assert!(!dest.exists());
     assert_eq!(fs::read_dir(tmp.path())?.count(), 2);
+    Ok(())
+}
+
+#[test]
+fn new_outputs_cannot_create_an_inferred_split() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path().join("sounds");
+    wav(&root.join("train/a.wav"))?;
+    wav(&root.join("train/b.wav"))?;
+    let before = Dataset::load(&root)?;
+    let options = SplitOptions {
+        copy: true,
+        ..Default::default()
+    };
+    for name in ["val", "Valid", "VALIDATION", "test", "Testing"] {
+        let out = root.join(name);
+        assert!(split(&root, &out, options).is_err());
+        assert!(resample(&root, out.join("nested"), 8000, true).is_err());
+        assert!(!out.exists());
+    }
+    split(&root, root.join("outputs/val"), options)?;
+    assert_eq!(Dataset::load(&root)?, before);
+
+    fs::write(root.join("data.yaml"), "task: embeddings\ntrain: train\n")?;
+    split(&root, root.join("val"), options)?;
+    assert_eq!(Dataset::load(&root)?, before);
     Ok(())
 }
 
@@ -994,6 +1072,41 @@ fn split_releases_redundant_groups_after_ensuring_training_coverage() -> Result<
         assert_eq!(data.train[0].labels, [0, 2]);
         assert_eq!(data.train[1].labels, [1, 3]);
     }
+    Ok(())
+}
+
+#[test]
+fn split_can_replace_multiple_reservations_to_free_two_groups() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let table = root.join("all.csv");
+    for i in 0..4 {
+        wav(&root.join(format!("{i}.wav")))?;
+    }
+    fs::write(
+        &table,
+        "path,labels,group\n0.wav,a|b|c|d|e,s0\n1.wav,a|b|c|f,s1\n2.wav,a|b|c|g,s2\n3.wav,d|e|f,s3\n",
+    )?;
+    let options = SplitOptions {
+        val: 0.25,
+        test: 0.25,
+        ..Default::default()
+    };
+    for seed in 0..4 {
+        let out = root.join(format!("split-{seed}"));
+        split(&table, &out, SplitOptions { seed, ..options })?;
+        let data = Dataset::load(out)?;
+        assert_eq!(
+            (data.train.len(), data.val.len(), data.test.len()),
+            (2, 1, 1)
+        );
+        assert_eq!(data.train[0].labels, [0, 1, 2, 6]);
+        assert_eq!(data.train[1].labels, [3, 4, 5]);
+    }
+
+    // Each group is removable alone, but no pair preserves every class.
+    fs::write(&table, "path,labels\n0.wav,a|b\n1.wav,a|c\n2.wav,b|c\n")?;
+    assert!(split(&table, root.join("impossible"), options).is_err());
     Ok(())
 }
 

@@ -232,7 +232,7 @@ fn unassigned_audio(root: &Path) -> Result<bool> {
     Ok(false)
 }
 
-fn folders(path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifest)> {
+fn folders(path: PathBuf, mode: Mode) -> Result<Index> {
     let (mut train, mut val, mut test) = (None, None, None);
     for entry in fs::read_dir(&path)? {
         let entry = entry?;
@@ -299,10 +299,12 @@ fn folders(path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifest)> {
         nc: None,
         audio: None,
     };
-    Ok((path, manifest))
+    let mut source = index(path, manifest, mode)?;
+    source.inferred_splits = true;
+    Ok(source)
 }
 
-fn read(requested: &Path, path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifest)> {
+fn read(requested: &Path, path: PathBuf, mode: Mode) -> Result<Index> {
     let path = if path.is_dir() {
         if let Some(yaml) = directory_manifest(&path) {
             yaml
@@ -312,7 +314,8 @@ fn read(requested: &Path, path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifes
                 Mode::Validate(task) => task,
                 _ => folder_task(&path)?,
             };
-            return standalone(&path, Some(split), task);
+            let (root, manifest) = standalone(&path, Some(split), task)?;
+            return index(root, manifest, mode);
         } else {
             return folders(path, mode);
         }
@@ -327,7 +330,7 @@ fn read(requested: &Path, path: PathBuf, mode: Mode) -> Result<(PathBuf, Manifes
         .context("missing manifest directory")?
         .join(&manifest.path);
     ensure!(root.is_dir(), "invalid dataset root {}", root.display());
-    Ok((root, manifest))
+    index(root, manifest, mode)
 }
 
 /// Keep indexing metadata out of the hot training path. Dataset writes need
@@ -338,6 +341,7 @@ pub(super) struct Index {
     pub root: PathBuf,
     pub groups: BTreeMap<PathBuf, String>,
     directories: Vec<PathBuf>,
+    inferred_splits: bool,
 }
 
 impl Index {
@@ -355,16 +359,36 @@ impl Index {
     // Writing under a scanned source would change the next dataset load.
     // Resolve the closest existing ancestor to account for symlinks.
     pub fn check_destination(&self, output: &Path) -> Result<()> {
+        let output = std::path::absolute(output)?;
         let parent = output
             .ancestors()
             .find(|p| p.exists())
-            .unwrap_or(Path::new("."));
-        let parent = fs::canonicalize(parent)?;
+            .context("missing output root")?;
+        let mut destination = fs::canonicalize(parent)?;
+        for component in output.strip_prefix(parent)?.components() {
+            if component == std::path::Component::ParentDir {
+                destination.pop();
+            } else {
+                destination.push(component);
+            }
+        }
         for directory in &self.directories {
             ensure!(
-                !parent.starts_with(directory),
+                !destination.starts_with(directory),
                 "choose an output directory outside the source split {}",
                 directory.display()
+            );
+        }
+        // Even a new directory changes folder discovery if its first component
+        // would become a split on the next load.
+        if self.inferred_splits
+            && let Ok(relative) = destination.strip_prefix(&self.root)
+            && let Some(name) = relative.iter().next()
+        {
+            ensure!(
+                !name.eq_ignore_ascii_case("train") && held_out(name).is_none(),
+                "choose an output directory outside inferred dataset splits in {}",
+                self.root.display()
             );
         }
         Ok(())
@@ -383,8 +407,7 @@ pub(super) fn load_with_mode(requested: &Path, mode: Mode) -> Result<Index> {
             !matches!(mode, Mode::Inspect(Some(_))),
             "--task applies only to a standalone CSV or TSV"
         );
-        let (root, manifest) = read(requested, path, mode)?;
-        return index(root, manifest, mode);
+        return read(requested, path, mode);
     }
 
     // Never pass split rows to the YAML parser or treat training data as held out.
@@ -499,6 +522,7 @@ fn index(root: PathBuf, manifest: Manifest, mode: Mode) -> Result<Index> {
         overlaps,
         groups,
         directories,
+        inferred_splits: false,
         root: fs::canonicalize(root)?,
     })
 }
@@ -995,15 +1019,7 @@ impl RawSplit {
                     }
                 }
                 Interval::sort_unique(&mut intervals);
-                events.sort_by(|a, b| {
-                    a.start_time
-                        .total_cmp(&b.start_time)
-                        .then_with(|| a.end_time.total_cmp(&b.end_time))
-                        .then_with(|| a.low_freq.total_cmp(&b.low_freq))
-                        .then_with(|| a.high_freq.total_cmp(&b.high_freq))
-                        .then_with(|| a.class_id.cmp(&b.class_id))
-                });
-                events.dedup();
+                Event::sort_unique(&mut events);
                 Ok(Recording {
                     path,
                     labels,

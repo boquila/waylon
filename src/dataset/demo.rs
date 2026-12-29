@@ -52,7 +52,7 @@ pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
                 } else if task == ModelTask::Segment {
                     writer.write_record(["path", "label", "start_time", "end_time"])?;
                 } else {
-                    writer.write_record(["path", "label"])?;
+                    writer.write_record(["path", "tag"])?;
                 }
                 Some(writer)
             } else {

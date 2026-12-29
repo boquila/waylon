@@ -121,6 +121,18 @@ impl Event {
             self.high_freq,
         ])
     }
+
+    fn sort_unique(events: &mut Vec<Self>) {
+        events.sort_by(|a, b| {
+            a.start_time
+                .total_cmp(&b.start_time)
+                .then_with(|| a.end_time.total_cmp(&b.end_time))
+                .then_with(|| a.low_freq.total_cmp(&b.low_freq))
+                .then_with(|| a.high_freq.total_cmp(&b.high_freq))
+                .then_with(|| a.class_id.cmp(&b.class_id))
+        });
+        events.dedup();
+    }
 }
 
 fn check_coordinates([start, end, low, high]: [f32; 4]) -> Result<()> {

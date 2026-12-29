@@ -154,7 +154,7 @@ fn partition(
     let mut counts = vec![[0usize; 3]; classes + 1];
     let mut reserved = Vec::new();
     let mut remaining = Vec::new();
-    for unit in units {
+    for unit in &units {
         if sizes[0] == 0
             || unit
                 .labels
@@ -187,6 +187,23 @@ fn partition(
         }
     }
     let held_out = usize::from(val > 0) + usize::from(test > 0);
+    // A minimal training cover need not be the smallest one. If it leaves
+    // only one group, look for a pair that can instead be held out together.
+    if held_out == 2
+        && remaining.len() == 1
+        && let Some(pair) = held_out_pair(&units, &totals)
+    {
+        let mut destinations = [1, 2];
+        if (pair[0].records.len() > pair[1].records.len()) != (val > test) {
+            destinations.swap(0, 1);
+        }
+        for (unit, split) in pair.into_iter().zip(destinations) {
+            for &index in &unit.records {
+                assignment[index] = split;
+            }
+        }
+        return Ok(assignment);
+    }
     ensure!(
         remaining.len() >= held_out,
         "too few independent groups for the requested splits while keeping every training class. Add recordings or request fewer held-out splits"
@@ -216,14 +233,49 @@ fn partition(
             .min_by(|&a, &b| cost(a).total_cmp(&cost(b)))
             .context("no eligible split for recording group")?;
         sizes[split] += unit.records.len();
-        for index in unit.records {
+        for &index in &unit.records {
             assignment[index] = split;
         }
-        for (id, amount) in unit.labels {
+        for (&id, &amount) in &unit.labels {
             counts[id][split] += amount;
         }
     }
     Ok(assignment)
+}
+
+fn held_out_pair<'a>(units: &'a [Group], totals: &[usize]) -> Option<[&'a Group; 2]> {
+    if units.len() < 3 {
+        return None;
+    }
+    let classes = totals.len() - 1; // Background does not need training coverage.
+    let mut previous = vec![None; classes];
+    let mut blocked = vec![None; units.len()];
+    let mut candidates = Vec::new();
+    for (i, unit) in units.iter().enumerate() {
+        if unit
+            .labels
+            .range(..classes)
+            .any(|(&id, &n)| n == totals[id])
+        {
+            continue;
+        }
+        // Two individually removable groups conflict only if a label occurs
+        // exclusively in those two. Each failed comparison consumes at least
+        // one such label, keeping the search linear in group-label entries.
+        for (&id, &n) in unit.labels.range(..classes) {
+            if let Some((j, count)) = previous[id]
+                && count + n == totals[id]
+            {
+                blocked[j] = Some(i);
+            }
+            previous[id] = Some((i, n));
+        }
+        if let Some(&j) = candidates.iter().find(|&&j| blocked[j] != Some(i)) {
+            return Some([&units[j], unit]);
+        }
+        candidates.push(i);
+    }
+    None
 }
 
 fn change(current: usize, add: usize, goal: f64) -> f64 {

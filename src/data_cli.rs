@@ -314,12 +314,16 @@ pub fn run(args: DataArgs) -> Result<()> {
                     let action = if dry_run { "Preview" } else { "Converted" };
                     if let Some(model) = architecture {
                         let audio = model.audio_config();
+                        let plural = |n| if n == 1 { "" } else { "s" };
                         writeln!(
                             out,
-                            "{action} {} recordings, {} events, {} clipped to {}..{} Hz ({model})",
+                            "{action} {} recording{}, {} output event{}, {} input event{} clipped to {}..{} Hz ({model})",
                             report.output_recordings,
+                            plural(report.output_recordings),
                             report.output_labels,
+                            plural(report.output_labels),
                             report.clipped_events,
+                            plural(report.clipped_events),
                             audio.f_min,
                             audio.max_hz(),
                         )?;

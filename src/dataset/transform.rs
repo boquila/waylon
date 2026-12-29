@@ -1,4 +1,4 @@
-use super::{Dataset, Interval, Recording, manifest};
+use super::{Dataset, Event, Interval, Recording, manifest};
 use crate::{
     ModelId, ModelTask, Result,
     audio::{Audio, AudioSource, MAX_WAV_SAMPLES},
@@ -39,7 +39,7 @@ pub struct TransformReport {
     pub output_recordings: usize,
     pub output_labels: usize,
     pub skipped_backgrounds: usize,
-    /// Events intersected with the target passband, counted once per box.
+    /// Input boxes clipped to the target passband, before merging duplicates.
     pub clipped_events: usize,
     pub dry_run: bool,
 }
@@ -141,8 +141,7 @@ pub fn convert_with_options(
         let data = &mut index.dataset;
         for split in [&mut data.train, &mut data.val, &mut data.test] {
             for record in split {
-                let info = AudioSource::from(&record.path).inspect()?;
-                record.check_bounds(info.source_samples, info.source_rate, data.audio.as_ref())?;
+                check_source(record, data.audio.as_ref())?;
                 record.intervals = std::mem::take(&mut record.events)
                     .into_iter()
                     .map(Interval::from)
@@ -186,7 +185,12 @@ pub fn convert_with_options(
                 }
             }
         } else if to == ModelTask::Tag {
-            report.output_labels += split.iter().map(|r| r.labels.len()).sum::<usize>();
+            for record in split {
+                if matches!(dataset.task, ModelTask::Detect | ModelTask::Segment) {
+                    check_source(record, dataset.audio.as_ref())?;
+                }
+                report.output_labels += record.labels.len();
+            }
         }
     }
     if !dry_run {
@@ -204,6 +208,11 @@ pub fn convert_with_options(
         })?;
     }
     Ok(report)
+}
+
+fn check_source(record: &Recording, frontend: Option<&AudioConfig>) -> Result<()> {
+    let info = AudioSource::from(&record.path).inspect()?;
+    record.check_bounds(info.source_samples, info.source_rate, frontend)
 }
 
 pub(super) enum Clips<'a> {
@@ -225,10 +234,9 @@ impl TransformReport {
         let (low, high) = (audio.f_min, audio.max_hz());
         for split in [&mut data.train, &mut data.val, &mut data.test] {
             for record in split {
-                let info = AudioSource::from(&record.path).inspect()?;
                 // Only replace the analysis band. Reject bad timestamps or
                 // impossible source frequencies before clipping anything.
-                record.check_bounds(info.source_samples, info.source_rate, None)?;
+                check_source(record, None)?;
                 for event in &mut record.events {
                     let (lo, hi) = (event.low_freq, event.high_freq);
                     ensure!(
@@ -240,13 +248,14 @@ impl TransformReport {
                         lo,
                         hi,
                     );
-                    self.output_labels += 1;
                     if lo < low || hi > high {
                         event.low_freq = lo.max(low);
                         event.high_freq = hi.min(high);
                         self.clipped_events += 1;
                     }
                 }
+                Event::sort_unique(&mut record.events);
+                self.output_labels += record.events.len();
             }
         }
         data.audio = Some(audio);
@@ -454,7 +463,8 @@ pub(super) fn write_mapped(
                 "low_freq",
                 "high_freq",
             ])?,
-            _ => csv.write_record(["path", "group", "label"])?,
+            ModelTask::Tag => csv.write_record(["path", "group", "tag"])?,
+            ModelTask::Classify => csv.write_record(["path", "group", "label"])?,
         }
         for (i, record) in records.iter().enumerate() {
             let id = format!("{split}/{i:06}");
