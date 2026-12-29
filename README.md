@@ -17,10 +17,10 @@ Audio classification, tagging, detection, segmentation and embeddings in Rust wi
 
 ## Quickstart
 
-From a checkout with stable Rust, train a detector on generated audio and plot its predictions.
+Train a detector on generated audio and plot its predictions.
 
 ```console
-cargo install --path . --locked
+cargo install waylon --locked
 waylon data demo --task detect --out-dir events
 waylon train --architecture tiny-cnn --data events/data.yaml --epochs 60 --learning-rate 0.003 --name detector
 waylon predict --model runs/detector/exports/best.bpk --source events/val/002.wav --plot detection.svg

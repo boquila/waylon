@@ -25,9 +25,7 @@ Try `--query a.wav b.wav --negative wind.wav --per-recording 1`. For a single se
 
 ## Rust
 
-Add `waylon = { path = "../waylon" }` under `[dependencies]` in a sibling crate.
-
-[Train a model](../examples/train.rs), then [search for similar sounds](../examples/search.rs).
+Run `cargo add waylon` in your project. From a Waylon checkout, try the [training](../examples/train.rs) and [search](../examples/search.rs) examples.
 
 ```console
 cargo run --release --example train
