@@ -421,6 +421,19 @@ fn independent_tags_and_checkpoint_operating_point() -> Result<()> {
     ]);
     let v = json(p.run(&["val", "--checkpoint", CHECKPOINT, "--json"]));
     assert_eq!(v["confidence"], 0.99);
+    let cutoff = v["best_confidence"].as_f64().unwrap() as f32;
+    let report = p.run(&["val", "--checkpoint", CHECKPOINT]);
+    assert!(report.contains(&format!("at --confidence {cutoff}")));
+    let tuned = json(p.run(&[
+        "val",
+        "--checkpoint",
+        CHECKPOINT,
+        "--confidence",
+        &cutoff.to_string(),
+        "--json",
+    ]));
+    assert_eq!(tuned["f1"], v["best_f1"]);
+    assert_eq!(tuned["map"], v["map"]);
     assert_eq!(
         json(p.run(&[
             "val",

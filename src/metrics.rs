@@ -7,7 +7,10 @@
 use crate::{Detection, ModelTask, Result, dataset::Event, event_iou, postprocess::ranked};
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, fmt};
+use std::{
+    collections::{BinaryHeap, HashSet},
+    fmt,
+};
 
 const IOUS: [f32; 10] = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95];
 
@@ -57,6 +60,12 @@ pub struct ValidationMetrics {
     pub recall: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub f1: Option<f64>,
+    /// Highest micro F1 among validation scores. Detection uses IoU 0.50.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_f1: Option<f64>,
+    /// Highest inclusive cutoff attaining `best_f1`. Omitted without a true positive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub best_confidence: Option<f32>,
     pub classes: Vec<ClassMetrics>,
 }
 
@@ -97,7 +106,11 @@ impl fmt::Display for ValidationMetrics {
             score(self.precision),
             score(self.recall),
             score(self.f1)
-        )
+        )?;
+        if let (Some(f1), Some(confidence)) = (self.best_f1, self.best_confidence) {
+            write!(out, "  best F1 {f1:.4} at --confidence {confidence}")?;
+        }
+        Ok(())
     }
 }
 
@@ -148,7 +161,13 @@ impl Class {
         self.scores.push(score);
     }
 
-    fn finish(mut self, class_id: usize, class_name: String, task: ModelTask) -> ClassMetrics {
+    fn finish(
+        &mut self,
+        class_id: usize,
+        class_name: String,
+        task: ModelTask,
+        tune: bool,
+    ) -> ClassMetrics {
         let (precision, recall, f1) = self.counts.scores();
         let support = self.counts.positives;
         let mut result = ClassMetrics {
@@ -164,10 +183,12 @@ impl Class {
             ap50: None,
             ap50_95: None,
         };
-        if support > 0 {
+        if support > 0 || tune {
             // Stable ties retain recording order, then prediction order.
             self.scores
                 .sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
+        }
+        if support > 0 {
             if task == ModelTask::Tag {
                 result.ap = Some(tag_ap(&self.scores, support));
             } else if task == ModelTask::Detect {
@@ -335,17 +356,33 @@ impl Metrics {
 
     /// Finalize class-specific curves, macro averages and micro counts.
     pub fn finish(self) -> Result<ValidationMetrics> {
+        self.finish_inner(false)
+    }
+
+    /// Also find one shared tag or detection cutoff on validation data.
+    /// Use [`Self::finish`] on test data to keep the operating point fixed.
+    pub fn finish_validation(self) -> Result<ValidationMetrics> {
+        self.finish_inner(true)
+    }
+
+    fn finish_inner(mut self, tune: bool) -> Result<ValidationMetrics> {
         ensure!(self.recordings > 0, "cannot evaluate an empty split");
+        let classify = self.task == ModelTask::Classify;
+        let tune = tune && !classify && self.classes.iter().any(|c| c.counts.positives != 0);
         let mut total = Counts::default();
         let mut classes = Vec::with_capacity(self.classes.len());
-        for (id, (state, name)) in self.classes.into_iter().zip(self.class_names).enumerate() {
+        for (id, (state, name)) in self.classes.iter_mut().zip(self.class_names).enumerate() {
             total.positives += state.counts.positives;
             total.predicted += state.counts.predicted;
             total.correct += state.counts.correct;
-            classes.push(state.finish(id, name, self.task));
+            classes.push(state.finish(id, name, self.task, tune));
         }
         let (precision, recall, f1) = total.scores();
-        let classify = self.task == ModelTask::Classify;
+        let best = if tune {
+            best_f1(&self.classes, total.positives)
+        } else {
+            None
+        };
         Ok(ValidationMetrics {
             task: self.task,
             recordings: self.recordings,
@@ -364,9 +401,45 @@ impl Metrics {
             precision: (!classify).then_some(precision),
             recall: (!classify).then_some(recall),
             f1: (!classify).then_some(f1),
+            best_f1: best.map(|(score, _)| score),
+            best_confidence: best.map(|(_, cutoff)| cutoff),
             classes,
         })
     }
+}
+
+// Merge AP's sorted lists with one cursor per class. Classes with no labels
+// still contribute false positives. Probabilities are finite and nonnegative,
+// so their bits sort numerically after unifying the two representations of zero.
+fn best_f1(classes: &[Class], positives: usize) -> Option<(f64, f32)> {
+    let cursor = |id: usize, at: usize| {
+        classes[id]
+            .scores
+            .get(at)
+            .map(|s| (s.confidence.abs().to_bits(), id, at))
+    };
+    let mut heap: BinaryHeap<_> = (0..classes.len()).filter_map(|id| cursor(id, 0)).collect();
+    let (mut predicted, mut correct) = (0, 0);
+    let mut best = (0.0, 0.0);
+    while let Some((key, id, at)) = heap.pop() {
+        predicted += 1;
+        correct += usize::from(classes[id].scores[at].hits & 1);
+        if let Some(next) = cursor(id, at + 1) {
+            heap.push(next);
+        }
+        // A cutoff includes every prediction tied at that confidence.
+        if heap.peek().is_some_and(|next| next.0 == key) {
+            continue;
+        }
+        let f1 = ratio(2 * correct, positives + predicted);
+        if f1 > best.0 {
+            best = (f1, f32::from_bits(key));
+        }
+        if correct == positives {
+            break;
+        }
+    }
+    (best.0 > 0.0).then_some(best)
 }
 
 struct Target {

@@ -90,6 +90,7 @@ impl Default for ValidationOptions {
 /// Class names must match exactly, though the orders may differ. Classification
 /// ranks all model outputs. Tagging and detection evaluate only the classes
 /// annotated by the dataset. Scores are combined once per source recording.
+/// Only the validation split reports a suggested confidence cutoff.
 pub fn validate(
     predictor: &Predictor,
     dataset: &Dataset,
@@ -195,7 +196,10 @@ pub fn validate(
             ModelTask::Embeddings => unreachable!(),
         }
     }
-    metrics.finish()
+    match options.split {
+        Split::Val => metrics.finish_validation(),
+        Split::Test => metrics.finish(),
+    }
 }
 
 fn model_class_ids(model: &[String], dataset: &[String]) -> Result<Vec<usize>> {
@@ -319,6 +323,17 @@ mod tests {
     #[test]
     fn tags_pool_once_for_the_selected_recording_and_annotated_classes() -> Result<()> {
         let (_dir, mut data, model) = fixture(ModelTask::Tag)?;
+        let val = validate(
+            &model,
+            &data,
+            ValidationOptions {
+                confidence: 1.0,
+                ..Default::default()
+            },
+        )?;
+        assert_eq!(val.f1, Some(0.0));
+        assert_eq!(val.best_f1, Some(1.0));
+        assert!(val.best_confidence.is_some_and(|p| p > 0.8 && p < 0.9));
         data.test = std::mem::take(&mut data.val);
         let result = validate(
             &model,
@@ -336,6 +351,10 @@ mod tests {
         assert_eq!(result.classes[0].true_positives, 1);
         assert_eq!(result.f1, Some(1.0));
         assert_eq!(result.map, Some(1.0));
+        assert!(result.best_f1.is_none() && result.best_confidence.is_none());
+        assert!(!result.to_string().contains("best F1"));
+        let json = serde_json::to_value(result)?;
+        assert!(json.get("best_f1").is_none() && json.get("best_confidence").is_none());
         Ok(())
     }
 
