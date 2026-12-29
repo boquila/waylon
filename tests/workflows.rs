@@ -315,6 +315,148 @@ fn inference_from_files_bytes_pcm_and_folders() -> Result<()> {
 }
 
 #[test]
+fn byol_resumes_both_networks_and_exports_only_the_encoder() -> Result<()> {
+    let p = Project::demo("classify");
+    let run = |name, epochs| {
+        p.run(&[
+            "pretrain",
+            "--architecture",
+            "tiny-cnn",
+            "--objective",
+            "byol",
+            "--data",
+            DATA,
+            "--batch",
+            "5",
+            "--accumulation",
+            "2",
+            "--seed",
+            "4",
+            "--ema",
+            "--epochs",
+            epochs,
+            "--name",
+            name,
+        ])
+    };
+    run("train", "1");
+    p.run(&[
+        "pretrain",
+        "--resume",
+        CHECKPOINT,
+        "--epochs",
+        "2",
+        "--prefetch",
+        "0",
+    ]);
+    run("reference", "2");
+    let reports = |name| fs::read_to_string(p.path().join(format!("runs/{name}/results.csv")));
+    assert_eq!(reports("train")?, reports("reference")?);
+    let last = p.path().join(CHECKPOINT);
+    let manifest: Value = serde_json::from_slice(&fs::read(last.join("manifest.json"))?)?;
+    assert_eq!(manifest["state"]["options"]["objective"], "byol");
+    assert_eq!(manifest["target_sha256"].as_str().unwrap().len(), 64);
+    assert!(
+        p.path()
+            .join("runs/train/checkpoints/best/target.bpk")
+            .is_file()
+    );
+    let deployment = p.path().join(MODEL);
+    assert!(fs::metadata(&deployment)?.len() < fs::metadata(last.join("target.bpk"))?.len());
+    let encoder = Model::new(&deployment)?;
+    assert_eq!(encoder.task(), ModelTask::Embeddings);
+    let clip = p.path().join(CLASS);
+    let features = encoder.predict_embeddings(&clip, true)?;
+    let reference = Model::new(p.path().join("runs/reference/exports/last.bpk"))?;
+    assert_eq!(features, reference.predict_embeddings(&clip, true)?);
+    let validation = json(p.run(&["val", "--checkpoint", CHECKPOINT, "--json"]));
+    assert_eq!(validation["pairs"], 8);
+    assert_eq!(
+        validation,
+        json(p.run(&[
+            "val", "--model", MODEL, "--data", DATA, "--batch", "5", "--json"
+        ]))
+    );
+    p.run(&[
+        "train",
+        "--model",
+        MODEL,
+        "--data",
+        DATA,
+        "--epochs",
+        "1",
+        "--name",
+        "probe",
+        "--train-backbone",
+        "frozen",
+        "--no-augment",
+    ]);
+    let probe = Model::new(p.path().join("runs/probe/exports/last.bpk"))?;
+    assert_eq!(features, probe.predict_embeddings(&clip, true)?);
+    fs::write(last.join("target.bpk"), b"broken")?;
+    reject(
+        &p,
+        &["pretrain", "--resume", CHECKPOINT, "--epochs", "3"],
+        "BYOL target checksum",
+    );
+    // Inference needs no training-only networks or optimizer slots.
+    p.run(&[
+        "export-checkpoint",
+        "--checkpoint",
+        CHECKPOINT,
+        "--output",
+        "encoder.bpk",
+    ]);
+    assert_eq!(
+        features,
+        Model::new(p.path().join("encoder.bpk"))?.predict_embeddings(&clip, true)?
+    );
+    Ok(())
+}
+
+#[test]
+fn embedding_objectives_validate_their_inputs_before_training() -> Result<()> {
+    let p = Project::demo("classify");
+    let init = ["--architecture", "tiny-cnn", "--data", DATA, "--dry-run"];
+    let command = |mode: &str, extra: &[&str]| p.invoke(&[&[mode][..], &init, extra].concat());
+    for (mode, flags, error) in [
+        ("train", &["--objective", "byol"][..], "--objective"),
+        ("train", &["--objective", "simclr"], "--objective"),
+        (
+            "pretrain",
+            &["--objective", "byol", "--temperature", "0.2"],
+            "--temperature",
+        ),
+        (
+            "pretrain",
+            &["--objective", "byol", "--batch", "1"],
+            "batch >= 2",
+        ),
+        (
+            "pretrain",
+            &["--objective", "byol", "--train-backbone", "frozen"],
+            "trainable backbone",
+        ),
+    ] {
+        let out = command(mode, flags);
+        assert!(!out.status.success());
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(error), "{stderr}");
+    }
+    let out = command(
+        "pretrain",
+        &["--objective", "simclr", "--temperature", "0.3"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!p.path().join("runs").exists());
+    Ok(())
+}
+
+#[test]
 fn contrastive_pretraining_frozen_probe_and_distillation() -> Result<()> {
     let p = Project::demo("classify");
     p.run(&[
@@ -1171,6 +1313,39 @@ fn two_phase_pretraining_resumes_with_auxiliary_heads() -> Result<()> {
         assert_eq!(before.class_name, after.class_name);
         assert!((before.confidence - after.confidence).abs() < 1e-4);
     }
+    Ok(())
+}
+
+#[cfg(feature = "gpu")]
+#[test]
+#[ignore = "uses WGPU and a Vulkan or Metal device"]
+fn wgpu_byol_targets_can_resume_on_cpu() -> Result<()> {
+    let p = Project::demo("embeddings");
+    p.run(&[
+        "pretrain",
+        "--architecture",
+        "tiny-cnn",
+        "--objective",
+        "byol",
+        "--device",
+        "gpu",
+        "--data",
+        DATA,
+        "--epochs",
+        "1",
+        "--batch",
+        "8",
+        "--workers",
+        "1",
+        "--no-val",
+    ]);
+    p.run(&[
+        "pretrain", "--resume", CHECKPOINT, "--device", "cpu", "--epochs", "2",
+    ]);
+    let last = p.path().join(CHECKPOINT);
+    assert!(last.join("target.bpk").is_file());
+    let model = Model::new(p.path().join(MODEL))?;
+    assert_eq!(model.task(), ModelTask::Embeddings);
     Ok(())
 }
 

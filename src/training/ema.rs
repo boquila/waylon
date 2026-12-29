@@ -1,4 +1,4 @@
-//! Exponential moving average of the deployable model, updated on device.
+//! On-device moving averages for deployment and self-supervision.
 
 use crate::{Result, models::AudioNet};
 use anyhow::ensure;
@@ -22,17 +22,8 @@ impl Ema {
     /// The checkpoint's optimizer step count also resumes the decay schedule.
     pub fn update(&mut self, model: &AudioNet, step: usize) -> Result<()> {
         let previous = std::mem::replace(self, Self::new(model));
-        let mut blend = Blend {
-            current: GradientsParams::new(),
-            decay: (0.9999 * (1. - (-(step as f64) / 2000.).exp())) as f32,
-            mismatch: false,
-        };
-        self.0.visit(&mut blend);
-        self.0 = previous.0.map(&mut blend);
-        ensure!(
-            !blend.mismatch && blend.current.is_empty(),
-            "EMA parameter identities or shapes differ from the live model"
-        );
+        let decay = (0.9999 * (1. - (-(step as f64) / 2000.).exp())) as f32;
+        self.0 = blend(previous.0, &self.0, decay, false)?;
         Ok(())
     }
 }
@@ -41,11 +32,34 @@ pub(super) fn snapshot(model: &AudioNet, ema: Option<&Ema>) -> AudioNet {
     ema.map_or(model, |average| &average.0).inference_snapshot()
 }
 
+/// Self-supervised targets estimate their own normalization statistics.
+pub(super) fn update_trainable<M: Module>(target: &mut M, online: &M, decay: f32) -> Result<()> {
+    *target = blend(target.clone(), online, decay, true)?;
+    Ok(())
+}
+
+fn blend<M: Module>(previous: M, online: &M, decay: f32, trainable_only: bool) -> Result<M> {
+    let mut blend = Blend {
+        current: GradientsParams::new(),
+        decay,
+        trainable_only,
+        mismatch: false,
+    };
+    online.visit(&mut blend);
+    let result = previous.map(&mut blend);
+    ensure!(
+        !blend.mismatch && blend.current.is_empty(),
+        "EMA parameter identities or shapes differ from the live model"
+    );
+    Ok(result)
+}
+
 // Pair weights by Burn parameter ID, including batch normalization buffers.
 // GradientsParams stores tensors of different ranks without copying to the CPU.
 struct Blend {
     current: GradientsParams,
     decay: f32,
+    trainable_only: bool,
     mismatch: bool,
 }
 
@@ -64,6 +78,13 @@ impl ModuleMapper for Blend {
         if now.dims() != param.dims() {
             self.mismatch = true;
             return param;
+        }
+        if self.trainable_only {
+            if !now.is_require_grad() {
+                return param;
+            }
+            let now = now.set_require_grad(false);
+            return param.map(|old| old.clone() + (now - old) * (1. - self.decay));
         }
         // The difference is exactly zero for frozen parameters.
         param.map(|old| now.clone() + (old - now) * self.decay)

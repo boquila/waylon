@@ -6,8 +6,8 @@ use waylon::{
     ModelId, ModelSpec, ModelTask, Result,
     augmentation::AugmentConfig,
     training::{
-        AudioOverrides, BackboneTuning, RuntimeOverrides, SelectionMetric, TrainOptions,
-        TrainingInitialization, TrainingRequest,
+        AudioOverrides, BackboneTuning, PretrainObjective, RuntimeOverrides, SelectionMetric,
+        TrainOptions, TrainingInitialization, TrainingRequest,
         runtime::{self, ValidationSource},
     },
     validation::{Split, ValidationOptions},
@@ -125,7 +125,15 @@ struct Settings {
         help_heading = "Transfer and pretraining"
     )]
     prototypes: Option<usize>,
-    /// Temperature of the self-supervised contrastive objective.
+    /// Unlabeled embedding objective. Defaults to simclr.
+    #[arg(
+        long,
+        value_enum,
+        hide_short_help = true,
+        help_heading = "Transfer and pretraining"
+    )]
+    objective: Option<PretrainObjective>,
+    /// Temperature of the SimCLR objective.
     #[arg(
         long,
         hide_short_help = true,
@@ -278,6 +286,7 @@ impl Settings {
         options.prototypes = self.prototypes.or(options.prototypes);
         options.max_detections = self.max_detections.or(options.max_detections);
         options.trim_overlap |= self.trim_overlap;
+        options.objective = self.objective.or(options.objective);
         options.asymmetric |= self.asymmetric;
         options.ema |= self.ema;
         options.cosine |= self.cosine;
@@ -307,6 +316,10 @@ impl Settings {
             median_frames,
             hysteresis,
             val_iou
+        );
+        ensure!(
+            self.temperature.is_none() || options.objective != Some(PretrainObjective::Byol),
+            "--temperature requires SimCLR pretraining"
         );
         Ok(())
     }

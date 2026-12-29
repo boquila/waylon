@@ -1,8 +1,9 @@
-//! Native supervised learning, contrastive pretraining and transfer learning.
+//! Native supervised learning, self-supervised pretraining and transfer learning.
 //!
 //! A training checkpoint retains the unfused model and the optimizer. Deployment
 //! artifacts can initialize a new training run with a different class table.
 
+pub(crate) mod byol;
 mod checkpoint;
 mod config;
 mod data;
@@ -86,6 +87,19 @@ impl std::str::FromStr for BackboneTuning {
     }
 }
 
+/// How paired augmented windows teach a shared audio encoder.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[value(rename_all = "lower")]
+pub enum PretrainObjective {
+    /// Contrast each pair with other examples in its batch (NT-Xent).
+    #[default]
+    #[value(alias = "nt-xent")]
+    SimClr,
+    /// Predict the opposite view's representation from a moving target encoder.
+    Byol,
+}
+
 /// Reproducible training settings saved with every resumable checkpoint.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -119,6 +133,9 @@ pub struct TrainOptions {
     pub augment: AugmentConfig,
     pub background: Option<PathBuf>,
     pub pretrain: bool,
+    /// Embedding objective. Defaults to SimCLR.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub objective: Option<PretrainObjective>,
     pub temperature: f32,
     /// Optional frozen model providing a second objective.
     pub teacher: Option<PathBuf>,
@@ -171,6 +188,7 @@ impl Default for TrainOptions {
             augment: AugmentConfig::default(),
             background: None,
             pretrain: false,
+            objective: None,
             temperature: 0.2,
             teacher: None,
             teacher_weight: 0.5,
@@ -192,8 +210,28 @@ impl Default for TrainOptions {
 }
 
 impl TrainOptions {
+    fn byol(&self) -> bool {
+        self.objective == Some(PretrainObjective::Byol)
+    }
+
+    // Training and checkpoint restore must build the same auxiliary modules.
+    fn init_model(
+        &self,
+        spec: &crate::ModelSpec,
+        sources: usize,
+        device: &crate::Device,
+    ) -> Result<crate::models::AudioNet> {
+        let mut net = spec.init(device)?;
+        if self.byol() {
+            net.enable_byol(spec.architecture.embedding_dim(), device);
+        } else if self.self_distill_after.is_some() {
+            net.auxiliary = Some(pretraining::AuxiliaryHeads::new(spec, sources, device)?);
+        }
+        Ok(net)
+    }
+
     /// Smallest usable microbatch. Mixup pairs recordings in the batch.
-    /// Contrastive pretraining needs at least two source windows.
+    /// Both self-supervised objectives need at least two source windows.
     pub fn minimum_batch_size(&self, task: ModelTask) -> usize {
         if task == ModelTask::Embeddings || self.augment.mixup > 0. {
             2
@@ -271,8 +309,17 @@ impl TrainOptions {
         );
         let defaults = Self::default();
         ensure!(
-            task == ModelTask::Embeddings || self.temperature == defaults.temperature,
-            "--temperature requires contrastive embedding training"
+            task == ModelTask::Embeddings || self.objective.is_none(),
+            "--objective requires embedding training. Use 'waylon pretrain'"
+        );
+        ensure!(
+            !self.byol() || self.teacher.is_none(),
+            "BYOL maintains its own target encoder. Omit --teacher"
+        );
+        ensure!(
+            (task == ModelTask::Embeddings && !self.byol())
+                || self.temperature == defaults.temperature,
+            "--temperature requires SimCLR pretraining"
         );
         ensure!(
             task == ModelTask::Detect || self.val_iou == defaults.val_iou,
@@ -291,7 +338,7 @@ impl TrainOptions {
         );
         ensure!(
             task != ModelTask::Embeddings || self.train_backbone != BackboneTuning::Frozen,
-            "contrastive learning requires a trainable backbone"
+            "embedding training requires a trainable backbone"
         );
         ensure!(
             self.teacher_weight > 0. && self.teacher_weight < 1.,
@@ -306,7 +353,7 @@ impl TrainOptions {
             self.batch_size >= self.minimum_batch_size(task),
             "{} requires batch >= 2",
             if task == ModelTask::Embeddings {
-                "contrastive learning"
+                "embedding training"
             } else {
                 "mixup"
             }

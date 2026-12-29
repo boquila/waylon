@@ -295,6 +295,8 @@ struct Projection {
 pub struct AudioNet {
     #[cfg(feature = "training")]
     pub(crate) auxiliary: Option<crate::training::pretraining::AuxiliaryHeads>,
+    #[cfg(feature = "training")]
+    pub(crate) bootstrap: Option<crate::training::byol::Heads>,
     pub encoder: Encoder,
     pub(crate) classifier_norm: Option<LayerNorm>,
     pub(crate) classifier: Option<Linear>,
@@ -316,11 +318,18 @@ pub enum Output {
 }
 
 impl AudioNet {
+    #[cfg(feature = "training")]
+    pub(crate) fn enable_byol(&mut self, dim: usize, device: &Device) {
+        self.projection = None;
+        self.bootstrap = Some(crate::training::byol::Heads::new(dim, device));
+    }
+
     /// Omit the self-supervised projector from deployable representations.
     pub(crate) fn for_inference(mut self) -> Self {
         #[cfg(feature = "training")]
         {
             self.auxiliary = None;
+            self.bootstrap = None;
         }
         self.projection = None;
         self
@@ -363,6 +372,8 @@ impl AudioNet {
         Ok(Self {
             #[cfg(feature = "training")]
             auxiliary: None,
+            #[cfg(feature = "training")]
+            bootstrap: None,
             encoder: Encoder::new(id, input, classes, device),
             classifier_norm: (labels && matches!(id, ModelId::AstTiny | ModelId::AstBase)).then(
                 || {

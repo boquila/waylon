@@ -1,10 +1,13 @@
-use super::{TrainOptions, ema::Ema};
+use super::{TrainOptions, byol::Target, ema::Ema, transfer};
 use crate::{
     Device, ModelSpec, Result, artifact, dataset::Dataset, models::AudioNet,
     validation::ValidationOptions,
 };
 use anyhow::{Context, ensure};
-use burn::optim::{AdamWConfig, ModuleOptimizer, OptimizerRecord};
+use burn::{
+    module::Module,
+    optim::{AdamWConfig, ModuleOptimizer, OptimizerRecord},
+};
 use burn_store::{BurnpackStore, ModuleSnapshot};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -16,6 +19,7 @@ use std::{
 const VERSION: u32 = 1;
 const MODEL: &str = "model.bpk";
 const EMA: &str = "ema.bpk";
+const TARGET: &str = "target.bpk";
 const OPTIMIZER: &str = "optimizer.bpk";
 
 /// A completed epoch. Keeping the measured history together with the model lets
@@ -81,6 +85,8 @@ struct Manifest {
     model_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ema_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target_sha256: Option<String>,
     optimizer_sha256: String,
 }
 
@@ -149,9 +155,14 @@ pub(super) fn save(
     state: &State,
     net: &AudioNet,
     ema: Option<&Ema>,
+    target: Option<&Target>,
     optimizer: &ModuleOptimizer,
 ) -> Result<()> {
     ensure!(state.options.ema == ema.is_some(), "inconsistent EMA state");
+    ensure!(
+        state.options.byol() == target.is_some(),
+        "inconsistent BYOL target"
+    );
     let dir = root.parent().context("missing checkpoint parent")?;
     fs::create_dir_all(dir)?;
     let stage = tempfile::Builder::new()
@@ -171,12 +182,23 @@ pub(super) fn save(
     } else {
         None
     };
+    let target_sha256 = if let Some(target) = target {
+        let path = stage.path().join(TARGET);
+        let mut store =
+            BurnpackStore::from_file(&path).metadata("waylon.format", "waylon-target-v1");
+        // Flush the target's independent normalization buffers.
+        target.0.valid().save_into(&mut store)?;
+        Some(digest(&path)?)
+    } else {
+        None
+    };
     optimizer.to_record().save(&opt)?;
     let manifest = Manifest {
         version: VERSION,
         state: state.clone(),
         model_sha256: digest(&model)?,
         ema_sha256,
+        target_sha256,
         optimizer_sha256: digest(&opt)?,
     };
     fs::write(
@@ -187,7 +209,7 @@ pub(super) fn save(
     // and hash each payload just once. Use independent files so a later edit
     // to "last" can never corrupt the retained best checkpoint.
     let best = if also_best {
-        Some(stage_copy(stage.path(), dir, ema.is_some())?)
+        Some(stage_copy(stage.path(), dir, &state.options)?)
     } else {
         None
     };
@@ -198,14 +220,19 @@ pub(super) fn save(
     Ok(())
 }
 
-fn stage_copy(source: &Path, parent: &Path, ema: bool) -> Result<tempfile::TempDir> {
+fn stage_copy(source: &Path, parent: &Path, options: &TrainOptions) -> Result<tempfile::TempDir> {
     let stage = tempfile::Builder::new()
         .prefix(".staging-")
         .tempdir_in(parent)?;
-    for name in [MODEL, OPTIMIZER, "manifest.json", EMA] {
-        if name != EMA || ema {
-            fs::copy(source.join(name), stage.path().join(name))?;
-        }
+    let files = [
+        Some(MODEL),
+        Some(OPTIMIZER),
+        Some("manifest.json"),
+        options.ema.then_some(EMA),
+        options.byol().then_some(TARGET),
+    ];
+    for name in files.into_iter().flatten() {
+        fs::copy(source.join(name), stage.path().join(name))?;
     }
     Ok(stage)
 }
@@ -215,6 +242,8 @@ fn best_manifest(path: &Path, state: &State) -> Result<Manifest> {
     ensure!(
         manifest.state.history.len() == state.best_epoch
             && manifest.state.best_epoch == state.best_epoch
+            && manifest.state.options.byol() == state.options.byol()
+            && manifest.state.options.ema == state.options.ema
             && manifest.state.spec == state.spec
             && manifest.state.dataset_fingerprint == state.dataset_fingerprint,
         "best checkpoint does not match the resumed run"
@@ -235,12 +264,13 @@ pub(super) fn best_f1_settings(path: &Path, state: &State) -> Result<Option<Vali
 pub(super) fn copy_best(source: &Path, target: &Path, state: &State) -> Result<()> {
     let parent = target.parent().context("missing checkpoint parent")?;
     fs::create_dir_all(parent)?;
-    let stage = stage_copy(source, parent, state.options.ema)?;
+    let stage = stage_copy(source, parent, &state.options)?;
     let manifest = best_manifest(stage.path(), state)?;
     for (name, hash) in [
         (MODEL, Some(manifest.model_sha256)),
         (OPTIMIZER, Some(manifest.optimizer_sha256)),
         (EMA, manifest.ema_sha256),
+        (TARGET, manifest.target_sha256),
     ] {
         if let Some(hash) = hash {
             ensure!(
@@ -272,7 +302,8 @@ fn commit(root: &Path, stage: tempfile::TempDir) -> Result<()> {
             let item = item?;
             let name = item.file_name();
             let known = matches!(name.to_str(), Some(MODEL | OPTIMIZER | "manifest.json"))
-                || (name == EMA && previous.ema_sha256.is_some());
+                || (name == EMA && previous.ema_sha256.is_some())
+                || (name == TARGET && previous.target_sha256.is_some());
             ensure!(
                 item.file_type()?.is_file() && known,
                 "refusing to replace unrecognized checkpoint content {}",
@@ -309,6 +340,10 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
     ensure!(
         state.options.ema == manifest.ema_sha256.is_some(),
         "inconsistent checkpoint EMA state"
+    );
+    ensure!(
+        state.options.byol() == manifest.target_sha256.is_some(),
+        "inconsistent checkpoint BYOL target"
     );
     state.options.validate(state.spec.task)?;
     if state.epoch_confidence.is_some() {
@@ -371,14 +406,9 @@ fn load_raw(path: &Path, device: &Device, manifest: &Manifest) -> Result<AudioNe
         &manifest.model_sha256,
         "checkpoint model",
     )?;
-    let mut net = state.spec.init(device)?;
-    if state.options.self_distill_after.is_some() {
-        net.auxiliary = Some(super::pretraining::AuxiliaryHeads::new(
-            &state.spec,
-            state.source_classes,
-            device,
-        )?);
-    }
+    let mut net = state
+        .options
+        .init_model(&state.spec, state.source_classes, device)?;
     artifact::check_applied(net.load_from(&mut BurnpackStore::from_bytes(Some(bytes)))?)?;
     Ok(net)
 }
@@ -392,12 +422,32 @@ pub(super) struct Restored {
     pub state: State,
     pub model: AudioNet,
     pub ema: Option<Ema>,
+    pub target: Option<Target>,
     pub optimizer: ModuleOptimizer,
 }
 
 pub(super) fn load(path: &Path, device: &Device) -> Result<Restored> {
     let manifest = read_manifest(path)?;
-    let model = load_raw(path, device, &manifest)?;
+    let mut model = load_raw(path, device, &manifest)?;
+    let state = &manifest.state;
+    transfer::tune(
+        &mut model,
+        state.spec.architecture,
+        state.options.train_backbone,
+    )?;
+    let target = if let Some(hash) = &manifest.target_sha256 {
+        let bytes = read_payload(&path.join(TARGET), hash, "BYOL target")?;
+        // Copy stage freezing and parameter IDs from the restored online model.
+        let mut target = Target::new(&model);
+        artifact::check_applied(
+            target
+                .0
+                .load_from(&mut BurnpackStore::from_bytes(Some(bytes)))?,
+        )?;
+        Some(target)
+    } else {
+        None
+    };
     let ema = if let Some(hash) = &manifest.ema_sha256 {
         // Clone the restored graph to keep running-buffer IDs in sync.
         let mut average = Ema::new(&model);
@@ -418,6 +468,7 @@ pub(super) fn load(path: &Path, device: &Device) -> Result<Restored> {
         state: manifest.state,
         model,
         ema,
+        target,
         optimizer,
     })
 }

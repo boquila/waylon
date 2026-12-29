@@ -1,10 +1,11 @@
 //! High-level train, resume, validation and checkpoint export entry points.
 
 pub use super::{
-    BackboneTuning, RuntimeOverrides, SelectionMetric, TrainOptions, TrainingEvent,
-    TrainingInitialization, TrainingRequest, ValidationSummary,
+    BackboneTuning, PretrainObjective, RuntimeOverrides, SelectionMetric, TrainOptions,
+    TrainingEvent, TrainingInitialization, TrainingRequest, ValidationSummary,
 };
 use super::{
+    byol::Target,
     checkpoint::{self, Epoch, State},
     data::Loader,
     ema::{self, Ema},
@@ -34,6 +35,7 @@ struct Run {
     dataset: Dataset,
     model: AudioNet,
     ema: Option<Ema>,
+    target: Option<Target>,
     optimizer: ModuleOptimizer,
     root: PathBuf,
     previous_reports: Option<PathBuf>,
@@ -111,8 +113,9 @@ fn restore(
     ensure!(request.data.is_none(), "resume uses the saved data path");
     let checkpoint::Restored {
         mut state,
-        mut model,
+        model,
         ema,
+        target,
         optimizer,
     } = checkpoint::load(path, device)?;
     ensure!(
@@ -196,15 +199,11 @@ fn restore(
         }
         root
     };
-    transfer::tune(
-        &mut model,
-        state.spec.architecture,
-        state.options.train_backbone,
-    )?;
     Ok(Run {
         state,
         model,
         ema,
+        target,
         optimizer,
         dataset,
         root,
@@ -324,19 +323,13 @@ fn initialize(
         super::distill::validate(teacher, &spec, options.teacher_temperature)?;
     }
     device.seed(options.seed);
-    let mut model = spec.init(device)?;
-    if options.self_distill_after.is_some() {
-        model.auxiliary = Some(super::pretraining::AuxiliaryHeads::new(
-            &spec,
-            dataset.train.len(),
-            device,
-        )?);
-    }
+    let mut model = options.init_model(&spec, dataset.train.len(), device)?;
     transfer::seed_classifier(&mut model, &spec, options.seed);
     if let Some((old, net)) = source {
         transfer::transfer(&mut model, &spec, net, &old)?;
     }
     transfer::tune(&mut model, spec.architecture, options.train_backbone)?;
+    let target = options.byol().then(|| Target::new(&model));
     let optimizer = checkpoint::optimizer(&options);
     // Probes never write checkpoint state. Keep them independent of the
     // full byte scans used to verify a resumable run or replay a report.
@@ -381,6 +374,7 @@ fn initialize(
         root,
         model,
         ema: None,
+        target,
         optimizer,
         previous_reports: None,
     })
@@ -484,6 +478,7 @@ fn train_inner(
         dataset,
         mut model,
         mut ema,
+        mut target,
         mut optimizer,
         root,
         previous_reports,
@@ -506,7 +501,7 @@ fn train_inner(
     let mut loader = Loader::with_limit(&dataset.train, &state.spec, options, limit)?;
     ensure!(
         state.spec.task != ModelTask::Embeddings || loader.len() >= 2,
-        "contrastive learning needs at least two training windows"
+        "embedding training needs at least two training windows"
     );
     let windows_per_epoch = loader
         .len()
@@ -564,6 +559,7 @@ fn train_inner(
                 &state,
                 &model,
                 ema.as_ref(),
+                target.as_ref(),
                 &optimizer,
             )?;
             if options.export_artifacts {
@@ -617,8 +613,11 @@ fn train_inner(
                         .next()
                         .context("missing training batch")??
                         .into_device(&ad);
-                    let loss =
-                        loss::loss(&model, batch, &state.spec, options, teacher.as_ref(), epoch)?;
+                    let loss = if let Some(target) = &target {
+                        target.loss(&model, batch.input)?
+                    } else {
+                        loss::loss(&model, batch, &state.spec, options, teacher.as_ref(), epoch)?
+                    };
                     // A transaction queues the GPU copy immediately. Single-tensor
                     // reads can defer the actual copy until the bytes are used.
                     let pending = Transaction::default()
@@ -660,6 +659,9 @@ fn train_inner(
                 }
                 model = optimizer.step(lr, model, direct.unwrap_or_else(|| accum.grads()));
                 steps += 1;
+                if let Some(target) = &mut target {
+                    target.update(&model)?;
+                }
                 if let Some(ema) = &mut ema {
                     ema.update(&model, steps)?;
                 }
@@ -759,6 +761,7 @@ fn train_inner(
                 &state,
                 &model,
                 ema.as_ref(),
+                target.as_ref(),
                 &optimizer,
             )
             .context("writing training checkpoint")?;

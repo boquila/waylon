@@ -43,7 +43,9 @@ waylon pretrain --architecture ds-cnn --data recordings --batch 8 --epochs 30 --
 waylon train --model runs/features/exports/best.bpk --data sounds --train-backbone frozen --epochs 20
 ```
 
-SimCLR needs at least two windows. `--train-backbone` accepts `frozen`, a count of final stages, or `all`. With `frozen --no-augment`, Waylon can cache features for fixed windows.
+Pretraining uses SimCLR by default. Try `--objective byol` for small batches. Both need two or more windows per batch.
+
+Tune `all` stages or just the last few with `--train-backbone 2`. Use `--train-backbone frozen --no-augment` to cache fixed features.
 
 ## Distillation
 

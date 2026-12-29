@@ -269,8 +269,9 @@ enum Command {
     Train(train_cli::TrainArgs),
     /// Learn embeddings from two augmented views of each unlabeled window.
     #[cfg(feature = "training")]
-    #[command(after_help = "Example:
-  waylon pretrain --architecture ds-cnn --data recordings --batch 8 --epochs 30")]
+    #[command(after_help = "Examples:
+  waylon pretrain --architecture ds-cnn --data recordings --batch 8 --epochs 30
+  waylon pretrain --architecture resnet --data recordings --objective byol")]
     Pretrain(train_cli::TrainArgs),
     /// Train a classifier or tagger from a frozen teacher without a dataset.
     #[cfg(feature = "training")]
