@@ -174,7 +174,13 @@ fn resuming_with_a_destination_preserves_the_original_and_earlier_best() -> Resu
         first["loss"] = 0.0.into();
         fs::write(&path, serde_json::to_vec(&saved)?)?;
     }
+    // A checkpoints-only backup should regenerate best.bpk even if the
+    // previous best wins again, preserving the original moving average.
+    let best = original.join("exports/best.bpk");
+    let saved = fs::read(&best)?;
+    fs::remove_file(&best)?;
     p.run(&["train", "--resume", last, "--epochs", "2"]);
+    assert_eq!(fs::read(best)?, saved);
     let manifest = original.join("checkpoints/last/manifest.json");
     let previous = fs::read(&manifest)?;
     let csv = fs::read(original.join("results.csv"))?;

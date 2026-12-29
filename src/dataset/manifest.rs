@@ -145,7 +145,7 @@ pub(super) fn directory_manifest(path: &Path) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-fn read(path: &Path) -> Result<(PathBuf, Manifest)> {
+fn read(path: &Path, pretrain: bool) -> Result<(PathBuf, Manifest)> {
     let path = fs::canonicalize(path)
         .with_context(|| format!("cannot open dataset {}", path.display()))?;
     let path = if path.is_dir() {
@@ -156,7 +156,12 @@ fn read(path: &Path) -> Result<(PathBuf, Manifest)> {
             let organized = path.join("train").is_dir();
             let train = if organized { "train" } else { "." };
             let manifest = Manifest {
-                task: folder_task(&path.join(train))?,
+                task: if pretrain {
+                    // Sites, dates and speakers may differ between splits.
+                    ModelTask::Embeddings
+                } else {
+                    folder_task(&path.join(train))?
+                },
                 path: ".".into(),
                 train: Sources::One(train.into()),
                 val: source("val").filter(|_| organized),
@@ -223,7 +228,11 @@ impl Index {
 }
 
 pub(super) fn load(path: &Path) -> Result<Index> {
-    let (root, manifest) = read(path)?;
+    load_with_mode(path, false)
+}
+
+pub(super) fn load_with_mode(path: &Path, pretrain: bool) -> Result<Index> {
+    let (root, manifest) = read(path, pretrain)?;
     let task = manifest.task;
     if let Some(audio) = &manifest.audio {
         audio.validate()?;

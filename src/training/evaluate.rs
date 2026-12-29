@@ -1,6 +1,6 @@
 use super::{TrainOptions, data::Loader};
 use crate::{
-    ModelTask, Predictor, Result,
+    AudioConfig, AudioSource, ModelTask, Predictor, Result,
     dataset::Dataset,
     metrics::ValidationMetrics,
     predictor::values,
@@ -54,6 +54,26 @@ impl fmt::Display for ValidationSummary {
 /// The comparison set defines the metric independently of the compute batch.
 pub(super) const RETRIEVAL_GROUP: usize = 8;
 
+/// One recording can cover several windows. Stop as soon as the first
+/// window overflows, without spooling a long recording or retaining PCM.
+pub(super) fn single_validation_window(dataset: &Dataset, audio: &AudioConfig) -> Result<bool> {
+    let [recording] = dataset.val.as_slice() else {
+        return Ok(false);
+    };
+    let size = audio.window_samples();
+    let mut seen = 0;
+    let probe = AudioSource::from(&recording.path).visit_samples(audio.sample_rate, |block| {
+        seen += block.len();
+        ensure!(seen <= size, "window probe complete");
+        Ok(())
+    });
+    if seen > size {
+        return Ok(false);
+    }
+    probe?;
+    Ok(true)
+}
+
 /// For self-supervision, retrieve each view's partner in a fixed group of
 /// eight shuffled pairs. A final singleton joins the preceding group.
 /// The compute batch controls only how many pairs the encoder sees at once.
@@ -61,6 +81,15 @@ pub fn evaluate(
     predictor: &Predictor,
     dataset: &Dataset,
     options: ValidationOptions,
+) -> Result<ValidationSummary> {
+    evaluate_with_cache(predictor, dataset, options, usize::MAX)
+}
+
+pub(super) fn evaluate_with_cache(
+    predictor: &Predictor,
+    dataset: &Dataset,
+    options: ValidationOptions,
+    remaining_pcm_mb: usize,
 ) -> Result<ValidationSummary> {
     if predictor.task() != ModelTask::Embeddings {
         return validation::validate(predictor, dataset, options)
@@ -73,12 +102,18 @@ pub fn evaluate(
     );
     ensure!(options.batch > 0, "batch must be positive");
     let records = options.split.recordings(dataset)?;
-    let config = TrainOptions {
+    let mut config = TrainOptions {
         seed: 1627,
         batch_size: options.batch,
         ..Default::default()
     };
+    config.cache_mb = config.cache_mb.min(remaining_pcm_mb);
     let loader = Loader::new(records, predictor.spec(), &config)?;
+    ensure!(
+        loader.len() >= 2,
+        "{} split needs at least two held-out windows for embedding retrieval",
+        options.split
+    );
     retrieval(&loader.order(0), options.batch, |ids| {
         let batch = loader.prepare(ids, 0)?.into_device(&predictor.device);
         Ok(predictor.net.encoder.forward(batch.input))

@@ -8,7 +8,7 @@ use super::{
     checkpoint::{self, Epoch, State},
     data::Loader,
     ema::{self, Ema},
-    evaluate::{RETRIEVAL_GROUP, evaluate},
+    evaluate::{RETRIEVAL_GROUP, evaluate, evaluate_with_cache, single_validation_window},
     loss, report, transfer,
 };
 use crate::{
@@ -21,6 +21,7 @@ use anyhow::{Context, ensure};
 use burn::{
     module::Module,
     optim::{GradientsAccumulator, GradientsParams, ModuleOptimizer},
+    tensor::{Transaction, read_sync},
 };
 use std::{
     fs,
@@ -78,6 +79,24 @@ fn check_background(options: &TrainOptions, dataset: &Dataset) -> Result<()> {
     Ok(())
 }
 
+fn checkpoint_dataset(state: &State) -> Result<Dataset> {
+    let dataset = Dataset::for_training(&state.data, state.options.pretrain)?;
+    if checkpoint::fingerprint(&dataset)? == state.dataset_fingerprint {
+        return Ok(dataset);
+    }
+    // Older pretraining runs hashed nested folder names as class labels.
+    // Accept that layout only if the original full fingerprint still matches.
+    if state.options.pretrain
+        && dataset.task == ModelTask::Embeddings
+        && let Ok(previous) = Dataset::load(&state.data)
+        && previous.task == ModelTask::Classify
+        && checkpoint::fingerprint(&previous)? == state.dataset_fingerprint
+    {
+        return Ok(previous);
+    }
+    anyhow::bail!("training dataset has changed since this checkpoint")
+}
+
 fn restore(
     path: &Path,
     request: &TrainingRequest,
@@ -99,7 +118,7 @@ fn restore(
         !request.options.pretrain || state.spec.task == ModelTask::Embeddings,
         "pretrain --resume requires an embedding checkpoint"
     );
-    let dataset = Dataset::load(&state.data)?;
+    let dataset = checkpoint_dataset(&state)?;
     check_background(&state.options, &dataset)?;
     for (name, file, expected) in [
         ("teacher", &state.options.teacher, &state.teacher_sha256),
@@ -114,10 +133,6 @@ fn restore(
             "the {name} has changed since this checkpoint"
         );
     }
-    ensure!(
-        checkpoint::fingerprint(&dataset)? == state.dataset_fingerprint,
-        "training dataset changed since this checkpoint"
-    );
     let last_epoch = state.history.len();
     if state.options.validation_enabled && request.resume_overrides.no_val {
         // The previous AP or accuracy cannot be compared to negative loss.
@@ -282,6 +297,17 @@ fn initialize(
         TrainingInitialization::Resume(_) => unreachable!(),
     };
     spec.audio = options.audio.resolve(&spec.audio, source.is_some())?;
+    if options.validation_enabled
+        && task == ModelTask::Embeddings
+        && !request.dry_run
+        && !benchmark
+        && single_validation_window(&dataset, &spec.audio)?
+    {
+        notify(TrainingEvent::Notice {
+            message: "Only one validation window. Embedding retrieval needs at least two. Selecting checkpoints by training loss.",
+        })?;
+        options.validation_enabled = false;
+    }
     if let Some(n) = options.prototypes {
         spec.prototypes = n;
     } else if options.self_distill_after.is_some() && spec.prototypes == 0 {
@@ -471,6 +497,10 @@ fn train_inner(
         })
     };
     let mut loader = Loader::with_limit(&dataset.train, &state.spec, options, limit)?;
+    ensure!(
+        state.spec.task != ModelTask::Embeddings || loader.len() >= 2,
+        "contrastive learning needs at least two training windows"
+    );
     let windows_per_epoch = loader
         .len()
         .checked_mul(options.bag_size)
@@ -565,7 +595,9 @@ fn train_inner(
             let depth = if request.dry_run { 0 } else { options.prefetch };
             let mut batches = loader.batches(scope, &order, epoch, options.batch_size, depth);
             for group in order.chunks(options.batch_size * options.accumulation) {
+                let accumulate = group.len() > options.batch_size;
                 let mut accum = GradientsAccumulator::<AudioNet>::new();
+                let mut direct = None;
                 for chunk in group.chunks(options.batch_size) {
                     let batch = batches
                         .next()
@@ -573,15 +605,27 @@ fn train_inner(
                         .into_device(&ad);
                     let loss =
                         loss::loss(&model, batch, &state.spec, options, teacher.as_ref(), epoch)?;
-                    let value = loss.clone().into_scalar::<f64>();
+                    // A transaction queues the GPU copy immediately. Single-tensor
+                    // reads can defer the actual copy until the bytes are used.
+                    let pending = Transaction::default()
+                        .register(loss.clone())
+                        .execute_async();
+                    let weighted = if accumulate {
+                        loss * (chunk.len() as f64 / group.len() as f64)
+                    } else {
+                        loss
+                    };
+                    let gradients = GradientsParams::from_grads(weighted.backward(), &model);
+                    let value = read_sync(pending)?
+                        .pop()
+                        .context("missing training loss")?
+                        .try_into_scalar::<f64>()?;
                     ensure!(
                         value.is_finite(),
                         "non-finite loss at epoch {epoch}, step {steps}"
                     );
                     loss_sum += value * chunk.len() as f64;
                     seen += chunk.len();
-                    let weighted = loss * (chunk.len() as f64 / group.len() as f64);
-                    let gradients = GradientsParams::from_grads(weighted.backward(), &model);
                     ensure!(
                         !gradients.is_empty(),
                         "training objective produced no gradients"
@@ -590,12 +634,17 @@ fn train_inner(
                         notify(TrainingEvent::DryRun { loss: value })?;
                         return Ok(model);
                     }
-                    accum.accumulate(&model, gradients);
+                    if accumulate {
+                        accum.accumulate(&model, gradients);
+                    } else {
+                        // Avoid visiting every parameter twice for a single batch.
+                        direct = Some(gradients);
+                    }
                 }
                 if options.ema && ema.is_none() {
                     ema = Some(Ema::new(&model));
                 }
-                model = optimizer.step(lr, model, accum.grads());
+                model = optimizer.step(lr, model, direct.unwrap_or_else(|| accum.grads()));
                 steps += 1;
                 if let Some(ema) = &mut ema {
                     ema.update(&model, steps)?;
@@ -649,7 +698,9 @@ fn train_inner(
                 Some(cache) => {
                     ValidationSummary::Supervised(cache.evaluate(&predictor, &dataset, validation)?)
                 }
-                None => evaluate(&predictor, &dataset, validation)?,
+                None => {
+                    evaluate_with_cache(&predictor, &dataset, validation, loader.remaining_pcm_mb)?
+                }
             })
         } else {
             None
@@ -719,6 +770,12 @@ fn train_inner(
     }
     if benchmark.is_none() {
         let best_model = root.join("exports/best.bpk");
+        // A resume may start with only the checkpoint directory. If no new
+        // epoch won, restore the historical best before reporting its path.
+        if options.export_artifacts && !best_model.is_file() {
+            export(root.join("checkpoints/best"), &best_model)
+                .context("restoring the best model export")?;
+        }
         notify(TrainingEvent::Finish {
             run_dir: &root,
             epochs: state.history.len(),
@@ -799,17 +856,14 @@ pub fn validate_with_options(
     options: ValidationOptions,
 ) -> Result<ValidationSummary> {
     let (model, ds) = match source {
-        ValidationSource::Model { model, data } => (
-            Predictor::new_on_device(model, device)?,
-            Dataset::load(data)?,
-        ),
+        ValidationSource::Model { model, data } => {
+            let model = Predictor::new_on_device(model, device)?;
+            let dataset = Dataset::for_training(data, model.task() == ModelTask::Embeddings)?;
+            (model, dataset)
+        }
         ValidationSource::Checkpoint(path) => {
             let (state, net) = checkpoint::load_for_inference(&path, &device)?;
-            let dataset = Dataset::load(&state.data)?;
-            ensure!(
-                checkpoint::fingerprint(&dataset)? == state.dataset_fingerprint,
-                "checkpoint dataset has changed"
-            );
+            let dataset = checkpoint_dataset(&state)?;
             (
                 Predictor::from_parts(state.spec, net, PredictOptions::default(), device)?,
                 dataset,

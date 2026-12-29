@@ -749,6 +749,131 @@ fn unlabeled_folder_needs_no_yaml_for_pretraining_or_resume() -> Result<()> {
 }
 
 #[test]
+fn pretraining_allows_distinct_site_folders_in_each_split() -> Result<()> {
+    let p = Project::demo("classify");
+    let sites = p.path().join("sites");
+    for (i, path) in ["train/a", "val/b", "test/c"].iter().enumerate() {
+        let dir = sites.join(path);
+        fs::create_dir_all(&dir)?;
+        for j in 0..2 {
+            let source = format!("demo/train/low/00{}.wav", 2 * i + j);
+            fs::copy(p.path().join(source), dir.join(format!("{j}.wav")))?;
+        }
+    }
+    let dataset = waylon::dataset::Dataset::for_training(&sites, true)?;
+    assert_eq!(dataset.task, ModelTask::Embeddings);
+    assert!(dataset.class_names.is_empty());
+    assert!(waylon::dataset::Dataset::for_training(&sites, false).is_err());
+    let manifest = sites.join("explicit.yaml");
+    fs::write(&manifest, "train: train\nval: val\n")?;
+    assert!(waylon::dataset::Dataset::for_training(&manifest, true).is_err());
+    p.run(&[
+        "pretrain",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "sites",
+        "--epochs",
+        "1",
+        "--batch",
+        "-1",
+    ]);
+    p.run(&["train", "--resume", CHECKPOINT, "--epochs", "2"]);
+    for source in [
+        &["--checkpoint", CHECKPOINT][..],
+        &["--model", MODEL, "--data", "sites"][..],
+    ] {
+        let report = json(p.run(&[&["val", "--split", "test", "--json"], source].concat()));
+        assert_eq!(report["pairs"], 2);
+    }
+    fs::copy(p.path().join(CLASS), sites.join("train/a/1.wav"))?;
+    reject(
+        &p,
+        &["val", "--checkpoint", CHECKPOINT],
+        "dataset has changed",
+    );
+    Ok(())
+}
+
+#[test]
+fn pretraining_can_restore_a_legacy_class_folder_fingerprint() -> Result<()> {
+    let p = Project::demo("classify");
+    // Reproduce the class table that older implicit-folder loaders hashed.
+    fs::write(p.path().join(DATA), "train: train\nval: val\n")?;
+    p.run(&[
+        "pretrain",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+    ]);
+    fs::rename(p.path().join(DATA), p.path().join("demo/old.yaml"))?;
+    p.run(&["pretrain", "--resume", CHECKPOINT, "--epochs", "2"]);
+    p.run(&["val", "--checkpoint", CHECKPOINT]);
+    Ok(())
+}
+
+#[test]
+fn pretraining_counts_held_out_windows_after_resampling() -> Result<()> {
+    let p = Project::demo("embeddings");
+    let root = p.path().join("demo");
+    let data = "task: embeddings\ntrain: [train/000.wav, train/001.wav]\nval: val/000.wav\ntest: val/001.wav\n";
+    fs::write(root.join("single.yaml"), data)?;
+    // At 16 kHz, val fits one 5120-sample window exactly. Test needs a tail.
+    Audio::new(vec![0.1; 2561], 8000)?.write_wav(root.join("val/001.wav"))?;
+    let train = [
+        "pretrain",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo/single.yaml",
+        "--epochs",
+        "1",
+        "--cache-mb",
+        "0",
+        "--json",
+    ];
+    let output = p.run(&[&train[..], &["--window-size", "0.32", "--stride", "0.16"]].concat());
+    assert!(output.contains("Only one validation window"));
+    let run = p.path().join("runs/train");
+    let settings: Value = serde_yaml::from_slice(&fs::read(run.join("args.yaml"))?)?;
+    assert_eq!(settings["training"]["validation_enabled"], false);
+    assert!(!run.join("validation.jsonl").exists());
+    p.run(&["pretrain", "--resume", CHECKPOINT, "--epochs", "2"]);
+    reject(
+        &p,
+        &["val", "--checkpoint", CHECKPOINT],
+        "val split needs at least two held-out windows",
+    );
+    let report = json(p.run(&[
+        "val",
+        "--checkpoint",
+        CHECKPOINT,
+        "--split",
+        "test",
+        "--json",
+    ]));
+    assert_eq!(report["pairs"], 2);
+
+    // The shorter model window makes the original held-out clip scorable.
+    p.run(&[&train[..], &["--window-size", "0.16", "--name", "short"]].concat());
+    let log = fs::read_to_string(p.path().join("runs/short/validation.jsonl"))?;
+    assert_eq!(json(log)["metrics"]["pairs"], 2);
+    fs::write(
+        root.join("single.yaml"),
+        "task: embeddings\ntrain: train/000.wav\n",
+    )?;
+    reject(
+        &p,
+        &[&train[..], &["--dry-run"]].concat(),
+        "two training windows",
+    );
+    Ok(())
+}
+
+#[test]
 fn automatic_batch_probes_without_writing_to_the_run_directory() -> Result<()> {
     let p = Project::demo("classify");
     let args = [

@@ -139,7 +139,7 @@ fn search(
 
 pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool) -> Result<usize> {
     let data = request.data.clone().context("missing dataset")?;
-    let dataset = Dataset::load(&data)?;
+    let dataset = Dataset::for_training(&data, request.options.pretrain)?;
     let task = if request.options.pretrain {
         ModelTask::Embeddings
     } else {

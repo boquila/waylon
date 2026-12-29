@@ -1,9 +1,10 @@
 use super::BackboneTuning;
-use crate::{ModelId, ModelSpec, Result, models::AudioNet, predictor::values};
+use crate::{ModelId, ModelSpec, Result, models::AudioNet};
+use anyhow::ensure;
 use burn::{
-    module::{Module, Param},
+    module::{Module, ModuleVisitor, Param},
     nn::{Linear, conv::Conv2d},
-    tensor::{Tensor, TensorData},
+    tensor::{IndexingUpdateOp, Int, Tensor, TensorData},
 };
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -15,7 +16,7 @@ pub(super) fn seed_classifier(net: &mut AudioNet, spec: &ModelSpec, seed: u64) {
     let Some(head) = &mut net.classifier else {
         return;
     };
-    let [dim, n] = head.weight.dims();
+    let [dim, n] = head.weight.lazy_shape().dims();
     let bound = (dim as f32).sqrt().recip();
     let mut weights = vec![0f32; dim * n];
     let mut bias = vec![0f32; n];
@@ -30,7 +31,7 @@ pub(super) fn seed_classifier(net: &mut AudioNet, spec: &ModelSpec, seed: u64) {
         }
         bias[column] = rng.random_range(-bound..bound);
     }
-    let device = head.weight.device();
+    let device = head.weight.lazy_device();
     head.weight = Param::from_data(TensorData::new(weights, [dim, n]), &device);
     head.bias = Some(Param::from_data(TensorData::new(bias, [n]), &device));
 }
@@ -41,25 +42,39 @@ fn remap<const D: usize>(
     axis: usize,
     ids: &[Option<usize>],
 ) -> Result<()> {
-    let shape = dst.dims();
-    let old_shape = src.dims();
-    let mut data = values(dst.val())?;
-    let old = values(src.val())?;
-    let stride: usize = shape[axis + 1..].iter().product();
-    let group = shape[axis] * stride;
-    let old_group = old_shape[axis] * stride;
-    for (new_row, old_row) in data
-        .chunks_exact_mut(group)
-        .zip(old.chunks_exact(old_group))
-    {
-        for (i, id) in ids.iter().enumerate() {
-            if let Some(j) = *id {
-                new_row[i * stride..(i + 1) * stride]
-                    .copy_from_slice(&old_row[j * stride..(j + 1) * stride]);
-            }
-        }
+    let shared = ids.iter().flatten().count();
+    if shared == 0 {
+        return Ok(());
     }
-    *dst = Param::from_data(TensorData::new(data, shape), &dst.device());
+    // Validate before indexing. Some device kernels omit bounds checks.
+    let mut shape = src.lazy_shape();
+    let width = shape[axis];
+    shape[axis] = ids.len();
+    ensure!(
+        shape == dst.lazy_shape() && ids.iter().flatten().all(|&i| i < width),
+        "incompatible output head for class transfer"
+    );
+    // Gather only the shared classes on the device. Source prototype tables
+    // can be hundreds of MB even when the new classifier has just two labels.
+    let device = dst.lazy_device();
+    let index = |v: Vec<i64>| Tensor::<1, Int>::from_data(TensorData::new(v, [shared]), &device);
+    let mut weights = src.val();
+    if !ids.iter().flatten().copied().eq(0..width) {
+        let take = index(ids.iter().flatten().map(|&id| id as i64).collect());
+        weights = weights.select(axis, take);
+    }
+    if shared != ids.len() {
+        let put = index(
+            ids.iter()
+                .enumerate()
+                .filter_map(|(i, id)| id.map(|_| i as i64))
+                .collect(),
+        );
+        weights = dst
+            .val()
+            .select_assign(axis, put, weights, IndexingUpdateOp::Assign);
+    }
+    *dst = Param::from_tensor(weights.detach());
     Ok(())
 }
 
@@ -145,6 +160,19 @@ pub(super) fn tune(net: &mut AudioNet, id: ModelId, mode: BackboneTuning) -> Res
         BackboneTuning::All => {}
         BackboneTuning::Last(n) => net.encoder.freeze_before_last(id, n)?,
         BackboneTuning::Frozen => {
+            // Preparing a frozen cache calls valid(), which materializes lazy
+            // weights. Initialize the random heads under the same seed even
+            // when the cache is disabled or too small for this dataset.
+            struct Initialize;
+            impl ModuleVisitor for Initialize {
+                fn visit_float<const D: usize>(&mut self, param: &Param<Tensor<D>>) {
+                    if !param.is_initialized() {
+                        drop(param.val());
+                    }
+                }
+            }
+            net.prototypes.visit(&mut Initialize);
+            net.multihead.visit(&mut Initialize);
             if let Some(model) = &mut net.encoder.yolo11 {
                 model.freeze_first(id.backbone_stages());
                 return Ok(());
@@ -162,7 +190,65 @@ pub(super) fn tune(net: &mut AudioNet, id: ModelId, mode: BackboneTuning) -> Res
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Device, ModelId, ModelTask};
+    use crate::{Device, ModelId, ModelTask, predictor::values};
+
+    #[test]
+    fn unrelated_prototypes_stay_lazy_until_frozen_setup() -> Result<()> {
+        let d = Device::flex().autodiff();
+        let build = |name: &str| -> Result<_> {
+            let mut spec =
+                ModelSpec::new(ModelId::EfficientNetB0, ModelTask::Tag, vec![name.into()]);
+            spec.prototypes = 4;
+            Ok((spec.init(&d)?, spec))
+        };
+        let (old, before) = build("old")?;
+        let original = old.prototypes.as_ref().unwrap().weight.clone();
+        let (mut new, after) = build("new")?;
+        transfer(&mut new, &after, old, &before)?;
+        assert!(!original.is_initialized());
+        assert!(!new.prototypes.as_ref().unwrap().weight.is_initialized());
+        tune(&mut new, after.architecture, BackboneTuning::Frozen)?;
+        assert!(new.prototypes.unwrap().weight.is_initialized());
+        Ok(())
+    }
+
+    #[test]
+    fn sparse_columns_remain_trainable_and_detached_from_source() -> Result<()> {
+        let d = Device::flex().autodiff();
+        let src = Param::<Tensor<2>>::from_data([[1., 2., 3., 4.], [5., 6., 7., 8.]], &d);
+        let mut dst = Param::from_data([[10., 11., 12.], [13., 14., 15.]], &d);
+        remap(&mut dst, &src, 1, &[Some(3), None, Some(1)])?;
+        assert_eq!(values(dst.val())?, [4., 11., 2., 8., 14., 6.]);
+        let grads = dst.val().sum().backward();
+        assert_eq!(values(dst.val().grad(&grads).unwrap())?, [1.; 6]);
+        assert!(src.val().grad(&grads).is_none());
+        remap(&mut dst, &src, 1, &[Some(2), Some(3), Some(1)])?;
+        assert_eq!(values(dst.val())?, [3., 4., 2., 7., 8., 6.]);
+        assert!(remap(&mut dst, &src, 1, &[Some(4), None, None]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn net2d_always_transfers_its_background_row() -> Result<()> {
+        let d = Device::flex().autodiff();
+        let old_spec = ModelSpec::new(ModelId::Net2d, ModelTask::Detect, vec!["old".into()]);
+        let mut old = old_spec.init(&d)?;
+        let classifier = &mut old.encoder.net2d.as_mut().unwrap().classifier;
+        classifier.bias = Some(Param::from_data([-3., 5.], &d));
+        let new_spec = ModelSpec::new(
+            ModelId::Net2d,
+            ModelTask::Detect,
+            vec!["first".into(), "second".into()],
+        );
+        let mut new = new_spec.init(&d)?;
+        transfer(&mut new, &new_spec, old, &old_spec)?;
+        let classifier = &new.encoder.net2d.unwrap().classifier;
+        assert_eq!(
+            values(classifier.bias.as_ref().unwrap().val())?,
+            [0., 0., 5.]
+        );
+        Ok(())
+    }
 
     #[test]
     fn old_columns_follow_names_and_new_columns_depend_only_on_name_and_seed() {

@@ -46,6 +46,8 @@ pub(super) struct Loader<'a> {
     /// Each selected cache slot maps to (recording, resampled start).
     spans: Vec<(usize, usize)>,
     storage: Vec<Storage>,
+    /// Whole MiB left for the embedding validation loader after caching training PCM.
+    pub(super) remaining_pcm_mb: usize,
     cached: Option<probe::Features>,
     entries: Vec<Index>,
     background: Option<Vec<f32>>,
@@ -271,7 +273,8 @@ impl<'a> Loader<'a> {
         let cfg = &spec.audio;
         let size = cfg.window_samples();
         let stride = cfg.stride_samples();
-        let mut space = options.cache_mb.saturating_mul(1024 * 1024) / 4;
+        const SAMPLES_PER_MIB: usize = 1024 * 1024 / size_of::<f32>();
+        let mut space = options.cache_mb.saturating_mul(SAMPLES_PER_MIB);
         let localized = matches!(spec.task, ModelTask::Detect | ModelTask::Segment);
         let tiled = localized || spec.task == ModelTask::Embeddings;
         let bag_size = options.bag_size;
@@ -322,12 +325,6 @@ impl<'a> Loader<'a> {
             storage.push(cached);
         }
         ensure!(!entries.is_empty(), "no training examples");
-        if spec.task == ModelTask::Embeddings {
-            ensure!(
-                entries.len() >= 2,
-                "contrastive learning needs at least two training windows"
-            );
-        }
         let background = options
             .background
             .as_ref()
@@ -348,6 +345,7 @@ impl<'a> Loader<'a> {
             },
             spans,
             storage,
+            remaining_pcm_mb: space / SAMPLES_PER_MIB,
             cached: None,
             entries,
             background,

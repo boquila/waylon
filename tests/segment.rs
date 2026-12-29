@@ -91,7 +91,7 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
     let changed = p.invoke(&["train", "--resume", last, "--epochs", "3"]);
     assert!(!changed.status.success());
     let error = String::from_utf8_lossy(&changed.stderr);
-    assert!(error.contains("training dataset changed"), "{error}");
+    assert!(error.contains("training dataset has changed"), "{error}");
     Ok(())
 }
 

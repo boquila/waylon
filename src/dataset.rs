@@ -227,9 +227,14 @@ impl Dataset {
         Ok(manifest::load(path.as_ref())?.disjoint()?.dataset)
     }
 
+    /// Load data as the trainer does. For pretraining, treat nested folders
+    /// as unlabeled collections. Explicit manifests keep their declared task.
     #[cfg(feature = "training")]
-    pub(crate) fn for_training(path: &Path, pretrain: bool) -> Result<Self> {
-        let dataset = Self::load(path)?;
+    pub fn for_training(path: impl AsRef<Path>, pretrain: bool) -> Result<Self> {
+        let path = path.as_ref();
+        let dataset = manifest::load_with_mode(path, pretrain)?
+            .disjoint()?
+            .dataset;
         // A stray WAV next to class folders must not silently switch a
         // supervised CLI run to a contrastive objective.
         ensure!(
