@@ -1,1 +1,15 @@
 /target
+/.waylon-local
+/runs
+*.bpk
+*.bq
+*.tflite
+*.h5
+*.hdf5
+*.keras
+*.safetensors
+*.onnx
+*.pth
+*.pt
+__pycache__/
+.venv/

@@ -1,0 +1,18 @@
+pretrained: efficientnet-dual
+data: ../../.waylon-local/field/tag
+training:
+  train_backbone: frozen
+  epochs: 30
+  batch_size: 32
+  learning_rate: 0.003
+  cosine: true
+  augment:
+    gain_db: 0
+    shift: 0
+    noise_snr_db: null
+    time_mask: 0
+    frequency_mask: 0
+  seed: 42
+  workers: 6
+  prefetch: 3
+  checkpoint_interval: 5

@@ -1,0 +1,32 @@
+architecture: resnet
+data: ../../.waylon-local/field/segment
+training:
+  audio:
+    sample_rate: 32000
+    window_size: 5
+    stride: 2.5
+    n_fft: 1024
+    win_length: 800
+    hop_length: 320
+    n_bins: 96
+    f_min: 120
+    f_max: 12500
+    compression: pcen
+  epochs: 30
+  batch_size: 32
+  learning_rate: 0.002
+  asymmetric: true
+  cosine: true
+  ema: true
+  select: best-f1
+  median_frames: 3
+  augment:
+    speed: 0.05
+    time_mask: 0.03
+    frequency_mask: 0.03
+    overlay: 0.35
+  seed: 42
+  workers: 6
+  cache_mb: 2048
+  prefetch: 3
+  checkpoint_interval: 6

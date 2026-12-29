@@ -1,0 +1,44 @@
+# Waylon
+
+Use stable Rust from the crate root. CPU is the default.
+Keep `target/` disposable. Save training runs in `runs/` and private data, weights and logs in `.waylon-local/`.
+For benchmarks, read `.waylon-local/HANDOFF.md` if present.
+
+## Where to start
+
+| Change | Under `src/` |
+| --- | --- |
+| CLI and API | `main.rs`, `*_cli.rs`, `lib.rs` |
+| Models | `catalog.rs` names and tasks, `models/mod.rs` families and heads |
+| Weights | `artifact.rs` Burnpacks, `import.rs` conversion, `export.rs` ONNX |
+| Input | `audio.rs` windows, `features.rs` spectrograms, `dataset/` labels and splits |
+| Training | In `training/`, follow `runtime.rs` → `data.rs` → `loss.rs`. Resume in `checkpoint.rs` |
+| Inference | `predictor.rs` batching, `predictor/` scores, `postprocess.rs` boxes |
+| Evaluation | `validation.rs`, `metrics.rs`, `bench_cli.rs` |
+
+## Editing
+
+- Trace callers. Fix shared behavior once. Use enums for mutually exclusive states.
+- Keep graphs in Rust/Burn. For new models, verify features, shapes and outputs against upstream weights. Test training, resume and export.
+- Preserve catalog names, class order and frontend settings. Burn field names are tensor paths.
+- Use mono PCM and float32 `[batch, 1, frequency, time]`. Bound events by real duration and source Nyquist.
+- Split by recording or group. Move labels with audio. Keep seeded sampling reproducible.
+- Train on logits. Freeze normalization with weights. Resume from full checkpoints.
+- Use softmax for classes and sigmoid for tags. Stitch frames before thresholding. Suppress boxes per class across windows.
+- Keep docs tiny. Show a tested command. Leave flags in `--help` and API details in rustdoc. Keep the README layout and one docs link.
+- Preserve AGPL-3.0-only. Check redistribution terms for data and weights.
+
+## Verify
+
+```console
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Use `Device::flex()` for offline tests. See [CI](.github/workflows/ci.yml) for feature, model, ONNX and WGPU checks.
+For CUDA, compare changing windows with CPU in release mode.
+
+```console
+cargo test --locked --release --features cuda --test workflows cuda_ -- --ignored --test-threads 1
+```
