@@ -75,17 +75,37 @@ struct InferenceDevice {
     /// Use FP16 on GPU for AST Base or an EfficientNet prototype or multi-head classifier.
     #[arg(long, alias = "half", hide_short_help = true)]
     fp16: bool,
+    /// Replay repeated batches on Vulkan. Best for long recordings and large folders.
+    #[arg(long, hide_short_help = true)]
+    graph: bool,
 }
 
 impl InferenceDevice {
     fn selected(&self) -> DeviceSelection {
         self.device
-            .unwrap_or(if self.fp16 {
+            .unwrap_or(if self.fp16 || self.graph {
                 DeviceSelection::Gpu
             } else {
                 DeviceSelection::Cpu
             })
             .selected()
+    }
+
+    fn prepare(&self) -> Result<waylon::Device> {
+        let device = self.selected();
+        anyhow::ensure!(
+            !self.fp16 || device == DeviceSelection::Gpu,
+            "--fp16 requires a GPU. Use --device gpu"
+        );
+        if self.graph {
+            anyhow::ensure!(
+                device == DeviceSelection::Gpu,
+                "--graph requires a GPU. Use --device gpu"
+            );
+            waylon::Predictor::prepare_gpu_graph()?;
+            return Ok(waylon::Device::flex());
+        }
+        device.resolve()
     }
 
     fn load(
@@ -94,20 +114,28 @@ impl InferenceDevice {
         options: waylon::PredictOptions,
         embeddings: bool,
     ) -> Result<waylon::Predictor> {
-        let device = self.selected();
-        anyhow::ensure!(
-            !self.fp16 || device == DeviceSelection::Gpu,
-            "--fp16 requires a GPU. Use --device gpu"
-        );
-        let device = device.resolve()?;
+        let device = self.prepare()?;
+        self.load_prepared(path, device, options, embeddings)
+    }
+
+    fn load_prepared(
+        self,
+        path: PathBuf,
+        device: waylon::Device,
+        options: waylon::PredictOptions,
+        embeddings: bool,
+    ) -> Result<waylon::Predictor> {
         // Explicit FP16 requests keep the original graph. Eligible layers
         // and precision checks depend on the trained head.
-        if embeddings && !self.fp16 {
+        let model = if embeddings && !self.fp16 {
             options.validate()?;
-            return waylon::Predictor::for_embeddings_on_device(path, device);
-        }
-        let model = waylon::Predictor::with_options_on_device(path, device, options)?;
-        if self.fp16 {
+            waylon::Predictor::for_embeddings_on_device(path, device)?
+        } else {
+            waylon::Predictor::with_options_on_device(path, device, options)?
+        };
+        if self.graph {
+            model.with_gpu_graph(self.fp16)
+        } else if self.fp16 {
             model.with_fp16()
         } else {
             Ok(model)

@@ -58,4 +58,4 @@ waylon bench train --architecture tiny-cnn,ds-cnn --steps 2
 
 Compare windows per second on identical hardware. The check fails if throughput drops more than 5%.
 
-Try `--fp16` for GPU prediction or benchmarks with AST Base or large EfficientNet heads.
+On Vulkan, try `--graph` for repeated batches. Add `--fp16` for AST Base or large EfficientNet heads.

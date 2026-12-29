@@ -95,7 +95,7 @@ pub struct BenchArgs {
         long,
         value_name = "FILE",
         conflicts_with_all = [
-            "mode", "model", "source", "architecture", "suite", "device", "fp16", "batch",
+            "mode", "model", "source", "architecture", "suite", "device", "fp16", "graph", "batch",
             "data", "task", "steps", "workers", "prefetch", "warmup", "runs"
         ]
     )]
@@ -119,6 +119,8 @@ struct Case {
     #[serde(default)]
     fp16: bool,
     #[serde(default)]
+    graph: bool,
+    #[serde(default)]
     threads: Option<NonZeroUsize>,
     batch: usize,
     warmup: usize,
@@ -139,6 +141,10 @@ impl Case {
     }
 
     fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.graph || (self.mode == Mode::Predict && self.device == DeviceSelection::Gpu),
+            "--graph requires GPU prediction"
+        );
         ensure!(
             !self.fp16
                 || (self.mode == Mode::Predict
@@ -301,6 +307,7 @@ impl BenchArgs {
                     source: self.source.clone(),
                     device,
                     fp16: self.compute.fp16,
+                    graph: self.compute.graph,
                     threads: Some(count),
                     batch,
                     warmup: self.warmup.unwrap_or(if training { 2 } else { 3 }),
@@ -332,7 +339,11 @@ struct PredictionTiming {
     #[serde(default)]
     fp16: bool,
     #[serde(default)]
+    graph: bool,
+    #[serde(default)]
     threads: usize,
+    #[serde(default)]
+    graph_replays: u64,
     batch: usize,
     input_size: [usize; 2],
     sample_rate: u32,
@@ -371,15 +382,15 @@ fn source_audio(path: &Path, rate: u32, limit: usize) -> Result<(Audio, Predicti
 fn predict(case: &Case) -> Result<PredictionTiming> {
     let path = case.weights.as_ref().context("missing model")?;
     let started = Instant::now();
-    let device = case.device.resolve()?;
+    let compute = InferenceDevice {
+        device: Some(case.device),
+        fp16: case.fp16,
+        graph: case.graph,
+    };
+    let device = compute.prepare()?;
     let device_setup_ms = started.elapsed().as_secs_f64() * 1000.;
     let load = Instant::now();
-    let predictor = Predictor::new_on_device(path, device)?;
-    let predictor = if case.fp16 {
-        predictor.with_fp16()?
-    } else {
-        predictor
-    };
+    let predictor = compute.load_prepared(path.clone(), device, Default::default(), false)?;
     let model_load_host_ms = load.elapsed().as_secs_f64() * 1000.;
     ensure!(
         predictor.model_id() == case.model,
@@ -411,6 +422,8 @@ fn predict(case: &Case) -> Result<PredictionTiming> {
         task: predictor.task(),
         device: case.device,
         fp16: case.fp16,
+        graph: case.graph,
+        graph_replays: predictor.graph_replays(),
         threads: rayon::current_num_threads(),
         batch: case.batch,
         input_size: predictor.input_size(),
@@ -727,6 +740,8 @@ impl Row {
                     && (b.threads == 0 || p.threads == b.threads)
                     && p.device == b.device
                     && p.fp16 == b.fp16
+                    && p.graph == b.graph
+                    && p.graph_replays == b.graph_replays
             }
             #[cfg(feature = "training")]
             (
@@ -767,9 +782,14 @@ impl Row {
     fn display(&self) -> Result<bool> {
         let detail = match &self.measurement {
             Measurement::Predict(p) => format!(
-                "{}{}  cold {:.2} ms  first {:.2} ms  mean {:.2} ms  p50 {:.2} ms  p95 {:.2} ms",
+                "{}{}{}  cold {:.2} ms  first {:.2} ms  mean {:.2} ms  p50 {:.2} ms  p95 {:.2} ms",
                 p.task,
                 if p.fp16 { " FP16" } else { "" },
+                if p.graph {
+                    format!("  {} graph replays", p.graph_replays)
+                } else {
+                    String::new()
+                },
                 p.cold_start_ms,
                 p.inference.first_inference_ms,
                 p.inference.mean_ms,

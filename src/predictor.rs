@@ -147,6 +147,8 @@ pub struct Predictor {
     pub(crate) device: Device,
     options: PredictOptions,
     report_classes: Option<Vec<bool>>,
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+    graph: Option<std::sync::Arc<crate::gpu::graph::Session>>,
 }
 
 /// Live inputs present a sequence of one-window sources that share history.
@@ -324,12 +326,66 @@ impl Predictor {
             frontend,
             options: options.validate()?,
             report_classes: None,
+            #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+            graph: None,
             device,
         })
     }
 
     pub fn model_id(&self) -> ModelId {
         self.spec.architecture
+    }
+
+    /// Open the shared, isolated Vulkan device used by [graph replay](Self::with_gpu_graph).
+    /// Optional. The first graph session also initializes it on demand.
+    pub fn prepare_gpu_graph() -> Result<()> {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        return crate::gpu::graph::prepare();
+        #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm")))))]
+        anyhow::bail!("GPU graph replay requires a Vulkan build with --features gpu")
+    }
+
+    /// Run repeated batches on a private Vulkan queue. Start with a CPU predictor.
+    /// The second consecutive batch of a given shape records its execution graph.
+    /// One-off shapes, unsupported captures and patch embeddings use eager WGPU.
+    /// Enable mixed precision with `fp16` on [supported models](ModelId::supports_fp16).
+    ///
+    /// ```no_run
+    /// # fn main() -> waylon::Result<()> {
+    /// let predictor = waylon::Predictor::new("best.bpk")?.with_gpu_graph(false)?;
+    /// let detections = predictor.inference("recording.wav")?;
+    /// # Ok(()) }
+    /// ```
+    pub fn with_gpu_graph(self, fp16: bool) -> Result<Self> {
+        ensure!(
+            !fp16 || self.model_id().supports_fp16(),
+            "FP16 inference is unavailable for {}",
+            self.model_id()
+        );
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        {
+            ensure!(
+                self.device == Device::flex() && self.graph.is_none(),
+                "start GPU graph replay from a CPU predictor"
+            );
+            let mut predictor = self;
+            predictor.graph = Some(std::sync::Arc::new(crate::gpu::graph::Session::new(
+                &predictor.net,
+                fp16,
+            )?));
+            Ok(predictor)
+        }
+        #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm")))))]
+        anyhow::bail!("GPU graph replay requires a Vulkan build with --features gpu")
+    }
+
+    /// Successful executions of the captured GPU graph, shared across threshold changes.
+    pub fn graph_replays(&self) -> u64 {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        if let Some(graph) = &self.graph {
+            return graph.replays();
+        }
+        0
     }
 
     /// Use FP16 for AST-Base attention and projections, or the large
@@ -346,6 +402,11 @@ impl Predictor {
         anyhow::bail!("FP16 inference requires WGPU, build with --features gpu");
         #[cfg(feature = "gpu")]
         {
+            #[cfg(not(any(target_os = "macos", target_family = "wasm")))]
+            ensure!(
+                self.graph.is_none(),
+                "choose mixed precision with with_gpu_graph(true)"
+            );
             let mut predictor = self;
             predictor.net.prepare_fp16(&predictor.device)?;
             Ok(predictor)
@@ -389,6 +450,8 @@ impl Predictor {
             net: self.net.clone(),
             options: options.validate()?,
             report_classes: self.report_classes.clone(),
+            #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+            graph: self.graph.clone(),
             device: self.device.clone(),
         })
     }
@@ -590,7 +653,7 @@ impl Predictor {
             match mode {
                 ModelTask::Segment => unreachable!("time segments use frame scores"),
                 ModelTask::Classify | ModelTask::Tag => {
-                    let scores = self.scores(tensor)?;
+                    let scores = data_values(self.forward_data(tensor, mode)?)?;
                     for (span, row) in batch
                         .iter()
                         .zip(scores.chunks_exact(self.class_names().len()))
@@ -604,11 +667,9 @@ impl Predictor {
                     }
                 }
                 ModelTask::Detect => {
-                    let Output::Dense(raw) = self.net.forward(tensor) else {
-                        unreachable!()
-                    };
-                    let [_, c, h, w] = raw.dims();
-                    let data = values(raw)?;
+                    let raw = self.forward_data(tensor, mode)?;
+                    let [_, c, h, w]: [usize; 4] = raw.shape().as_slice().try_into()?;
+                    let data = data_values(raw)?;
                     for (span, map) in batch.iter().zip(data.chunks_exact(c * h * w)) {
                         let decoded = postprocess::decode_window(
                             map,
@@ -716,19 +777,19 @@ impl Predictor {
     fn embedding_batch(
         &self,
         batch: &[Span],
-        tensor: Tensor<4>,
+        tensor: TensorData,
         patches: bool,
         mut visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
     ) -> Result<()> {
         let (features, patches) = if patches {
-            let (spatial, features) = self.net.encoder.encode(tensor);
-            let [_, c, h, w] = spatial.dims();
-            (features, Some(([c, h, w], values(spatial)?)))
+            let (spatial, features) = self.patches_data(tensor)?;
+            let [_, c, h, w]: [usize; 4] = spatial.shape().as_slice().try_into()?;
+            (features, Some(([c, h, w], data_values(spatial)?)))
         } else {
-            (self.net.encoder.forward(tensor), None)
+            (self.forward_data(tensor, ModelTask::Embeddings)?, None)
         };
-        let dim = features.dims()[1];
-        let data = values(features)?;
+        let dim = features.shape()[1];
+        let data = data_values(features)?;
         for (i, (span, row)) in batch.iter().zip(data.chunks_exact(dim)).enumerate() {
             let patch_embeddings = patches.as_ref().map(|(shape, all)| {
                 let size = shape.iter().product::<usize>();
@@ -903,19 +964,25 @@ impl Predictor {
         )
     }
 
-    fn scores(&self, x: Tensor<4>) -> Result<Vec<f32>> {
-        self.probabilities(self.net.forward(x))
+    fn forward_data(&self, input: TensorData, task: ModelTask) -> Result<TensorData> {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        if let Some(graph) = &self.graph {
+            return graph.forward(input, task);
+        }
+        let tensor = Tensor::from_data(input, &self.device);
+        activated_data(forward_activated(&self.net, tensor, task))
     }
 
-    fn probabilities(&self, output: Output) -> Result<Vec<f32>> {
-        let Output::Logits(logits) = output else {
-            unreachable!()
-        };
-        values(if self.task() == ModelTask::Tag {
-            sigmoid(logits)
-        } else {
-            softmax(logits, 1)
-        })
+    fn patches_data(&self, input: TensorData) -> Result<(TensorData, TensorData)> {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        if let Some(graph) = &self.graph {
+            return graph.patches(input);
+        }
+        let (spatial, pooled) = self
+            .net
+            .encoder
+            .encode(Tensor::from_data(input, &self.device));
+        Ok((spatial.try_into_data()?, pooled.try_into_data()?))
     }
 
     pub fn predict_embeddings<'a>(
@@ -1037,11 +1104,13 @@ impl Predictor {
         &self,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
-        action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
+        mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
     ) -> Result<Vec<AudioInfo>> {
-        self.visit_sources(sources, options, ReadMode::Strict, action)?
-            .into_iter()
-            .collect()
+        self.visit_sources(sources, options, ReadMode::Strict, |spans, input| {
+            action(spans, Tensor::from_data(input, &self.device))
+        })?
+        .into_iter()
+        .collect()
     }
 
     fn visit_sources<'a, 'p>(
@@ -1049,7 +1118,7 @@ impl Predictor {
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
         mut mode: ReadMode<'_, 'p>,
-        mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
+        mut action: impl FnMut(&[Span], TensorData) -> Result<()>,
     ) -> Result<Vec<Result<AudioInfo>>> {
         let stride = self.window_stride(options)?;
         let cfg = self.audio_config();
@@ -1066,11 +1135,7 @@ impl Predictor {
          -> Result<()> {
             let count = spans.len();
             if count != 0 {
-                let x = Tensor::from_data(
-                    TensorData::new(features.take()?, [count, 1, f, t]),
-                    &self.device,
-                );
-                action(spans, x)?;
+                action(spans, TensorData::new(features.take()?, [count, 1, f, t]))?;
                 spans.clear();
             }
             Ok(())
@@ -1131,9 +1196,38 @@ struct RecordingOutput {
     embeddings: Vec<WindowEmbedding>,
 }
 
+pub(crate) fn forward_activated(net: &AudioNet, input: Tensor<4>, task: ModelTask) -> Output {
+    if task == ModelTask::Embeddings {
+        Output::Embeddings(net.encoder.forward(input))
+    } else {
+        activate(net.forward(input), task)
+    }
+}
+
+fn activate(output: Output, task: ModelTask) -> Output {
+    match output {
+        Output::Logits(x) if task == ModelTask::Tag => Output::Logits(sigmoid(x)),
+        Output::Logits(x) => Output::Logits(softmax(x, 1)),
+        Output::Frames(x) => Output::Frames(sigmoid(x)),
+        other => other,
+    }
+}
+
+pub(crate) fn activated_data(output: Output) -> Result<TensorData> {
+    Ok(match output {
+        Output::Logits(x) | Output::Embeddings(x) => x.try_into_data()?,
+        Output::Frames(x) => x.try_into_data()?,
+        Output::Dense(x) => x.try_into_data()?,
+    })
+}
+
+#[cfg(any(feature = "training", feature = "onnx"))]
 pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
-    let values = x
-        .into_data()
+    data_values(x.try_into_data()?)
+}
+
+fn data_values(data: TensorData) -> Result<Vec<f32>> {
+    let values = data
         .try_into_vec::<f32>()
         .map_err(|e| anyhow::anyhow!("reading model output: {e:?}"))?;
     ensure!(
@@ -1304,6 +1398,68 @@ mod tests {
             let predictor = Predictor::from_parts(spec, net, PredictOptions::default(), device)?;
             let error = predictor.with_fp16().err().expect("CPU must stay in FP32");
             assert!(error.to_string().contains(message));
+        }
+        Ok(())
+    }
+
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+    #[test]
+    #[ignore = "requires Vulkan graph capture"]
+    fn wgpu_graph_isolates_predictors_and_shares_threshold_changes() -> Result<()> {
+        let workers = [
+            ModelTask::Classify,
+            ModelTask::Tag,
+            ModelTask::Detect,
+            ModelTask::Segment,
+            ModelTask::Embeddings,
+        ]
+        .map(|task| {
+            std::thread::spawn(move || -> Result<()> {
+                let device = Device::flex();
+                let names = if task == ModelTask::Embeddings {
+                    Vec::new()
+                } else {
+                    vec!["a".into(), "b".into()]
+                };
+                let mut spec = ModelSpec::new(ModelId::TinyCnn, task, names);
+                spec.audio.window_size = 0.32;
+                spec.audio.stride = 0.32;
+                spec.audio.n_bins = 32;
+                let net = spec.init(&device)?.for_inference();
+                let cpu = Predictor::from_parts(spec, net, Default::default(), device)?;
+                let gpu = cpu.with_thresholds(cpu.options())?.with_gpu_graph(false)?;
+                let adjusted = gpu.with_thresholds(PredictOptions {
+                    confidence: 0.8,
+                    ..gpu.options()
+                })?;
+                assert!(
+                    gpu.with_thresholds(cpu.options())?
+                        .with_gpu_graph(false)
+                        .is_err()
+                );
+                let [f, t] = cpu.input_size();
+                for (i, model) in [&gpu, &adjusted, &gpu].into_iter().enumerate() {
+                    let samples = (0..f * t)
+                        .map(|j| ((j + i * 7) % 31) as f32 / 31.)
+                        .collect::<Vec<_>>();
+                    let input = TensorData::new(samples, [1, 1, f, t]);
+                    let expected = data_values(cpu.forward_data(input.clone(), task)?)?;
+                    let actual = data_values(model.forward_data(input, task)?)?;
+                    assert_eq!(expected.len(), actual.len());
+                    for (x, y) in expected.into_iter().zip(actual) {
+                        assert!((x - y).abs() < 2e-4, "{task} expected {x}, got {y}");
+                    }
+                    assert_eq!(gpu.graph_replays(), i as u64);
+                }
+                drop(gpu);
+                let samples = vec![0.; cpu.audio_config().window_samples()];
+                adjusted.inference((samples.as_slice(), cpu.audio_config().sample_rate))?;
+                assert_eq!(adjusted.graph_replays(), 3);
+                Ok(())
+            })
+        });
+        for worker in workers {
+            worker.join().expect("graph worker panicked")?;
         }
         Ok(())
     }

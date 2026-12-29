@@ -1,12 +1,10 @@
 //! Stitch overlapping frame predictions before applying class thresholds.
 //! At most one window needs to wait for the following window's start time.
 
-use super::{Predictor, ReadMode, Span, median::Median, values};
-use crate::{
-    AudioInfo, AudioSource, ModelTask, Prediction, Result, Segment, WindowOptions, models::Output,
-};
+use super::{Predictor, ReadMode, Span, data_values, median::Median};
+use crate::{AudioInfo, AudioSource, ModelTask, Prediction, Result, Segment, WindowOptions};
 use anyhow::ensure;
-use burn::tensor::activation::sigmoid;
+use burn::tensor::TensorData;
 
 #[derive(Default)]
 pub(crate) struct Segments {
@@ -98,15 +96,28 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
         })
     }
 
-    pub(super) fn batch(&mut self, spans: &[Span], output: Output) -> Result<()> {
-        if let Output::Frames(logits) = output {
-            let [_, frames, classes] = logits.dims();
-            let scores = values(sigmoid(logits))?;
-            for (&span, row) in spans.iter().zip(scores.chunks_exact(frames * classes)) {
+    #[cfg(feature = "training")]
+    pub(super) fn frozen(
+        &mut self,
+        spans: &[Span],
+        features: burn::tensor::Tensor<4>,
+    ) -> Result<()> {
+        let output = self.predictor.net.forward_frozen(features);
+        self.batch(
+            spans,
+            super::activated_data(super::activate(output, self.predictor.task()))?,
+        )
+    }
+
+    pub(super) fn batch(&mut self, spans: &[Span], output: TensorData) -> Result<()> {
+        if self.predictor.task() == ModelTask::Segment {
+            let frames = output.shape()[1];
+            let scores = data_values(output)?;
+            for (&span, row) in spans.iter().zip(scores.chunks_exact(frames * self.classes)) {
                 self.push(span, row)?;
             }
         } else {
-            let scores = self.predictor.probabilities(output)?;
+            let scores = data_values(output)?;
             for (span, row) in spans.iter().zip(scores.chunks_exact(self.classes)) {
                 (self.visit)(span.recording, span.start, span.end, row)?;
             }
@@ -229,7 +240,7 @@ impl Predictor {
     ) -> Result<Vec<Result<AudioInfo>>> {
         let mut stream = ScoreStream::new(self, options, &mut visit)?;
         let info = self.visit_sources(sources, options, read_mode, |batch, tensor| {
-            stream.batch(batch, self.net.forward(tensor))
+            stream.batch(batch, self.forward_data(tensor, self.task())?)
         })?;
         stream.finish()?;
         Ok(info)

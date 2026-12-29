@@ -44,6 +44,14 @@ fn repacking_identical_tensors_preserves_the_benchmark_fingerprint() -> Result<(
     ]);
     assert!(original == fs::read(p.path().join("again.bpk"))?);
     let predictor = waylon::Predictor::new_from_bytes(&original)?;
+    assert_eq!(predictor.graph_replays(), 0);
+    #[cfg(not(feature = "gpu"))]
+    assert!(
+        predictor
+            .with_thresholds(Default::default())?
+            .with_gpu_graph(false)
+            .is_err()
+    );
     assert!(predictor.with_fp16().is_err());
     Ok(())
 }
@@ -96,6 +104,9 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
         let measurement = &row["measurement"]["predict"];
         assert_eq!(measurement["fp16"], false);
         assert_eq!(row["case"]["fp16"], false);
+        assert_eq!(measurement["graph"], false);
+        assert_eq!(measurement["graph_replays"], 0);
+        assert_eq!(row["case"]["graph"], false);
         assert_eq!(row["case"]["threads"], 1);
         assert_eq!(measurement["threads"], 1);
         assert_eq!(measurement["batch"], i + 1);
@@ -340,6 +351,9 @@ fn benchmark_rejects_ambiguous_or_empty_workloads() -> Result<()> {
         &["train", "--source", "demo/val/low/000.wav"],
         &["--compare", "base.json", "--fail-on-regression", "101"],
         &["--compare", "base.json", "--fp16"],
+        &["--compare", "base.json", "--graph"],
+        &["--model", "model.bpk", "--device", "cpu", "--graph"],
+        &["train", "--graph"],
         &["--model", "model.bpk", "--device", "cpu", "--fp16"],
         &["train", "--fp16"],
         &["--fail-on-regression", "5"],

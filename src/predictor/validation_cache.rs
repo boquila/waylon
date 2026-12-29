@@ -50,7 +50,7 @@ impl ValidationCache {
                 let mut stream = ScoreStream::new(predictor, windows, visit)?;
                 for batch in &group.batches {
                     let features = Tensor::from_data(batch.features.clone(), &predictor.device);
-                    stream.batch(&batch.spans, predictor.net.forward_frozen(features))?;
+                    stream.frozen(&batch.spans, features)?;
                 }
                 stream.finish()?;
                 return Ok(group.info.clone());
@@ -76,7 +76,7 @@ impl ValidationCache {
                     fits = false;
                     batches.clear();
                 }
-                stream.batch(spans, predictor.net.forward_frozen(features))
+                stream.frozen(spans, features)
             })?;
             stream.finish()?;
             if fits {

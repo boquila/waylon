@@ -1,0 +1,368 @@
+//! Replay a repeated audio batch on a private Vulkan queue.
+
+use std::sync::{Mutex, OnceLock};
+
+use anyhow::{Context, ensure};
+use burn::{
+    backend::{Backend, BackendGraph, Dispatch},
+    module::Module,
+    tensor::{DType, Tensor, TensorData},
+};
+use burn_fusion::custom::StreamId;
+use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
+use cubecl::prelude::AddressType;
+
+use crate::{
+    Device, ModelTask, Result,
+    models::{AudioNet, Output},
+    predictor::{activated_data, forward_activated},
+};
+
+// CubeCL retains registered devices. Reuse one private device across sessions,
+// serializing uploads, capture, replay, host readback and destruction.
+struct Runtime {
+    device: Device,
+    stream: StreamId,
+    lock: Mutex<()>,
+}
+
+pub(crate) fn prepare() -> Result<()> {
+    Runtime::get().map(|_| ())
+}
+
+impl Runtime {
+    fn get() -> Result<&'static Self> {
+        static RUNTIME: OnceLock<Result<Runtime, String>> = OnceLock::new();
+        RUNTIME
+            .get_or_init(|| {
+                private_device()
+                    .map(|device| Self {
+                        device,
+                        stream: StreamId::allocate(),
+                        lock: Mutex::new(()),
+                    })
+                    .map_err(|e| format!("{e:#}"))
+            })
+            .as_ref()
+            .map_err(|e| anyhow::Error::msg(e.clone()))
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&Device) -> T) -> T {
+        let _guard = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        self.stream.executes(|| f(&self.device))
+    }
+}
+
+fn private_device() -> Result<Device> {
+    use burn::tensor::wgpu::{WgpuSetup, wgpu};
+    use cubecl::future::reader::read_sync;
+
+    // Honor the caller's adapter selection without capturing any work from
+    // the public WGPU device or queue.
+    let setup = super::setup()?;
+    ensure!(
+        setup.backend == wgpu::Backend::Vulkan,
+        "graph replay requires Vulkan"
+    );
+    let (device, queue) = read_sync(cubecl::wgpu::vulkan::try_request_vulkan_device(
+        &setup.adapter,
+    ))
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .context("Vulkan device unavailable")?;
+    Device::wgpu_options()
+        .memory_config(burn_wgpu::MemoryConfiguration::ExclusivePages)
+        .setup(WgpuSetup {
+            device,
+            queue,
+            ..setup
+        })
+        .init()
+        .map_err(|e| anyhow::anyhow!("{e:?}"))
+}
+
+pub(crate) struct Session {
+    runtime: &'static Runtime,
+    state: Mutex<Option<Box<State>>>,
+}
+
+struct State {
+    recording: Option<Recording>,
+    model: AudioNet,
+    previous: Option<Key>,
+    failed: Option<Key>,
+    replays: u64,
+}
+
+impl Session {
+    pub(crate) fn new(host: &AudioNet, fp16: bool) -> Result<Self> {
+        let runtime = Runtime::get()?;
+        let model = runtime.with(|device| -> Result<_> {
+            let mut model = host.clone().to_device(device);
+            if fp16 {
+                model.prepare_fp16(device)?;
+            }
+            device.sync()?;
+            Ok(model)
+        })?;
+        Ok(Self {
+            runtime,
+            state: Mutex::new(Some(Box::new(State {
+                recording: None,
+                model,
+                previous: None,
+                failed: None,
+                replays: 0,
+            }))),
+        })
+    }
+
+    fn with<T>(&self, f: impl FnOnce(&mut State, &Device) -> T) -> T {
+        self.runtime.with(|device| {
+            let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            f(state.as_deref_mut().expect("live GPU session"), device)
+        })
+    }
+
+    pub(crate) fn forward(&self, input: TensorData, task: ModelTask) -> Result<TensorData> {
+        let dims = dimensions(&input)?;
+        self.with(|state, device| state.forward(device, input, Key { dims, task }))
+    }
+
+    pub(crate) fn patches(&self, input: TensorData) -> Result<(TensorData, TensorData)> {
+        dimensions(&input)?;
+        self.with(|state, device| {
+            let input = Tensor::from_data(input, device);
+            let (spatial, features) = state.model.encoder.encode(input);
+            Ok((spatial.try_into_data()?, features.try_into_data()?))
+        })
+    }
+
+    pub(crate) fn replays(&self) -> u64 {
+        self.with(|state, _| state.replays)
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.runtime.with(|device| {
+            let _ = device.sync();
+            let state = self.state.get_mut().unwrap_or_else(|e| e.into_inner());
+            drop(state.take());
+            device.memory_cleanup();
+        });
+    }
+}
+
+fn dimensions(input: &TensorData) -> Result<[usize; 4]> {
+    let dims: [usize; 4] = input.shape().as_slice().try_into()?;
+    ensure!(
+        input.dtype() == DType::F32 && dims[1] == 1 && !dims.contains(&0),
+        "expected float32 audio features [batch, 1, frequency, time]"
+    );
+    Ok(dims)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key {
+    dims: [usize; 4],
+    task: ModelTask,
+}
+
+impl State {
+    fn forward(&mut self, device: &Device, mut input: TensorData, key: Key) -> Result<TensorData> {
+        // A single short tail batch must not displace the common batch size.
+        let repeated = self.previous.replace(key) == Some(key);
+        if let Some(recording) = &self.recording
+            && recording.key == key
+        {
+            let (bytes, shape, dtype) = input.into_parts();
+            let bytes = bytes.into_shared();
+            let canvas = &recording.canvas;
+            canvas.client.write(&canvas.handle, bytes.clone());
+            if let Some(result) = recording.replay(device) {
+                self.replays += 1;
+                return Ok(result);
+            }
+            // Re-upload from host for eager fallback. A failed replay may have
+            // partially executed and its output must never reach the caller.
+            let sync = device.sync();
+            self.recording = None;
+            self.failed = Some(key);
+            sync?;
+            input = TensorData::try_from_bytes(bytes, shape, dtype)?;
+        }
+
+        let tensor = Tensor::from_data(input, device);
+        let forward = || forward_activated(&self.model, tensor.clone(), key.task);
+        if repeated && self.failed != Some(key) {
+            self.recording = None;
+            if let Some(recording) = Recording::new(device, key, tensor.clone(), forward) {
+                // Recording does not execute the graph. The original feature
+                // upload is already in its canvas for this first replay.
+                if let Some(result) = recording.replay(device) {
+                    self.recording = Some(recording);
+                    self.replays += 1;
+                    return Ok(result);
+                }
+                device.sync()?;
+            }
+            self.failed = Some(key);
+            device.memory_cleanup();
+        }
+        activated_data(forward())
+    }
+}
+
+struct Recording {
+    graph: BackendGraph<Dispatch>,
+    canvas: CubeTensor,
+    output: Output,
+    key: Key,
+}
+
+impl Recording {
+    fn new(
+        device: &Device,
+        key: Key,
+        input: Tensor<4>,
+        forward: impl Fn() -> Output,
+    ) -> Option<Self> {
+        let x = input.try_into_primitive::<Wgpu>().ok()?;
+        let canvas = x
+            .client
+            .clone()
+            .resolve_tensor_float::<CubeBackend>(x)
+            .ok()?;
+        // Raw host bytes can only refresh an unpadded row-major F32 upload.
+        if canvas.dtype != DType::F32
+            || !canvas.is_contiguous()
+            || !canvas.is_contiguous_buffer()
+            || canvas.meta.is_tiled()
+            || !canvas.is_nonoverlapping()
+            || canvas.required_address_type() != AddressType::U32
+            || canvas.meta.shape().as_slice() != key.dims
+        {
+            return None;
+        }
+        // First-use kernel setup can invalidate the first allocation plan.
+        let record = || capture(device, &forward);
+        let (graph, output) = record().or_else(record)?;
+        Some(Self {
+            graph,
+            canvas,
+            output,
+            key,
+        })
+    }
+
+    fn replay(&self, device: &Device) -> Option<TensorData> {
+        // SAFETY: Runtime::with exclusively owns the private queue and stream
+        // until synchronous host readback completes. This recording pins the
+        // input and output, the graph owns its intermediate pages, and State
+        // keeps the same immutable weights live for the recording's lifetime.
+        unsafe { Dispatch::graph_replay(device.as_dispatch(), &self.graph) }.ok()?;
+        activated_data(self.output.clone()).ok()
+    }
+}
+
+fn capture(
+    device: &Device,
+    forward: &impl Fn() -> Output,
+) -> Option<(BackendGraph<Dispatch>, Output)> {
+    // Always close a started plan, including on an unsupported operation.
+    struct Close<'a>(Option<&'a Device>);
+    impl Drop for Close<'_> {
+        fn drop(&mut self) {
+            if let Some(device) = self.0 {
+                let _ = Dispatch::graph_stop_capture(device.as_dispatch());
+            }
+        }
+    }
+    let d = device.as_dispatch();
+    Dispatch::graph_prepare(d).ok()?;
+    let mut close = Close(Some(device));
+    // Keep the output live through the drain so fusion cannot elide it.
+    let planned = forward();
+    let settled = Dispatch::graph_end_run(d).ok()?;
+    drop(planned);
+    if !settled {
+        return None;
+    }
+    Dispatch::graph_start_capture(d).ok()?;
+    let output = forward();
+    close.0 = None;
+    Some((Dispatch::graph_stop_capture(d).ok()?, output))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        ModelId,
+        ModelTask::{Classify, Tag},
+    };
+
+    #[test]
+    fn canvas_requires_mono_float_batches() {
+        assert!(dimensions(&TensorData::new(vec![1f32; 4], [1, 1, 2, 2])).is_ok());
+        assert!(dimensions(&TensorData::new(vec![1f32; 4], [1, 2, 2])).is_err());
+        assert!(dimensions(&TensorData::new(vec![1f32; 4], [1, 2, 1, 2])).is_err());
+        assert!(dimensions(&TensorData::new(vec![1i32; 4], [1, 1, 2, 2])).is_err());
+    }
+
+    fn check(actual: TensorData, expected: TensorData, case: usize) -> Result<()> {
+        assert_eq!(actual.shape(), expected.shape());
+        for (a, b) in actual
+            .try_into_vec::<f32>()?
+            .into_iter()
+            .zip(expected.try_into_vec::<f32>()?)
+        {
+            assert!((a - b).abs() < 2e-4, "case {case} got {a}, expected {b}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires Vulkan graph capture"]
+    fn wgpu_replay_respects_input_task_and_batch() -> Result<()> {
+        let cpu = Device::flex();
+        let mut net = AudioNet::new(ModelId::TinyCnn, Tag, 3, [32, 32], 0, &cpu)?.for_inference();
+        net.prepare_for_inference();
+        let session = Session::new(&net, false)?;
+        let cases = [
+            (1, Tag, false),
+            (1, Tag, true),
+            (1, Tag, true),
+            (4, Tag, false),
+            (1, Tag, true),
+            (1, Classify, false),
+            (1, Tag, true),
+            (4, Tag, false),
+            (4, Tag, true),
+            (4, Tag, true),
+            (8, Tag, false),
+            (8, Tag, true),
+            (8, Tag, true),
+        ];
+        for (i, (batch, task, replay)) in cases.into_iter().enumerate() {
+            let amplitude = if i.is_multiple_of(2) { 0.25 } else { 1.75 };
+            let features = (0..batch * 32 * 32)
+                .map(|j| amplitude * (((j * 17 + i * 19) % 97) as f32 / 48.0 - 1.0))
+                .collect::<Vec<_>>();
+            let input = TensorData::new(features, [batch, 1, 32, 32]);
+            let tensor = Tensor::from_data(input.clone(), &cpu);
+            let before = session.replays();
+            if i == 2 {
+                let (grid, features) = net.encoder.encode(tensor.clone());
+                let (patches, pooled) = session.patches(input.clone())?;
+                check(patches, grid.try_into_data()?, i)?;
+                check(pooled, features.try_into_data()?, i)?;
+            }
+            let expected = activated_data(forward_activated(&net, tensor, task))?;
+            let actual = session.forward(input, task)?;
+            assert_eq!(session.replays(), before + u64::from(replay), "case {i}");
+            check(actual, expected, i)?;
+        }
+        Ok(())
+    }
+}

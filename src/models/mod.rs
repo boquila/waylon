@@ -306,6 +306,7 @@ pub struct AudioNet {
 }
 
 /// The graph boundary before activation functions, ranking or NMS.
+#[derive(Clone)]
 pub enum Output {
     Logits(Tensor<2>),
     /// Independent class logits shaped [batch, time steps, classes].
