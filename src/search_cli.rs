@@ -5,8 +5,8 @@ use waylon::{Result, SearchOptions};
 
 #[derive(Debug, Args)]
 struct EmbeddingArgs {
-    #[arg(long)]
-    model: PathBuf,
+    #[command(flatten)]
+    weights: crate::Weights,
     /// Source window spacing in seconds.
     #[arg(long)]
     stride: Option<f32>,
@@ -18,8 +18,10 @@ struct EmbeddingArgs {
 }
 
 impl EmbeddingArgs {
-    fn load(self) -> Result<(waylon::Predictor, SearchOptions)> {
-        let model = self.compute.load(self.model, Default::default())?;
+    fn load(self, progress: bool) -> Result<(waylon::Predictor, SearchOptions)> {
+        let model = self
+            .compute
+            .load(self.weights.resolve(progress)?, Default::default())?;
         let options = SearchOptions {
             batch: self.batch.get(),
             stride: self.stride,
@@ -45,7 +47,7 @@ pub struct IndexArgs {
 
 impl IndexArgs {
     pub fn run(self) -> Result<()> {
-        let (model, options) = self.embed.load()?;
+        let (model, options) = self.embed.load(!self.json)?;
         let windows = model.index(self.source, &self.output, options)?;
         crate::stdout(|out| {
             if self.json {
@@ -90,7 +92,7 @@ pub struct SearchArgs {
 
 impl SearchArgs {
     pub fn run(self) -> Result<()> {
-        let (model, mut options) = self.embed.load()?;
+        let (model, mut options) = self.embed.load(!self.json)?;
         options.top_k = self.top_k.get();
         let matches = match self.index {
             Some(path) => model.open_index(path)?.search(self.query, options)?,

@@ -34,7 +34,7 @@ cargo run --release --example train
 cargo run --release --example search
 ```
 
-Pass mono PCM with `model.inference((samples, 16_000))?`. See the [live audio example](../examples/live.rs) for microphone buffers.
+Use `Model::pretrained(ModelId::MobileNetV1)?` or `Model::new("best.bpk")?`. Pass mono PCM with `model.inference((samples, 16_000))?`. See [live audio](../examples/live.rs) for microphone buffers.
 
 ## ONNX
 
@@ -57,3 +57,5 @@ waylon bench train --architecture tiny-cnn,ds-cnn --steps 2
 ```
 
 Compare windows per second on identical hardware. The check fails if throughput drops more than 5%.
+
+Try `--fp16` for GPU prediction or benchmarks with AST Base or large EfficientNet heads.

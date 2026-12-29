@@ -114,6 +114,34 @@ fn download_tasks_follow_converter_defaults_and_options() {
 }
 
 #[test]
+fn presets_require_explicit_supported_downloads() {
+    let mut commands = vec![
+        vec!["info"],
+        vec!["predict", "--source", "README.md"],
+        vec!["index", "--source", ".", "--output", "ignored.wli"],
+        vec!["search", "--query", "README.md", "--source", "."],
+        vec!["bench"],
+    ];
+    if cfg!(feature = "training") {
+        commands.extend([vec!["train", "--data", "."], vec!["val", "--data", "."]]);
+    }
+    if cfg!(feature = "onnx") {
+        commands.push(vec!["export"]);
+    }
+    for mut args in commands {
+        args.extend(["--pretrained", "tiny-cnn"]);
+        let output = cli(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+        let err = String::from_utf8_lossy(&output.stderr);
+        assert!(err.contains("no download for tiny-cnn"), "{args:?}: {err}");
+        if args[0] != "bench" {
+            args.extend(["--model", "local.bpk"]);
+            assert_eq!(cli(&args).status.code(), Some(2), "{args:?}");
+        }
+    }
+}
+
+#[test]
 fn incompatible_weight_inputs_fail_before_conversion() {
     let prefix = ["pack-weights", "--architecture", "mobilenet-v1"];
     for invalid in [

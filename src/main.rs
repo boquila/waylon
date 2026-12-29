@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use std::{
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::PathBuf,
     process::ExitCode,
 };
@@ -27,6 +27,34 @@ enum DeviceSelection {
     Cpu,
     Gpu,
     Auto,
+}
+
+#[derive(Debug, clap::Args)]
+#[group(required = true, multiple = false)]
+struct Weights {
+    /// Self-contained inference artifact.
+    #[arg(long, value_name = "FILE")]
+    model: Option<PathBuf>,
+    /// Download once and reuse. See 'waylon models --pretrained'.
+    #[arg(long, value_name = "NAME", hide_possible_values = true)]
+    pretrained: Option<waylon::ModelId>,
+}
+
+impl Weights {
+    fn resolve(self, progress: bool) -> Result<PathBuf> {
+        match (self.model, self.pretrained) {
+            (Some(path), None) => Ok(path),
+            (None, Some(id)) => Self::preset(id, progress),
+            _ => anyhow::bail!("choose either --model or --pretrained"),
+        }
+    }
+
+    fn preset(id: waylon::ModelId, progress: bool) -> Result<PathBuf> {
+        if progress && id.has_pretrained_weights() && io::stderr().is_terminal() {
+            eprintln!("Loading {id} (first use downloads weights)…");
+        }
+        id.pretrained_weights()
+    }
 }
 
 #[derive(Debug, clap::Args)]
@@ -142,7 +170,7 @@ enum Command {
     #[cfg(feature = "training")]
     #[command(after_help = "Examples:
   waylon train --architecture tiny-cnn --data sounds --epochs 20
-  waylon train --model mobilenet-v1.bpk --data sounds --train-backbone frozen --no-augment
+  waylon train --pretrained mobilenet-v1 --data sounds --train-backbone frozen --no-augment
   waylon train --resume runs/train/checkpoints/last --epochs 40")]
     Train(train_cli::TrainArgs),
     /// Learn embeddings from two augmented views of each unlabeled window.
@@ -167,11 +195,11 @@ enum Command {
     /// Export a waveform ONNX graph and check its outputs against Rust.
     #[cfg(feature = "onnx")]
     Export {
-        #[arg(long)]
-        model: PathBuf,
+        #[command(flatten)]
+        weights: Weights,
         #[arg(long, default_value="onnx", value_parser=["onnx"])]
         format: String,
-        /// Defaults to the model path with an .onnx extension. A missing suffix is added.
+        /// Defaults to <model>.onnx beside local weights or in the current directory for downloads.
         #[arg(short, long)]
         output: Option<PathBuf>,
         #[command(flatten)]
@@ -182,6 +210,7 @@ enum Command {
     /// Run a model's task on a recording or directory.
     #[command(after_help = "Examples:
   waylon predict --model best.bpk --source recording.wav --plot results.svg
+  waylon predict --pretrained mobilenet-v1 --source recording.wav
   waylon predict --model best.bpk --source recordings --batch 8 --json")]
     Predict(predict_cli::PredictArgs),
     /// Save window embeddings for repeated searches.
@@ -207,8 +236,8 @@ enum Command {
     PackWeights(pack_cli::PackArgs),
     /// Read the model's task, frontend and class table without running inference.
     Info {
-        #[arg(long)]
-        model: PathBuf,
+        #[command(flatten)]
+        weights: Weights,
         /// List exact class names, optionally matching a case-insensitive substring.
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "SUBSTRING")]
         classes: Option<String>,
@@ -261,13 +290,18 @@ fn run(cmd: Command) -> Result<()> {
         }
         #[cfg(feature = "onnx")]
         Command::Export {
-            model,
+            weights,
             format: _,
             output,
             options,
             json,
         } => {
-            let mut output = output.unwrap_or_else(|| model.with_extension("onnx"));
+            let id = weights.pretrained;
+            let model = weights.resolve(!json)?;
+            let mut output = output.unwrap_or_else(|| match id {
+                Some(id) => format!("{id}.onnx").into(),
+                None => model.with_extension("onnx"),
+            });
             if output.extension().is_none() {
                 output.set_extension("onnx");
             }
@@ -297,11 +331,11 @@ fn run(cmd: Command) -> Result<()> {
         Command::Data(args) => data_cli::run(args)?,
         Command::PackWeights(args) => args.run()?,
         Command::Info {
-            model,
+            weights,
             classes,
             json,
         } => {
-            let spec = ModelSpec::from_burnpack(&model)?;
+            let spec = ModelSpec::from_burnpack(weights.resolve(!json)?)?;
             if let Some(filter) = classes {
                 return catalog_cli::classes(&spec.class_names, &filter, json);
             }

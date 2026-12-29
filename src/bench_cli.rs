@@ -43,6 +43,9 @@ pub struct BenchArgs {
     /// Burnpacks or directories of .bpk files. Repeat or separate with commas.
     #[arg(long, value_delimiter = ',', conflicts_with = "architecture")]
     model: Vec<PathBuf>,
+    /// Download once and reuse. Repeat or separate names with commas.
+    #[arg(long, value_name = "NAME", value_delimiter = ',', hide_possible_values = true, conflicts_with_all = ["architecture", "suite", "compare"])]
+    pretrained: Vec<ModelId>,
     /// Predict on the first batch of a recording, looping short input.
     /// Decoding and resampling are untimed. Defaults to a chirp with quiet noise.
     #[arg(long, value_name = "FILE")]
@@ -235,7 +238,12 @@ impl BenchArgs {
             };
             models.push((id, None, self.task.unwrap_or(default)));
         }
-        for path in &self.model {
+        let downloads = self
+            .pretrained
+            .iter()
+            .map(|&id| crate::Weights::preset(id, !self.json))
+            .collect::<Result<Vec<_>>>()?;
+        for path in self.model.iter().chain(&downloads) {
             for weights in model_files(path)? {
                 let spec = ModelSpec::from_burnpack(&weights)?;
                 models.push((
@@ -248,7 +256,7 @@ impl BenchArgs {
         if models.is_empty() {
             ensure!(
                 training,
-                "provide --model FILE.bpk for inference or run 'waylon bench train'"
+                "provide --model FILE.bpk or --pretrained NAME for inference, or run 'waylon bench train'"
             );
             models.push((
                 ModelId::TinyCnn,

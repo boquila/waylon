@@ -1,6 +1,10 @@
 //! Convert a supported upstream checkpoint to a self-contained Burnpack.
 //! Local input is the default. Downloads require an explicit preset.
 
+mod cache;
+
+const WEIGHTS: &str = include_str!("../tools/weights.py");
+
 use crate::{ModelId, ModelTask, PackedWeights, Result, pack_weights_to, python};
 use anyhow::{Context, bail, ensure};
 use std::{
@@ -133,10 +137,7 @@ pub fn import_weights(
         .tempdir()?;
     let dir = staging.path().join("converter");
     fs::create_dir(&dir)?;
-    fs::write(
-        staging.path().join("weights.py"),
-        include_str!("../tools/weights.py"),
-    )?;
+    fs::write(staging.path().join("weights.py"), WEIGHTS)?;
     if architecture == ModelId::EfficientNetDual {
         fs::write(
             dir.join("lite.py"),

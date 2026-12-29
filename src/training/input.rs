@@ -19,7 +19,7 @@ pub struct AudioOverrides {
     #[arg(long, alias = "window", hide_short_help = true, value_name = "SECONDS")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub window_size: Option<f32>,
-    /// Seconds between windows for detection and pretraining.
+    /// Seconds between windows for detection, segmentation and pretraining.
     #[arg(long, hide_short_help = true, value_name = "SECONDS")]
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stride: Option<f32>,

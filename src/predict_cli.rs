@@ -25,9 +25,8 @@ enum Format {
 
 #[derive(Debug, Args)]
 pub struct PredictArgs {
-    /// Self-contained inference artifact.
-    #[arg(long)]
-    model: PathBuf,
+    #[command(flatten)]
+    weights: crate::Weights,
     /// Recording or folder of recordings. Subdirectories are included.
     #[arg(long)]
     source: PathBuf,
@@ -193,7 +192,14 @@ impl PredictArgs {
             }
             None => self.class,
         };
-        let mut predictor = self.compute.load(self.model, options)?;
+        ensure!(
+            self.source.try_exists()?,
+            "missing recording or folder {}",
+            self.source.display()
+        );
+        let mut predictor = self
+            .compute
+            .load(self.weights.resolve(!self.quiet && !self.json)?, options)?;
         let task = if self.embeddings || self.patch_embeddings {
             ModelTask::Embeddings
         } else {

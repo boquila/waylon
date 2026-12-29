@@ -17,7 +17,7 @@ mod progress;
 
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("initialization").required(true).multiple(false)
-    .args(["architecture","model","resume","config"])))]
+    .args(["architecture","model","pretrained","resume","config"])))]
 pub struct TrainArgs {
     /// Train from scratch. See 'waylon models' for names.
     #[arg(long, hide_possible_values = true)]
@@ -25,6 +25,9 @@ pub struct TrainArgs {
     /// Fine-tune pretrained weights.
     #[arg(long, value_name = "FILE")]
     model: Option<PathBuf>,
+    /// Fine-tune a downloadable model. See 'waylon models --pretrained'.
+    #[arg(long, value_name = "NAME", hide_possible_values = true)]
+    pretrained: Option<ModelId>,
     /// Use YAML or a saved args.yaml. CLI flags take precedence.
     #[arg(long, value_name = "YAML")]
     config: Option<PathBuf>,
@@ -37,7 +40,7 @@ pub struct TrainArgs {
     /// Total epochs, including any resumed epochs.
     #[arg(long)]
     epochs: Option<usize>,
-    /// Run one forward and backward pass without writing artifacts.
+    /// Run one forward and backward pass without saving a training run.
     #[arg(long)]
     dry_run: bool,
     /// Emit one JSON line at startup, per epoch and on completion.
@@ -300,7 +303,11 @@ impl TrainArgs {
                 let init = if let Some(id) = self.architecture {
                     TrainingInitialization::Scratch(id)
                 } else {
-                    TrainingInitialization::Pretrained(self.model.context("missing --model")?)
+                    let weights = crate::Weights {
+                        model: self.model,
+                        pretrained: self.pretrained,
+                    };
+                    TrainingInitialization::Pretrained(weights.resolve(!self.quiet && !self.json)?)
                 };
                 TrainingRequest::new(init, self.data.context("missing --data")?)
             };
@@ -334,13 +341,21 @@ impl TrainArgs {
 }
 
 #[derive(Debug, Args)]
-#[command(group(ArgGroup::new("source").required(true).multiple(false).args(["model","checkpoint"])))]
+#[command(group(ArgGroup::new("source").required(true).multiple(false).args(["model","pretrained","checkpoint"])))]
 pub struct ValArgs {
     /// Inference Burnpack to evaluate with --data.
     #[arg(long, requires = "data")]
     model: Option<PathBuf>,
+    /// Evaluate a downloadable model. See 'waylon models --pretrained'.
+    #[arg(
+        long,
+        value_name = "NAME",
+        hide_possible_values = true,
+        requires = "data"
+    )]
+    pretrained: Option<ModelId>,
     /// Dataset YAML or directory containing the selected split.
-    #[arg(long, requires = "model")]
+    #[arg(long, conflicts_with = "checkpoint")]
     data: Option<PathBuf>,
     /// Training checkpoint directory. Uses its saved dataset and defaults.
     #[arg(long)]
@@ -385,7 +400,11 @@ impl ValArgs {
             let (task, defaults) = runtime::checkpoint_validation_settings(&path)?;
             (ValidationSource::Checkpoint(path), task, defaults)
         } else {
-            let model = self.model.unwrap();
+            let model = crate::Weights {
+                model: self.model,
+                pretrained: self.pretrained,
+            }
+            .resolve(!self.json)?;
             let task = ModelSpec::from_burnpack(&model)?.task;
             (
                 ValidationSource::Model {
