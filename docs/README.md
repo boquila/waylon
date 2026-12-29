@@ -27,10 +27,12 @@ Pass mono PCM with `model.inference((samples, 16_000))?`. See the [live audio ex
 ## ONNX
 
 ```console
-waylon export --model runs/detector/exports/best.bpk --dynamic-batch
+waylon export --model runs/detector/exports/best.bpk --dynamic-batch --profile compact
 ```
 
-Export uses `uv` and ONNX Runtime for verification. Input `waveform` takes mono float32 `[batch, samples]` at the model’s sample rate. Zero-pad the last window.
+Export verifies outputs with `uv` and ONNX Runtime. Try `--precision fp16` for smaller weights or `--profile embeddings` to drop the task head.
+
+Feed `waveform` mono float32 `[batch, samples]` at the model’s sample rate. Zero-pad the last window.
 
 For detections, discard zero scores, add window offsets, clip to real audio and suppress duplicate boxes per class.
 

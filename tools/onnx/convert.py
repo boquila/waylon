@@ -4,7 +4,6 @@
 # ///
 """Translate a local Waylon tensor snapshot into a verified, standalone audio graph."""
 
-import hashlib
 import json
 from pathlib import Path
 
@@ -15,6 +14,7 @@ from onnx import TensorProto, helper, numpy_helper
 from safetensors.numpy import load_file
 
 from compact import cnn6, compact, linear
+from deployment import check_values, deploy, mixed_precision, sha256, write_layout
 from detection import detections
 from efficientnet import efficientnet
 from frontend import frontend
@@ -120,8 +120,14 @@ def build(info):
     if extra:
         raise ValueError(f"unmapped weights: {sorted(extra)[:10]}")
     graph = helper.make_graph(g.nodes, "Waylon", [waveform], outputs, g.initializers)
+    if info["precision"] == "fp16":
+        mixed_precision(graph, g.params)
     model = _model(graph, info)
-    helper.set_model_props(model, {"waylon.spec": json.dumps(spec, ensure_ascii=False)})
+    helper.set_model_props(model, {
+        "waylon.spec": json.dumps(spec, ensure_ascii=False),
+        "waylon.precision": info["precision"],
+        "waylon.profile": info["profile"],
+    })
     onnx.checker.check_model(model, full_check=True)
     onnx.save(model, "model.onnx")
 
@@ -141,14 +147,6 @@ def export(info):
             raise ValueError("optimization introduced a provider-specific operator")
         onnx.checker.check_model(model, full_check=True)
         Path("portable.onnx").replace("model.onnx")
-
-
-def digest():
-    hasher = hashlib.sha256()
-    with open("model.onnx", "rb") as graph:
-        for block in iter(lambda: graph.read(1024 * 1024), b""):
-            hasher.update(block)
-    return hasher.digest()
 
 
 def _peak_fixture(info):
@@ -225,7 +223,7 @@ def verify(info):
         expected = np.fromfile(path, "<f4").reshape(actual.shape)
         errors[name] = float(np.max(np.abs(actual - expected)))
         # Allow FFT accumulation differences in dB and small propagation errors.
-        np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=1e-3, err_msg=name)
+        check_values(info, name, actual, expected)
     if info["model"]["task"] == "detect":
         observed = {o.name: y for o, y in zip(session.get_outputs(), outputs, strict=True)}
         _stage_detections("observed", info, observed["dense"], observed)
@@ -246,14 +244,17 @@ def verify(info):
                 expected = np.repeat(previous[:1], len(test), axis=0)
                 np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=1e-3, err_msg=output.name)
     Path("errors.json").write_text(json.dumps(errors), encoding="utf-8")
+    return {o.name: y for o, y in zip(session.get_outputs(), outputs, strict=True)}
 
 
 if __name__ == "__main__":
     settings = json.loads(Path("export.json").read_text(encoding="utf-8"))
     export(settings)
+    expected = verify(settings)
+    layout = deploy(settings, expected)
     if settings.get("reproducible"):
-        expected = digest()
+        first = sha256("model.onnx")
         export(settings)
-        if expected != digest():
-            raise ValueError("repeated export did not produce identical graph bytes")
-    verify(settings)
+        if deploy(settings, expected) != layout or first != sha256("model.onnx"):
+            raise ValueError("repeated export did not produce identical graph and weight bytes")
+    write_layout(layout)

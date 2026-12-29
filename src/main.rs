@@ -206,10 +206,13 @@ fn run(cmd: Command) -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
                 println!(
-                    "Verified {} outputs and saved {}",
-                    report.max_absolute_errors.len(),
+                    "Saved {} verified outputs to {}",
+                    report.outputs.len(),
                     report.output.display()
                 );
+                if let Some(data) = report.external_data {
+                    println!("Keep {} beside the graph", data.path.display());
+                }
             }
         }
         Command::Predict(args) => args.run()?,

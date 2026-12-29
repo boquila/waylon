@@ -23,6 +23,8 @@ use serde::Serialize;
 use crate::{ModelId, ModelTask, Predictor, Result, models::Output, predictor::values};
 
 mod detection;
+mod format;
+pub use format::{ExternalDataPolicy, OnnxData, OnnxPrecision, OnnxProfile};
 
 #[derive(Debug, Clone, clap::Args)]
 pub struct OnnxExportOptions {
@@ -32,6 +34,15 @@ pub struct OnnxExportOptions {
     /// Preserve a symbolic batch dimension. Window duration stays fixed.
     #[arg(long)]
     pub dynamic_batch: bool,
+    /// Full outputs, only the task outputs, or just pooled embeddings.
+    #[arg(long, default_value = "portable")]
+    pub profile: OnnxProfile,
+    /// Use FP16 for learned convolutions and matrices. Waveforms and outputs stay FP32.
+    #[arg(long, default_value = "fp32")]
+    pub precision: OnnxPrecision,
+    /// Store large tensors beside the graph. Auto splits graphs above 1 GiB.
+    #[arg(long, default_value = "never")]
+    pub external_data: ExternalDataPolicy,
     /// ONNX operator set version (17–19).
     #[arg(long, default_value_t = 17, value_parser = clap::value_parser!(u32).range(17..=19))]
     pub opset: u32,
@@ -58,6 +69,9 @@ impl Default for OnnxExportOptions {
         Self {
             batch: 1,
             dynamic_batch: false,
+            profile: OnnxProfile::Portable,
+            precision: OnnxPrecision::Fp32,
+            external_data: ExternalDataPolicy::Never,
             opset: 17,
             simplify: false,
             reproducible: false,
@@ -76,6 +90,13 @@ pub struct OnnxExport {
     pub output: PathBuf,
     pub batch: usize,
     pub dynamic_batch: bool,
+    pub profile: OnnxProfile,
+    pub precision: OnnxPrecision,
+    /// Tensors exposed by the deployed graph, in order.
+    pub outputs: Vec<String>,
+    /// Keep this file next to the graph if present.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub external_data: Option<OnnxData>,
     pub opset: u32,
     pub bytes: u64,
     pub sha256: String,
@@ -143,11 +164,11 @@ fn snapshot(
     let mut detector = None;
     record(dir, &mut shapes, "spectrogram", x.clone())?;
     let net = &predictor.net;
-    let (spatial, embedding) = net.encoder.encode(x.clone());
+    let (output, spatial, embedding) = net.forward_with_features(x);
     record(dir, &mut shapes, "spatial_embedding", spatial)?;
     record(dir, &mut shapes, "embedding", embedding)?;
     if predictor.task() != ModelTask::Embeddings {
-        match net.forward(x) {
+        match output {
             Output::Logits(logits) => {
                 record(dir, &mut shapes, "label", logits.clone())?;
                 let scores = if predictor.task() == ModelTask::Classify {
@@ -191,6 +212,7 @@ fn snapshot(
     let metadata = serde_json::json!({
         "version":env!("CARGO_PKG_VERSION"), "model":predictor.spec(), "batch":batch,
         "opset":options.opset, "simplify":options.simplify, "reproducible":options.reproducible,
+        "profile":options.profile, "precision":options.precision, "external_data":options.external_data,
         "dynamic_batch":options.dynamic_batch, "frames":frames, "samples":samples,
         "window":predictor.frontend.window(), "filterbank":predictor.frontend.filterbank(),
         "secondary_band":predictor.frontend.secondary_band(),
@@ -203,6 +225,7 @@ fn snapshot(
 fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
     for (name, script) in [
         ("convert.py", include_str!("../tools/onnx/convert.py")),
+        ("deployment.py", include_str!("../tools/onnx/deployment.py")),
         ("frontend.py", include_str!("../tools/onnx/frontend.py")),
         (
             "frontend_ast.py",
@@ -293,6 +316,7 @@ pub fn export_onnx(
     let graph = tempfile::TempPath::try_from_path(dir.join("model.onnx"))?;
     let bytes = fs::metadata(&graph)?.len();
     let sha256 = crate::artifact::digest(&graph)?;
+    let (outputs, external_data) = format::deploy(dir, parent, &options)?;
     if options.force {
         graph.persist(output)?;
     } else {
@@ -302,6 +326,10 @@ pub fn export_onnx(
         output: output.to_path_buf(),
         batch: options.batch,
         dynamic_batch: options.dynamic_batch,
+        profile: options.profile,
+        precision: options.precision,
+        outputs,
+        external_data,
         opset: options.opset,
         bytes,
         sha256,

@@ -21,7 +21,10 @@ pub use import::{ImportOptions, WeightSource, import_weights};
 #[cfg(feature = "onnx")]
 pub mod export;
 #[cfg(feature = "onnx")]
-pub use export::{OnnxExport, OnnxExportOptions, export_onnx};
+pub use export::{
+    ExternalDataPolicy, OnnxData, OnnxExport, OnnxExportOptions, OnnxPrecision, OnnxProfile,
+    export_onnx,
+};
 #[cfg(feature = "training")]
 pub mod augmentation;
 pub mod dataset;

@@ -25,6 +25,11 @@ def onnx(args, spec):
     model.disable_fallback()
     if model.get_providers()[0] != provider:
         raise ValueError(f"failed to start {provider}")
+    metadata = model.get_modelmeta().custom_metadata_map
+    if metadata.get("waylon.precision", "fp32") != "fp32":
+        raise ValueError("export with --precision fp32 for a matched comparison")
+    if not any(output.name == "scores" for output in model.get_outputs()):
+        raise ValueError("use a waveform ONNX graph with a scores output")
     (waveform,) = model.get_inputs()
 
     def run(samples):
