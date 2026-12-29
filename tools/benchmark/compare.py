@@ -2,11 +2,7 @@
 # requires-python = ">=3.10,<3.15"
 # dependencies = ["numpy>=1.26,<3", "onnxruntime>=1.20,<2"]
 # ///
-"""Compare hot FP32 waveform inference, including preprocessing and host scores.
-
-Build with cargo build --locked --release --example benchmark.
-Use uv run for ONNX or a Python environment with the chosen upstream framework.
-"""
+"""Compare waveform inference, including preprocessing and host scores."""
 
 import argparse
 import hashlib
@@ -20,6 +16,14 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+
+from backends import onnx, tensorflow, torch
+
+BACKENDS = {
+    "onnx": (onnx, ()),
+    "torch": (torch, ("config.json", "preprocessor_config.json", "model.safetensors")),
+    "tensorflow": (tensorflow, ("yamnet.h5", "params.py", "yamnet.py", "features.py")),
+}
 
 
 def positive(value):
@@ -38,23 +42,14 @@ def arguments():
         required=True,
         help="waveform ONNX, local AST checkpoint or trusted YAMNet directory",
     )
-    parser.add_argument(
-        "--backend", choices=("onnx", "torch", "tensorflow"), default="onnx"
-    )
+    parser.add_argument("--backend", choices=BACKENDS, default="onnx")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
     parser.add_argument("--fp16", action="store_true", help="AST Base mixed WGPU vs CUDA half")
     parser.add_argument("--batch", type=positive, nargs="+", default=[1, 4])
-    parser.add_argument(
-        "--threads",
-        type=positive,
-        default=1,
-        help="CPU worker threads for both runtimes",
-    )
+    parser.add_argument("--threads", type=positive, default=1, help="CPU threads for both runtimes")
     parser.add_argument("--warmup", type=positive, default=3)
     parser.add_argument("--runs", type=positive, default=20)
-    parser.add_argument(
-        "--runner", type=Path, default="target/release/examples/benchmark"
-    )
+    parser.add_argument("--runner", type=Path, default="target/release/examples/benchmark")
     parser.add_argument("--save", type=Path, help="new report with all measurements")
     args = parser.parse_args()
     if args.fp16 and (args.device != "gpu" or args.backend != "torch"):
@@ -67,23 +62,9 @@ def arguments():
 def native(args, batch, path):
     import numpy as np
 
-    command = [
-        args.runner,
-        "--model",
-        args.model,
-        "--pcm",
-        path,
-        "--device",
-        args.device,
-        "--threads",
-        str(args.threads),
-        "--batch",
-        str(batch),
-        "--warmup",
-        str(args.warmup),
-        "--runs",
-        str(args.runs),
-    ]
+    command = [args.runner, "--model", args.model, "--pcm", path, "--batch", str(batch)]
+    for option in ("device", "threads", "warmup", "runs"):
+        command.extend((f"--{option}", str(getattr(args, option))))
     if args.fp16:
         command.append("--fp16")
     report = json.loads(subprocess.check_output(command))
@@ -91,14 +72,6 @@ def native(args, batch, path):
         raise ValueError("precision mismatch in the native benchmark")
     samples = np.fromfile(path, dtype="<f4").reshape(batch, report["samples"])
     return report, samples
-
-
-def reference(args, spec):
-    from backends import onnx, tensorflow, torch
-
-    return {"onnx": onnx, "tensorflow": tensorflow, "torch": torch}[args.backend](
-        args, spec
-    )
 
 
 def summarize(times):
@@ -109,18 +82,10 @@ def summarize(times):
     }
 
 
-def checksums(args):
-    files = [args.model]
-    if args.backend == "onnx":
-        files.append(args.reference)
-    else:
-        names = {
-            "torch": ("config.json", "preprocessor_config.json", "model.safetensors"),
-            "tensorflow": ("yamnet.h5", "params.py", "yamnet.py", "features.py"),
-        }[args.backend]
-        files.extend(args.reference / name for name in names)
+def checksums(args, names):
+    files = [args.reference / name for name in names] or [args.reference]
     result = {}
-    for path in files:
+    for path in [args.model, *files]:
         digest = hashlib.sha256()
         with path.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -129,7 +94,7 @@ def checksums(args):
     return result
 
 
-def compare(args, run, synchronize, batch, samples, report):
+def compare(args, run, synchronize, report, samples):
     import numpy as np
 
     # Both programs warm up on the same host samples. The complete score
@@ -148,6 +113,7 @@ def compare(args, run, synchronize, batch, samples, report):
         )
     np.testing.assert_allclose(actual, expected, rtol=0, atol=0.01 if args.fp16 else 5e-5)
     np.testing.assert_array_equal(actual.argmax(1), expected.argmax(1))
+    error = float(np.max(abs(actual - expected)))
     for _ in range(1, args.warmup):
         run(samples)
     times = []
@@ -162,16 +128,16 @@ def compare(args, run, synchronize, batch, samples, report):
     python = summarize(times)
     frontend = summarize(report.pop("frontend_serial_ms"))
     print(
-        f"batch {batch}   median / p95 ms   "
+        f"batch {len(samples)}   median / p95 ms   "
         f"Waylon {rust['median_ms']:.3f} / {rust['p95_ms']:.3f}   "
         f"Python {python['median_ms']:.3f} / {python['p95_ms']:.3f}   "
-        f"max score error {np.max(abs(actual - expected)):.3g}",
+        f"max score error {error:.3g}",
         flush=True,
     )
     return {
-        "batch": batch,
+        "batch": len(samples),
         "pcm_sha256": hashlib.sha256(samples.tobytes()).hexdigest(),
-        "max_score_error": float(np.max(abs(actual - expected))),
+        "max_score_error": error,
         "waylon": {**report, **rust, "serial_frontend": frontend},
         "python": python,
     }
@@ -189,17 +155,12 @@ def main():
         os.environ[name] = str(args.threads)
 
     with tempfile.TemporaryDirectory() as work:
-        cases = [
-            (batch, *native(args, batch, Path(work) / f"{i}.f32"))
-            for i, batch in enumerate(args.batch)
-        ]
-    spec = cases[0][1]
-    run, synchronize, engine = reference(args, spec)
+        cases = [native(args, batch, Path(work) / f"{i}.f32") for i, batch in enumerate(args.batch)]
+    spec = cases[0][0]
+    backend, names = BACKENDS[args.backend]
+    run, synchronize, engine = backend(args, spec)
     print(f"{spec['architecture']}   {engine}   {args.threads} threads", flush=True)
-    results = [
-        compare(args, run, synchronize, batch, samples, report)
-        for batch, report, samples in cases
-    ]
+    results = [compare(args, run, synchronize, report, samples) for report, samples in cases]
     if args.save:
         payload = {
             "settings": vars(args),
@@ -207,7 +168,7 @@ def main():
             "processor": platform.processor(),
             "python": sys.version.split()[0],
             "engine": engine,
-            "sha256": checksums(args),
+            "sha256": checksums(args, names),
             "results": results,
         }
         args.save.parent.mkdir(parents=True, exist_ok=True)

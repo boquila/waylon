@@ -60,8 +60,9 @@ impl ModelId {
         );
         // A new release URL, digest or mapping must invalidate the old conversion.
         let mut hash = Sha256::new();
-        hash.update(self.converter()?);
-        hash.update(super::WEIGHTS);
+        for (_, code) in self.converter_files()? {
+            hash.update(code);
+        }
         let fingerprint = format!("{:x}", hash.finalize());
         Ok(format!("{self}-{}", &fingerprint[..16]))
     }

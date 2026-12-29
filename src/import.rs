@@ -3,8 +3,6 @@
 
 mod cache;
 
-const WEIGHTS: &str = include_str!("../tools/weights.py");
-
 use crate::{ModelId, ModelTask, PackedWeights, Result, models::Family, pack_weights_to, python};
 use anyhow::{Context, bail, ensure};
 use std::{
@@ -66,21 +64,28 @@ pub struct ImportOptions {
 }
 
 impl ModelId {
-    fn converter(self) -> Result<&'static str> {
-        Ok(match self.family() {
-            Family::Ast(_) => include_str!("../tools/ast/convert.py"),
-            Family::Cnn6 => include_str!("../tools/cnn6/convert.py"),
-            Family::MobileNetV1 => include_str!("../tools/mobilenet/convert.py"),
-            Family::MobileNetV3 => include_str!("../tools/fmn/convert.py"),
-            Family::EfficientNet(_) => include_str!("../tools/efficientnet/convert.py"),
-            Family::EfficientNetDual => include_str!("../tools/efficientnet_dual/convert.py"),
-            Family::EfficientNetV2S => include_str!("../tools/efficientnet_v2/convert.py"),
-            Family::Net2d => include_str!("../tools/net2d/convert.py"),
-            Family::Yolo11 => include_str!("../tools/yolo11/convert.py"),
+    fn converter_files(self) -> Result<impl Iterator<Item = (&'static str, &'static str)>> {
+        let script = match self.family() {
+            Family::Ast(_) => include_str!("../tools/converters/transformer.py"),
+            Family::Cnn6 => include_str!("../tools/converters/cnn6.py"),
+            Family::MobileNetV1 => include_str!("../tools/converters/mobilenet.py"),
+            Family::MobileNetV3 => include_str!("../tools/converters/fmn.py"),
+            Family::EfficientNet(_) => include_str!("../tools/converters/efficientnet.py"),
+            Family::EfficientNetDual => include_str!("../tools/converters/efficientnet_dual.py"),
+            Family::EfficientNetV2S => include_str!("../tools/converters/efficientnet_v2.py"),
+            Family::Net2d => include_str!("../tools/converters/net2d.py"),
+            Family::Yolo11 => include_str!("../tools/converters/yolo11.py"),
             Family::Compact => {
                 bail!("{self} has no upstream converter. Use --state for a native tensor snapshot")
             }
-        })
+        };
+        let files = [
+            ("convert.py", script),
+            ("weights.py", include_str!("../tools/converters/weights.py")),
+        ];
+        let lite = (self == Self::EfficientNetDual)
+            .then_some(("lite.py", include_str!("../tools/converters/lite.py")));
+        Ok(files.into_iter().chain(lite))
     }
 }
 
@@ -95,21 +100,14 @@ pub fn import_weights(
 ) -> Result<PackedWeights> {
     let output = output.as_ref();
     ensure!(!output.try_exists()?, "{} already exists", output.display());
-    let script = architecture.converter()?;
     let staging = tempfile::Builder::new()
         .prefix("waylon-weights-")
         .tempdir()?;
-    let dir = staging.path().join("converter");
-    fs::create_dir(&dir)?;
-    fs::write(staging.path().join("weights.py"), WEIGHTS)?;
-    if architecture == ModelId::EfficientNetDual {
-        fs::write(
-            dir.join("lite.py"),
-            include_str!("../tools/efficientnet_dual/lite.py"),
-        )?;
+    let dir = staging.path();
+    for (name, code) in architecture.converter_files()? {
+        fs::write(dir.join(name), code)?;
     }
     let entry = dir.join("convert.py");
-    fs::write(&entry, script)?;
     let mut command = python::script(options.python.as_deref(), &entry)?;
     if matches!(architecture.family(), Family::MobileNetV3) {
         command.arg("--architecture").arg(architecture.as_str());

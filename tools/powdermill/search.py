@@ -31,7 +31,7 @@ def main():
     parser.add_argument("data", type=Path, help="tag directory from prepare.py --tags")
     parser.add_argument("--waylon", default="waylon", help="Waylon executable")
     weights = parser.add_mutually_exclusive_group()
-    weights.add_argument("--pretrained", default="efficientnet-b3", help="Defaults to efficientnet-b3")
+    weights.add_argument("--pretrained", default="efficientnet-b3", help="Defaults to %(default)s")
     weights.add_argument("--model", type=Path, help="Local Burnpack")
     args = parser.parse_args()
     executable = shutil.which(args.waylon)
@@ -52,10 +52,10 @@ def main():
 
     def run(command, *options):
         cmd = [*cli, command, *model, "--batch", "16", "--json", *options]
-        result = subprocess.run(cmd, stdout=subprocess.PIPE)
-        if result.returncode:
-            raise SystemExit(f"waylon {command} failed")
-        return json.loads(result.stdout)
+        try:
+            return json.loads(subprocess.check_output(cmd))
+        except subprocess.CalledProcessError:
+            raise SystemExit(f"waylon {command} failed") from None
 
     with tempfile.TemporaryDirectory() as tmp:
         print(f"Indexing {len(val)} validation clips", flush=True)

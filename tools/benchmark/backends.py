@@ -4,17 +4,13 @@ import sys
 
 
 def _host():
-    # NumPy outputs from synchronous ONNX Runtime and TensorFlow calls already
-    # include all device-to-host copies.
-    pass
+    """ONNX Runtime and TensorFlow already synchronize when returning NumPy arrays."""
 
 
 def onnx(args, spec):
     import onnxruntime as ort
 
-    provider = (
-        "CUDAExecutionProvider" if args.device == "gpu" else "CPUExecutionProvider"
-    )
+    provider = "CUDAExecutionProvider" if args.device == "gpu" else "CPUExecutionProvider"
     if provider not in ort.get_available_providers():
         raise ValueError(f"{provider} is unavailable")
     options = ort.SessionOptions()
@@ -55,9 +51,7 @@ def torch(args, spec):
             raise ValueError("CUDA is unavailable in this PyTorch installation")
         torch.backends.cuda.matmul.fp32_precision = "ieee"
         torch.backends.cudnn.conv.fp32_precision = "ieee"
-    processor = ASTFeatureExtractor.from_pretrained(
-        args.reference, local_files_only=True
-    )
+    processor = ASTFeatureExtractor.from_pretrained(args.reference, local_files_only=True)
     model = (
         ASTForAudioClassification.from_pretrained(
             args.reference, local_files_only=True, use_safetensors=True
@@ -72,9 +66,7 @@ def torch(args, spec):
 
     @torch.inference_mode()
     def run(samples):
-        inputs = processor(
-            samples, sampling_rate=spec["sample_rate"], return_tensors="pt"
-        )
+        inputs = processor(samples, sampling_rate=spec["sample_rate"], return_tensors="pt")
         features = inputs.input_values.to(device, dtype=model.dtype)
         logits = model(features).logits.float()
         scores = logits.sigmoid() if spec["task"] == "tag" else logits.softmax(dim=-1)
@@ -83,9 +75,8 @@ def torch(args, spec):
     frontend = "torchaudio" if is_speech_available() else "NumPy"
     name = torch.cuda.get_device_name() if device == "cuda" else "CPU"
     engine = f"PyTorch {torch.__version__} Transformers {__version__} {frontend} {name}"
-    if args.fp16:
-        engine += " FP16"
-    return run, torch.cuda.synchronize if device == "cuda" else _host, engine
+    sync = torch.cuda.synchronize if device == "cuda" else _host
+    return run, sync, engine + (" FP16" if args.fp16 else "")
 
 
 def tensorflow(args, spec):
@@ -106,14 +97,11 @@ def tensorflow(args, spec):
 
     # These are the trusted upstream tensorflow/models/research/audioset/yamnet files.
     sys.path.insert(0, str(args.reference.resolve()))
+    import features
     import params
     import yamnet
 
-    import features
-
-    cfg = params.Params(
-        classifier_activation="sigmoid" if spec["task"] == "tag" else "softmax"
-    )
+    cfg = params.Params(classifier_activation="sigmoid" if spec["task"] == "tag" else "softmax")
     x = tf_keras.Input(shape=(cfg.patch_frames, cfg.patch_bands))
     scores, _ = yamnet.yamnet(x, cfg)
     model = tf_keras.Model(x, scores)

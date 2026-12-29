@@ -22,8 +22,14 @@ from pathlib import Path
 
 FILES = {
     "README.txt": (7943, "12e5ccb780449efcef50f0ff9c591ec9385e11e4ad12de4c1cade00c34e80f4a"),
-    "annotation_Files.zip": (434265, "7edf8a0e66c3cc2dba7290f510a6452df339927b752497422113a7acaf1044cb"),
-    "wav_Files.zip": (1428295296, "8216cd495b0d28d75a794180c806d9629057d5c622f8a750b1b3c61f6629e76d"),
+    "annotation_Files.zip": (
+        434265,
+        "7edf8a0e66c3cc2dba7290f510a6452df339927b752497422113a7acaf1044cb",
+    ),
+    "wav_Files.zip": (
+        1428295296,
+        "8216cd495b0d28d75a794180c806d9629057d5c622f8a750b1b3c61f6629e76d",
+    ),
 }
 # Day 3 has only five annotated minutes. Keep it with day 1 for training.
 DAYS = {
@@ -59,7 +65,10 @@ def sources(root, stage):
                         raise ValueError(f"Oversized download for {name}")
                     out.write(data)
         with source.open("rb") as stream:
-            if source.stat().st_size != size or hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+            if (
+                source.stat().st_size != size
+                or hashlib.file_digest(stream, "sha256").hexdigest() != digest
+            ):
                 raise ValueError(f"Checksum mismatch for {source}")
         if source != path:
             source.rename(path)
@@ -88,7 +97,8 @@ def segments(split):
             yield f"Recording_{day}/{stem}", f"recordings/{stem}.wav", date
 
 
-def detection(root, out):
+def recordings(root, out):
+    """Extract and validate the 77 known recordings once for all tasks."""
     (out / "recordings").mkdir(parents=True)
     records = {}
     with (
@@ -98,101 +108,101 @@ def detection(root, out):
         names = {path.lower(): path for path in audio.namelist()}  # Both .WAV and .wav
         for split in DAYS:
             records[split] = []
-            with (out / f"{split}.csv").open("w", newline="", encoding="utf-8") as file:
-                writer = csv.writer(file, lineterminator="\n")
-                writer.writerow(("path", "label", "start_time", "end_time", "low_freq", "high_freq", "group"))
-                for member, path, date in segments(split):
-                    name = names[f"{member}.wav".lower()]
-                    with audio.open(name) as source, (out / path).open("xb") as dest:
-                        shutil.copyfileobj(source, dest)
-                    # The distributed WAVs are 44.1 kHz despite the recorder's 32 kHz setting.
-                    with wave.open(str(out / path)) as wav:
-                        if wav.getparams()[:4] != (1, 2, 44100, 300 * 44100):
-                            raise ValueError(f"Unexpected audio format for {member}")
-                    events = list(selections(tables, member))
-                    records[split].append((path, date, events))
-                    if not events:
-                        writer.writerow((path, "", "", "", "", "", date))
-                    for _, *bounds in events:
-                        writer.writerow((path, "call", *bounds, date))
+            for member, path, date in segments(split):
+                name = names[f"{member}.wav".lower()]
+                with audio.open(name) as source, (out / path).open("xb") as dest:
+                    shutil.copyfileobj(source, dest)
+                # The distributed WAVs are 44.1 kHz despite the recorder's 32 kHz setting.
+                with wave.open(str(out / path)) as wav:
+                    if wav.getparams()[:4] != (1, 2, 44100, 300 * 44100):
+                        raise ValueError(f"Unexpected audio format for {member}")
+                records[split].append((path, date, list(selections(tables, member))))
             total = sum(len(events) for _, _, events in records[split])
             print(f"{split}  {len(records[split])} recordings, {total} calls")
-    (out / "data.yaml").write_text(DETECT + SPLITS, encoding="utf-8")
     return records
 
 
-def intervals(records, vocabulary, out):
-    """Keep the original recordings and the species names seen during training."""
-    out.mkdir()
-    for split, recordings in records.items():
-        ignored = 0
-        with (out / f"{split}.csv").open("w", newline="", encoding="utf-8") as file:
-            writer = csv.writer(file, lineterminator="\n")
-            writer.writerow(("path", "label", "start_time", "end_time", "group"))
-            for path, date, events in recordings:
+def clips(stage, path, date, events):
+    with wave.open(str(stage / "detect" / path)) as wav:
+        for start in range(0, 300, 3):
+            clip = f"clips/{Path(path).stem}_{start:03}.wav"
+            with wave.open(str(stage / "tag" / clip), "wb") as target:
+                target.setparams(wav.getparams())
+                target.writeframes(wav.readframes(3 * wav.getframerate()))
+            # Positive overlap with [start, start + 3). Keep empty clips as negatives.
+            labels = {code for code, a, b, _, _ in events if a < start + 3 and b > start}
+            for label in sorted(labels) or [""]:
+                yield clip, label, date
+
+
+def write_split(stage, task, split, records):
+    columns = {
+        "detect": ("start_time", "end_time", "low_freq", "high_freq"),
+        "segment": ("start_time", "end_time"),
+        "tag": (),
+    }[task]
+    with (stage / task / f"{split}.csv").open("w", newline="", encoding="utf-8") as file:
+        writer = csv.writer(file, lineterminator="\n")
+        writer.writerow(("path", "label", *columns, "group"))
+        for path, date, events in records:
+            if task == "tag":
+                writer.writerows(clips(stage, path, date, events))
+            elif task == "segment":
                 audio = f"../detect/{path}"
-                kept = [e for e in events if e[0] in vocabulary]
-                ignored += len(events) - len(kept)
-                for code, start, end, *_ in kept:
+                for code, start, end, *_ in events:
                     writer.writerow((audio, code, start, end, date))
-                if not kept:
+                if not events:
                     writer.writerow((audio, "", "", "", date))
-        print(f"{split}  {len(recordings)} recordings, {ignored} events outside training vocabulary")
-    (out / "data.yaml").write_text("task: segment\n" + SPLITS, encoding="utf-8")
-
-
-def tags(source, records, vocabulary, out):
-    (out / "clips").mkdir(parents=True)
-    print(f"Tagging {len(vocabulary)} classes observed in training")
-    for split, recordings in records.items():
-        ignored = 0
-        with (out / f"{split}.csv").open("w", newline="", encoding="utf-8") as file:
-            writer = csv.writer(file, lineterminator="\n")
-            writer.writerow(("path", "label", "group"))
-            for path, date, events in recordings:
-                ignored += sum(event[0] not in vocabulary for event in events)
-                with wave.open(str(source / path)) as wav:
-                    for start in range(0, 300, 3):
-                        clip = f"clips/{Path(path).stem}_{start:03}.wav"
-                        with wave.open(str(out / clip), "wb") as target:
-                            target.setparams(wav.getparams())
-                            target.writeframes(wav.readframes(3 * wav.getframerate()))
-                        # Positive overlap with [start, start + 3). Keep empty clips as negatives.
-                        labels = {code for code, a, b, _, _ in events if a < start + 3 and b > start}
-                        for label in sorted(labels & vocabulary) or [""]:
-                            writer.writerow((clip, label, date))
-        print(f"{split}  {len(recordings) * 100} clips, {ignored} events outside training vocabulary")
-    (out / "data.yaml").write_text("task: tag\n" + SPLITS, encoding="utf-8")
+            else:
+                for _, *bounds in events:
+                    writer.writerow((path, "call", *bounds, date))
+                if not events:
+                    writer.writerow((path, "", "", "", "", "", date))
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out-dir", required=True, type=Path, help="Cache archives and create detect/data.yaml")
-    parser.add_argument("--tags", action="store_true", help="Also create tag/data.yaml with 3-second WAVs")
-    parser.add_argument("--segments", action="store_true", help="Also create segment/data.yaml with species intervals")
+    parser.add_argument(
+        "--out-dir", required=True, type=Path, help="Archive cache and dataset root"
+    )
+    parser.add_argument("--tags", action="store_true", help="Add tag/data.yaml and 3-second WAVs")
+    parser.add_argument("--segments", action="store_true", help="Add species intervals in segment/")
     args = parser.parse_args()
     root = args.out_dir
-    for name, enabled in (("detect", True), ("tag", args.tags), ("segment", args.segments)):
-        if not enabled:
-            continue
+    optional = (("segment", args.segments), ("tag", args.tags))
+    species_tasks = [task for task, enabled in optional if enabled]
+    tasks = ["detect", *species_tasks]
+    for name in tasks:
         if (root / name).exists() or (root / name).is_symlink():
             parser.error(f"{root / name} already exists. Choose a new directory.")
     root.mkdir(exist_ok=True, parents=True)
     with tempfile.TemporaryDirectory(dir=root) as temp:
         stage = Path(temp)
         sources(root, stage)
-        records = detection(root, stage / "detect")
-        (stage / "detect").rename(root / "detect")
-        print(root / "detect/data.yaml", flush=True)
-        vocabulary = {event[0] for _, _, events in records["train"] for event in events}
-        if args.segments:
-            intervals(records, vocabulary, stage / "segment")
-            (stage / "segment").rename(root / "segment")
-            print(root / "segment/data.yaml")
+        records = recordings(root, stage / "detect")
+        for task in tasks:
+            (stage / task).mkdir(exist_ok=True)
+            manifest = DETECT if task == "detect" else f"task: {task}\n"
+            (stage / task / "data.yaml").write_text(manifest + SPLITS, encoding="utf-8")
         if args.tags:
-            tags(root / "detect", records, vocabulary, stage / "tag")
-            (stage / "tag").rename(root / "tag")
-            print(root / "tag/data.yaml")
+            (stage / "tag/clips").mkdir()
+        vocabulary = {event[0] for _, _, events in records["train"] for event in events}
+        for split, items in records.items():
+            write_split(stage, "detect", split, items)
+            if not species_tasks:
+                continue
+            filtered = []
+            ignored = 0
+            for path, date, events in items:
+                kept = [event for event in events if event[0] in vocabulary]
+                ignored += len(events) - len(kept)
+                filtered.append((path, date, kept))
+            print(f"{split}  {ignored} events outside training vocabulary")
+            for task in species_tasks:
+                write_split(stage, task, split, filtered)
+        for task in tasks:
+            (stage / task).rename(root / task)
+            print(root / task / "data.yaml")
 
 
 if __name__ == "__main__":

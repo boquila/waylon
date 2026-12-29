@@ -48,6 +48,10 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
+Run converter tests with `uv run --locked --project tools python -m unittest discover tools/converters`.
+Set `WAYLON_BIN` to a built CLI to include the installed import check.
+Keep bundled scripts in `tools/converters` and `tools/onnx` runnable outside a checkout. Independent references live in `tools/verify`.
+
 Use `Device::flex()` for offline tests. See [CI](.github/workflows/ci.yml) for feature, model, ONNX and WGPU checks.
 For CUDA, compare changing windows with CPU in release mode.
 

@@ -228,18 +228,13 @@ fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
         "convert.py",
         "deployment.py",
         "frontend.py",
-        "frontend_floor.py",
-        "frontend_ast.py",
-        "frontend_v2.py",
         "compact.py",
         "mobilenet.py",
-        "fmn.py",
         "transformer.py",
         "efficientnet_dual.py",
         "efficientnet.py",
         "net2d.py",
         "yolo11.py",
-        "efficientnet_v2.py",
         "detection.py",
     ];
     let script = crate::python::script(python, &dir.join("convert.py"))?;

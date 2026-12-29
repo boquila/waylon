@@ -1,13 +1,36 @@
 """Select public outputs, remove unused branches and verify the saved graph."""
 
 import hashlib
-import json
 from pathlib import Path
 
 import numpy as np
 import onnx
 import onnxruntime as ort
 from onnx import TensorProto, helper, numpy_helper
+
+
+def session(path="model.onnx", *, optimize_to=None):
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 2
+    if optimize_to:
+        # Basic optimizations avoid provider-specific fusions.
+        options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+        options.optimized_model_filepath = optimize_to
+    return ort.InferenceSession(path, options, providers=["CPUExecutionProvider"])
+
+
+def run(model, **inputs):
+    names = (output.name for output in model.get_outputs())
+    return dict(zip(names, model.run(None, inputs), strict=True))
+
+
+def simplify():
+    session(optimize_to="portable.onnx")
+    model = onnx.load("portable.onnx")
+    if any(node.domain not in ("", "ai.onnx") for node in model.graph.node):
+        raise ValueError("optimization introduced a provider-specific operator")
+    onnx.checker.check_model(model, full_check=True)
+    Path("portable.onnx").replace("model.onnx")
 
 
 def sha256(path):
@@ -36,7 +59,9 @@ def mixed_precision(graph, parameters):
             learned.add(node.input[1])
             for j in (0, *range(2, len(node.input))):
                 name = f"fp16_in_{i}_{j}"
-                nodes.append(helper.make_node("Cast", [node.input[j]], [name], to=TensorProto.FLOAT16))
+                nodes.append(
+                    helper.make_node("Cast", [node.input[j]], [name], to=TensorProto.FLOAT16)
+                )
                 node.input[j] = name
             result = node.output[0]
             node.output[0] = f"fp16_out_{i}"
@@ -55,8 +80,8 @@ def mixed_precision(graph, parameters):
             tensor.CopyFrom(numpy_helper.from_array(array, tensor.name))
 
 
-def check_values(info, name, actual, expected):
-    if info["precision"] == "fp32" or name == "spectrogram":
+def check_values(name, actual, expected, precision="fp32"):
+    if precision == "fp32" or name == "spectrogram":
         np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=1e-3, err_msg=name)
         return
     # FP16 error accumulates across layers. Check aggregate and worst-case
@@ -65,9 +90,11 @@ def check_values(info, name, actual, expected):
     rms = np.sqrt(np.mean(np.square(delta)))
     scale = np.sqrt(np.mean(np.square(expected.astype(np.float64))))
     worst = np.max(np.abs(delta))
-    limit = 0.01 if name == "scores" else 0.02 * max(1., float(np.max(np.abs(expected))))
+    limit = 0.01 if name == "scores" else 0.02 * max(1.0, float(np.max(np.abs(expected))))
     if rms > 0.001 + 0.02 * scale or worst > limit:
-        raise ValueError(f"{name} FP16 drift too large (RMS {rms:.5g}, max {worst:.5g}). Try --precision fp32")
+        raise ValueError(
+            f"{name} FP16 drift too large (RMS {rms:.5g}, max {worst:.5g}). Try --precision fp32"
+        )
 
 
 def prune(graph, outputs):
@@ -79,7 +106,11 @@ def prune(graph, outputs):
             required.update(node.input)
     del graph.node[:]
     graph.node.extend(reversed(nodes))
-    for field, names in [(graph.output, outputs), (graph.initializer, required), (graph.value_info, required)]:
+    for field, names in [
+        (graph.output, outputs),
+        (graph.initializer, required),
+        (graph.value_info, required),
+    ]:
         keep = [item for item in field if item.name in names]
         del field[:]
         field.extend(keep)
@@ -90,8 +121,12 @@ def split_weights(model):
     # contents. Avoid publishing new bytes under an existing graph's name.
     temp = Path("weights.bin")
     onnx.save_model(
-        model, "model.onnx", save_as_external_data=True,
-        all_tensors_to_one_file=True, location=temp.name, size_threshold=1024,
+        model,
+        "model.onnx",
+        save_as_external_data=True,
+        all_tensors_to_one_file=True,
+        location=temp.name,
+        size_threshold=1024,
     )
     digest = sha256(temp)
     name = f"waylon-{digest}.data"
@@ -105,7 +140,7 @@ def split_weights(model):
     return digest
 
 
-def deploy(info, expected):
+def deploy(info, waveform, expected):
     profile, policy = info["profile"], info["external_data"]
     task = info["model"]["task"]
     outputs = list(expected)
@@ -129,19 +164,11 @@ def deploy(info, expected):
     del model
     onnx.checker.check_model("model.onnx", full_check=True)
     # Check the final bytes independently of the unpruned comparison graph.
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
-    session = ort.InferenceSession("model.onnx", options, providers=["CPUExecutionProvider"])
-    x = np.fromfile("waveform.f32", "<f4").reshape(info["batch"], info["samples"])
-    names = [output.name for output in session.get_outputs()]
-    if set(names) != set(outputs):
-        raise ValueError(f"unexpected deployment outputs {names}")
-    for name, actual in zip(names, session.run(None, {"waveform": x}), strict=True):
+    deployed = run(session(), waveform=waveform)
+    if deployed.keys() != set(outputs):
+        raise ValueError(f"unexpected deployment outputs {list(deployed)}")
+    for name, actual in deployed.items():
         if actual.dtype != expected[name].dtype:
             raise ValueError(f"unexpected deployment dtype for {name}")
-        np.testing.assert_allclose(actual, expected[name], rtol=2e-3, atol=1e-3, err_msg=name)
-    return {"outputs": names, "data_sha256": digest}
-
-
-def write_layout(layout):
-    Path("layout.json").write_text(json.dumps(layout), encoding="utf-8")
+        check_values(name, actual, expected[name])
+    return {"outputs": list(deployed), "data_sha256": digest}
