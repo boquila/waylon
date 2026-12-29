@@ -15,7 +15,7 @@ pub enum WeightSource {
     File(PathBuf),
     /// A pinned, SHA-256 verified checkpoint, including published format conversions.
     Pretrained,
-    /// A pinned, SHA-256 verified public AudioSet checkpoint and its labels.
+    /// A pinned, SHA-256 verified checkpoint and labels from the model authors.
     Official,
 }
 
@@ -66,7 +66,12 @@ impl ModelId {
     pub const fn has_official_weights(self) -> bool {
         matches!(
             self,
-            Self::Cnn6 | Self::MobileNetV1 | Self::AstBase | Self::Fmn04 | Self::Fmn10
+            Self::Cnn6
+                | Self::MobileNetV1
+                | Self::AstBase
+                | Self::Fmn04
+                | Self::Fmn10
+                | Self::EfficientNetV2S
         )
     }
 
@@ -81,9 +86,11 @@ impl ModelId {
         match self {
             Self::Cnn6 => &[Tag],
             Self::Fmn04 | Self::Fmn10 => &[Segment, Embeddings],
-            Self::MobileNetV1 | Self::AstBase => &[Tag, Classify, Embeddings],
+            Self::MobileNetV1 | Self::AstBase | Self::EfficientNetV2S => {
+                &[Tag, Classify, Embeddings]
+            }
             Self::EfficientNetB3 => &[Classify, Tag, Embeddings],
-            Self::Yolo11s => &[Detect],
+            Self::Net2d | Self::Yolo11s => &[Detect],
             _ => &[],
         }
     }

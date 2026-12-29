@@ -5,9 +5,10 @@
 """Exercise the waveform graph reader without external weights or downloads."""
 
 import unittest
+from unittest.mock import patch
 
 import numpy as np
-from convert import Source
+from convert import GRAPH, LABELS, Source, published
 from onnx import TensorProto, helper, numpy_helper
 from weights import parse_labels
 
@@ -51,6 +52,16 @@ def add_pool(g, name, axes, power):
 
 
 class Conversion(unittest.TestCase):
+    def test_published_labels_match_output_order(self):
+        labels = b"ix,common_name,other\n0,First,A\n1,Second,B\n"
+        with patch("convert.fetch", side_effect=[labels, b"waveform"]) as fetch:
+            self.assertEqual(published("tag"), (b"waveform", ["First", "Second"]))
+            self.assertEqual([c.args[1] for c in fetch.call_args_list], [LABELS, GRAPH])
+        with patch("convert.fetch", return_value=b"waveform") as fetch:
+            self.assertEqual(published("embeddings"), (b"waveform", []))
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(fetch.call_args.args[1], GRAPH)
+
     def test_pool_order_follows_reduced_axis(self):
         g = graph()
         add_pool(g, "first", [3], 1)

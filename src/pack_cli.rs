@@ -26,7 +26,7 @@ pub struct PackArgs {
     /// Download verified weights. See 'waylon models --pretrained'.
     #[arg(long, conflicts_with = "labels")]
     pretrained: bool,
-    /// Restrict downloads to original AudioSet checkpoints.
+    /// Restrict downloads to checkpoints from the model authors.
     #[arg(long, conflicts_with = "labels", hide = true)]
     official: bool,
     /// Defaults to the state file with a .json extension.

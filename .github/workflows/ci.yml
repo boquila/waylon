@@ -85,6 +85,7 @@ jobs:
           uv run tools/efficientnet_dual/test_convert.py
           uv run tools/ast/test_convert.py
           uv run tools/fmn/test_convert.py
+          uv run tools/net2d/test_convert.py
           uv run tools/yolo11/test_convert.py
       - name: All encoder scales
         run: |

@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["numpy>=1.26,<3", "onnx>=1.17,<2", "safetensors>=0.5,<1"]
 # ///
-"""Import a local FP32 EfficientNetV2-S audio ONNX graph with three GeM heads.
+"""Import an FP32 EfficientNetV2-S audio ONNX graph with three GeM heads.
 
 Reads inline tensors without executing the graph. Use --task embeddings
 to retain the backbone and global GeM pool alone.
@@ -16,7 +16,25 @@ import onnx
 from google.protobuf.message import DecodeError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import checked_labels, encoder_args, save_import
+from weights import checked_labels, encoder_args, fetch, parse_labels, save_import
+
+# Published FP32 graph with its matching index. The converter reads data only.
+# https://github.com/birdnet-team/birdnet-V3.0-dev/blob/main/MODEL_LICENSE.md
+RELEASE = "https://zenodo.org/records/24362980/files/BirdNET%2B_V3.0_Global_12K_"
+GRAPH = "1486452fd754cbddca267f1ef6f15bd244178f117fd1461a4fbc0b14a8dca223"
+LABELS = "88d976477fac81127ac8ac4c215c37749d0a6537944112ea606d321317cb7640"
+
+
+def published(task):
+    labels = []
+    if task != "embeddings":
+        labels = parse_labels(
+            fetch(RELEASE + "Labels.csv?download=1", LABELS, 8_007_144),
+            ".csv",
+            label_column="common_name",
+            index_column="ix",
+        )
+    return fetch(RELEASE + "FP32.onnx?download=1", GRAPH, 345_363_389), labels
 
 
 def attrs(node):
@@ -266,10 +284,17 @@ def convert(graph, labels, task):
 
 
 def main():
-    args, labels = encoder_args(__doc__, "local FP32 ONNX graph")
-    if args.source.suffix.lower() != ".onnx":
-        raise ValueError("use an .onnx source")
-    graph = onnx.load_model_from_string(args.source.read_bytes()).graph
+    args, labels = encoder_args(
+        __doc__, "local FP32 ONNX graph", official_help="download the verified FP32 release"
+    )
+    if args.official:
+        raw, labels = published(args.task)
+    else:
+        if args.source.suffix.lower() != ".onnx":
+            raise ValueError("use an .onnx source")
+        raw = args.source.read_bytes()
+    graph = onnx.load_model_from_string(raw).graph
+    del raw
     state, spec = convert(graph, labels, args.task)
     save_import(args.output, state, spec)
 

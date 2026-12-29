@@ -36,19 +36,19 @@ waylon train --model efficientnet-dual.bpk --data sounds --learning-rate 0.0001 
 
 ## EfficientNetV2-S
 
-Use the full FP32 three-head [BirdNET+ V3](https://zenodo.org/records/24362980) graph and class table.
+Uses the full FP32 [BirdNET+ V3](https://zenodo.org/records/24362980) graph and class table.
 
 ```console
-waylon pack-weights --architecture efficientnet-v2-s --source model.onnx --labels labels.csv --label-column common_name --index-column ix
+waylon pack-weights --architecture efficientnet-v2-s --pretrained
 waylon predict --model efficientnet-v2-s.bpk --source recording.wav --top-k 5 --confidence 0
 ```
 
 ## Net2d
 
-Use a [BatDetect2](https://github.com/macaodha/batdetect2) Net2DFast waveform graph or matching `.bq` with full-speed ultrasonic recordings. Supply missing labels with `--labels classes.json`.
+Use full-speed ultrasound. The [Boquila conversion](https://huggingface.co/boquila/batdetect) uses BatDetect2 UK weights ([CC BY-NC 4.0](https://github.com/macaodha/batdetect2/blob/main/LICENSE.md)).
 
 ```console
-waylon pack-weights --architecture net2d --source detector.onnx
+waylon pack-weights --architecture net2d --pretrained
 waylon predict --model net2d.bpk --source recording.wav --stride 0.25
 ```
 

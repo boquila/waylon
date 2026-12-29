@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = ["numpy>=1.26,<3", "onnx>=1.17,<2", "safetensors>=0.5,<1"]
 # ///
-"""Extract Net2d parameters from a local waveform ONNX graph or BQ container.
+"""Extract Net2d parameters from a waveform ONNX graph or BQ container.
 
 The supported graph is a three-stage frequency-coordinate U-Net with a
 256-channel temporal attention bottleneck and classifier/size heads. Reading
@@ -12,14 +12,40 @@ the graph as data does not execute any ONNX kernels or checkpoint code.
 import argparse
 import json
 import sys
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import onnx
-from safetensors.numpy import save_file
+from google.protobuf.message import DecodeError
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import add_label_options, checked_labels, local_labels, read_bq, verify
+from weights import (
+    add_label_options,
+    checked_labels,
+    download,
+    local_labels,
+    read_bq,
+    save_import,
+    verify,
+)
+
+# Boquila's conversion of BatDetect2 UK (Mac Aodha et al., CC BY-NC 4.0).
+# https://github.com/macaodha/batdetect2/blob/main/LICENSE.md
+URL = (
+    "https://huggingface.co/boquila/batdetect/resolve/"
+    "6b7b3177ae64592218003c67107d3b205f9e31bb/batdetect2-uk.bq"
+)
+SHA256 = "6a2843100fdea94cbcddce68fbc53440ac5c49f857662f2e6e7910655c2c884f"
+
+
+def pretrained():
+    """Verify the complete graph and embedded labels before parsing either."""
+    with tempfile.TemporaryDirectory() as root:
+        path = Path(root) / "detector.bq"
+        with path.open("xb") as output:
+            download(URL, SHA256, output, 8_672_596)
+        return read_bq(path)
 
 
 def only(items, description):
@@ -196,7 +222,13 @@ def convert(graph, labels):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--source", type=Path, required=True, help="local .onnx or .bq graph")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--source", type=Path, help="local .onnx or .bq graph")
+    source.add_argument(
+        "--pretrained",
+        action="store_true",
+        help="download the verified Boquila conversion of BatDetect2 UK (CC BY-NC 4.0)",
+    )
     add_label_options(parser)
     parser.add_argument("--sha256", help="expected SHA-256 of source")
     parser.add_argument("--output", type=Path, required=True, help="new .safetensors output plus sibling .json")
@@ -206,17 +238,23 @@ def main():
     metadata = args.output.with_suffix(".json")
     if args.output.exists() or metadata.exists():
         parser.error(f"choose new output files, {args.output} or {metadata} already exists")
-    verify(args.source, args.sha256)
-    if args.source.suffix.lower() == ".bq":
-        labels, data = read_bq(args.source)
-    elif args.source.suffix.lower() == ".onnx":
-        labels, data = [], args.source.read_bytes()
+    if args.pretrained and (args.labels or args.sha256):
+        parser.error("--pretrained supplies its own labels and checksum")
+    override = local_labels(args)
+    if args.pretrained:
+        labels, data = pretrained()
     else:
-        parser.error("provide a .bq or .onnx file")
+        verify(args.source, args.sha256)
+        if args.source.suffix.lower() == ".bq":
+            labels, data = read_bq(args.source)
+        elif args.source.suffix.lower() == ".onnx":
+            labels, data = [], args.source.read_bytes()
+        else:
+            parser.error("provide a .bq or .onnx file")
     model = onnx.load_model_from_string(data)
     onnx.checker.check_model(model)
     props = {p.key: p.value for p in model.metadata_props}
-    labels = local_labels(args) or labels
+    labels = override or labels
     if not labels and "class_names" in props:
         labels = checked_labels(json.loads(props["class_names"]))
     if not labels:
@@ -233,11 +271,14 @@ def main():
         if key in props and float(props[key]) != expected:
             parser.error(f"incompatible graph metadata for {key}, expected {expected}")
     state, spec = convert(model.graph, labels)
-    args.output.parent.mkdir(exist_ok=True, parents=True)
-    save_file(state, args.output)
-    metadata.write_text(json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    print(f'waylon pack-weights --architecture net2d --state "{args.output}" --metadata "{metadata}"')
+    save_import(args.output, state, spec)
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (
+        OSError, TypeError, ValueError, KeyError, IndexError, DecodeError,
+        onnx.checker.ValidationError,
+    ) as err:
+        raise SystemExit(f"Net2d conversion failed. {err}") from err
