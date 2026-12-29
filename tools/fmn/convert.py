@@ -9,7 +9,7 @@
 # url = "https://download.pytorch.org/whl/cpu"
 # explicit = true
 # ///
-"""Convert a frame-wise MobileNet AudioSet Strong state dictionary."""
+"""Convert an EfficientAT or frame-wise MobileNet V3 state dictionary."""
 
 import argparse
 import ast
@@ -26,22 +26,60 @@ from weights import (
     checked_labels,
     fetch,
     local_labels,
+    parse_labels,
     save_import,
     verify,
 )
 
-RELEASE = "https://github.com/theMoro/EfficientSED/releases/download/v0.0.1/"
+SED = "https://github.com/theMoro/EfficientSED/releases/download/v0.0.1/"
+AT = "https://github.com/fschmid56/EfficientAT/releases/download/v0.0.1/"
 CHECKPOINTS = {
-    "fmn04": "f1b0b772a00c349f0f6ed5b570c91ab229aef53d9a0fe8bc66e6b9b9d3351f1b",
-    "fmn10": "92a5c1dc5aa21620e262420c4cc657d2f699bdfa20a748de506c354a2fe2770a",
+    "fmn04": (
+        SED + "fmn04_strong.pt",
+        "f1b0b772a00c349f0f6ed5b570c91ab229aef53d9a0fe8bc66e6b9b9d3351f1b",
+    ),
+    "fmn10": (
+        SED + "fmn10_strong.pt",
+        "92a5c1dc5aa21620e262420c4cc657d2f699bdfa20a748de506c354a2fe2770a",
+    ),
+    "mn04": (
+        AT + "mn04_as_mAP_432.pt",
+        "899a8c6217063f6941793102a2780b3dd788ab11fce468d9cf5f0577c453321c",
+    ),
+    "mn10": (
+        AT + "mn10_as_mAP_471.pt",
+        "0bd7dc2443af498c289a2e739f02ebb515d6aa3fd3ab9db539c86123ae368a4e",
+    ),
 }
-LABELS = (
+STRONG_LABELS = (
     (
         "https://raw.githubusercontent.com/theMoro/EfficientSED/"
         "e3449bfd1f4922b81d82410ed842653f462bfca8/data_util/audioset_classes.py"
     ),
     "771adb63768b349171a1668b4b0c2f932f6db1b21e10450c7e9136c0397e076f",
 )
+TAG_LABELS = (
+    (
+        "https://raw.githubusercontent.com/fschmid56/EfficientAT/"
+        "a425fdce92572e602a1d5634799bd9f1f2efa806/metadata/class_labels_indices.csv"
+    ),
+    "cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429",
+)
+
+
+def resolve_task(architecture, task):
+    if architecture not in CHECKPOINTS:
+        raise ValueError(f"unknown architecture {architecture}")
+    tasks = (
+        ("segment", "embeddings")
+        if architecture.startswith("fmn")
+        else ("tag", "classify", "embeddings")
+    )
+    if task is None:
+        return tasks[0]
+    if task not in tasks:
+        raise ValueError(f"{architecture} supports {', '.join(tasks)}")
+    return task
 
 
 def strong_labels(data):
@@ -69,17 +107,18 @@ def load(source):
     if not isinstance(state, dict) or not all(
         isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in state.items()
     ):
-        raise ValueError("expected a frame-wise MobileNet state dictionary")
+        raise ValueError("expected a MobileNet V3 state dictionary")
     return {k: v.detach().numpy() for k, v in state.items()}
 
 
-def convert(state, architecture, labels, task="segment"):
-    """Read every tensor, including the unused weak head and BN counters."""
-    if task not in ("segment", "embeddings"):
-        raise ValueError("expected segment or embeddings")
+def convert(state, architecture, labels, task=None):
+    """Validate all tensors, including unused heads and BN counters."""
+    task = resolve_task(architecture, task)
+    framewise = architecture.startswith("fmn")
+    supervised = task != "embeddings"
     state = dict(state)
     out = {}
-    scale = {"fmn04": 0.4, "fmn10": 1.0}[architecture]
+    scale = 0.4 if architecture.endswith("04") else 1.0
 
     def width(base):
         return align(scale * base)
@@ -127,7 +166,7 @@ def convert(state, architecture, labels, task="segment"):
             out[dst + ".bias"] = bias
 
     previous = width(16)
-    root = "net.model.features."
+    root = "net.model.features." if framewise else "features."
     conv(root + "0", "encoder.fmn.stem", 1, previous, 3)
     expansions = (16, 64, 72, 72, 120, 120, 240, 200, 184, 184, 480, 672, 672, 960, 960)
     outputs = (16, 24, 24, 40, 40, 40, 80, 80, 80, 80, 112, 112, 160, 160, 160)
@@ -153,39 +192,47 @@ def convert(state, architecture, labels, task="segment"):
 
     channels = 6 * previous
     conv(root + "16", "encoder.fmn.top", previous, channels)
-    if task == "segment" or labels:
+    if supervised or labels:
         labels = checked_labels(labels)
         classes = len(labels)
     else:
-        bias = state.get("net.strong_head.bias")
+        bias = state.get("net.strong_head.bias" if framewise else "classifier.5.bias")
         if not isinstance(bias, np.ndarray) or bias.ndim != 1 or not bias.size:
-            raise ValueError("expected a strong classification head")
+            raise ValueError("expected a classification head")
         classes = bias.size
-    linear(
-        "net.strong_head",
-        "classifier" if task == "segment" else None,
-        channels,
-        classes,
-    )
-    linear("net.weak_head", None, channels, classes)
+    head = "classifier" if supervised else None
+    if framewise:
+        linear("net.strong_head", head, channels, classes)
+        linear("net.weak_head", None, channels, classes)
+    else:
+        # EfficientAT returns the pooled feature map before both MLP layers.
+        hidden = width(1280)
+        linear(
+            "classifier.2",
+            "classifier_hidden" if supervised else None,
+            channels,
+            hidden,
+        )
+        linear("classifier.5", head, hidden, classes)
     if state:
         raise ValueError(f"unexpected tensor {next(iter(state))}")
+    rate = 16000 if framewise else 32000
     return out, {
         "architecture": architecture,
         "task": task,
-        "class_names": labels if task == "segment" else [],
+        "class_names": labels if supervised else [],
         "audio": {
-            "sample_rate": 16000,
+            "sample_rate": rate,
             "window_size": 10.0,
             "stride": 10.0,
-            "n_fft": 512,
-            "win_length": 400,
-            "hop_length": 160,
+            "n_fft": 512 if framewise else 1024,
+            "win_length": rate // 40,
+            "hop_length": rate // 100,
             "n_bins": 128,
             "f_min": 0.0,
-            "f_max": 7000.0,
+            "f_max": rate / 2 - 1000.0,
             "scale": "mel",
-            "compression": "frame-mel",
+            "compression": "frame-mel" if framewise else "efficient-mel",
             "framing": "reflect",
         },
     }
@@ -195,13 +242,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--architecture", choices=CHECKPOINTS, required=True)
     source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--source", type=Path, help="local *_strong.pt file")
+    source.add_argument("--source", type=Path, help="local .pt state dictionary")
     source.add_argument("--official", "--pretrained", action="store_true")
     parser.add_argument("--sha256", help="expected SHA-256 of source")
     add_label_options(parser)
-    parser.add_argument("--task", choices=("segment", "embeddings"), default="segment")
+    parser.add_argument(
+        "--task",
+        choices=("segment", "tag", "classify", "embeddings"),
+        help="default is segment for FMN and tag for MN",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    task = resolve_task(args.architecture, args.task)
     if args.output.suffix != ".safetensors":
         parser.error("--output must end in .safetensors")
     if args.output.exists() or args.output.with_suffix(".json").exists():
@@ -210,17 +262,17 @@ def main():
     if args.official:
         if args.labels or args.sha256:
             parser.error("--official supplies its own labels and checksum")
-        labels = strong_labels(fetch(*LABELS, limit=100_000))
-        url = RELEASE + args.architecture + "_strong.pt"
-        source = io.BytesIO(fetch(url, CHECKPOINTS[args.architecture]))
+        if args.architecture.startswith("fmn"):
+            labels = strong_labels(fetch(*STRONG_LABELS, limit=100_000))
+        else:
+            labels = parse_labels(fetch(*TAG_LABELS, limit=100_000), ".csv")
+        source = io.BytesIO(fetch(*CHECKPOINTS[args.architecture]))
     else:
         source = args.source
-        if args.task == "segment" and not labels:
-            parser.error(
-                "provide --labels for segmentation or select --task embeddings"
-            )
+        if task != "embeddings" and not labels:
+            parser.error(f"provide --labels for {task} or select --task embeddings")
         verify(source, args.sha256)
-    arrays, spec = convert(load(source), args.architecture, labels, args.task)
+    arrays, spec = convert(load(source), args.architecture, labels, task)
     save_import(args.output, arrays, spec)
 
 
@@ -235,4 +287,4 @@ if __name__ == "__main__":
         RuntimeError,
         pickle.UnpicklingError,
     ) as err:
-        raise SystemExit(f"Frame-wise MobileNet conversion failed. {err}") from err
+        raise SystemExit(f"MobileNet V3 conversion failed. {err}") from err

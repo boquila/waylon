@@ -66,6 +66,10 @@ pub enum ModelId {
     #[serde(rename = "mobilenet-v1")]
     #[value(name = "mobilenet-v1")]
     MobileNetV1,
+    /// EfficientAT MobileNetV3 at 0.4 width for compact audio tagging.
+    Mn04,
+    /// Full-width EfficientAT MobileNetV3 with a 1,280-unit hidden layer.
+    Mn10,
     /// Frame-wise MobileNetV3 at 0.4 width with a 40 ms output step.
     Fmn04,
     /// Frame-wise MobileNetV3 at full width with a 40 ms output step.
@@ -108,6 +112,8 @@ impl ModelId {
             Self::AstBase => "ast-base",
             Self::Cnn6 => "cnn6",
             Self::MobileNetV1 => "mobilenet-v1",
+            Self::Mn04 => "mn04",
+            Self::Mn10 => "mn10",
             Self::Fmn04 => "fmn04",
             Self::Fmn10 => "fmn10",
             Self::Net2d => "net2d",
@@ -122,6 +128,14 @@ impl ModelId {
 
     pub fn artifact_filename(self) -> String {
         format!("{self}.bpk")
+    }
+
+    pub(crate) const fn is_efficient_at(self) -> bool {
+        matches!(self, Self::Mn04 | Self::Mn10)
+    }
+
+    pub(crate) const fn is_mobile_v3(self) -> bool {
+        self.is_efficient_at() || matches!(self, Self::Fmn04 | Self::Fmn10)
     }
 
     pub(crate) const fn is_yolo11(self) -> bool {

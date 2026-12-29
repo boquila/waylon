@@ -68,6 +68,8 @@ pub enum Compression {
     LogFloor,
     /// Kaldi log-mel filterbanks with per-frame pre-emphasis and AST normalization.
     Kaldi,
+    /// Pre-emphasized power, with the log offset and normalization of EfficientAT.
+    EfficientMel,
     /// Full-waveform pre-emphasis and normalized log power for frame-wise MobileNets.
     FrameMel,
     /// Two squared mel projections of the real FFT, compressed by the encoder.
@@ -80,6 +82,16 @@ pub enum Compression {
     PcenDenoise,
     /// Resize and normalize power in dB for an image-pretrained encoder.
     DbImage,
+}
+
+impl Compression {
+    fn full_preemphasis(self) -> bool {
+        matches!(self, Self::FrameMel | Self::EfficientMel)
+    }
+
+    fn kaldi_bands(self) -> bool {
+        self == Self::Kaldi || self.full_preemphasis()
+    }
 }
 
 /// Window placement and edge treatment.
@@ -145,6 +157,20 @@ impl Default for AudioConfig {
 }
 
 impl AudioConfig {
+    /// Ten seconds of 32 kHz audio using the
+    /// [EfficientAT frontend](https://github.com/fschmid56/EfficientAT/blob/a425fdce92572e602a1d5634799bd9f1f2efa806/models/preprocess.py).
+    pub fn efficient_mel() -> Self {
+        Self {
+            sample_rate: 32_000,
+            n_fft: 1024,
+            win_length: Some(800),
+            hop_length: 320,
+            f_max: Some(15_000.),
+            compression: Compression::EfficientMel,
+            ..Self::frame_mel()
+        }
+    }
+
     /// Ten seconds of 16 kHz audio as 128 bands by 1,000 centered frames.
     /// See [EfficientSED](https://github.com/theMoro/EfficientSED/tree/e3449bfd1f4922b81d82410ed842653f462bfca8/models/efficient_cnns/fmn).
     pub fn frame_mel() -> Self {
@@ -257,7 +283,7 @@ impl AudioConfig {
             Framing::Reflect => {
                 let samples = self
                     .window_samples()
-                    .saturating_sub(usize::from(self.compression == Compression::FrameMel));
+                    .saturating_sub(usize::from(self.compression.full_preemphasis()));
                 (samples / self.hop_length).saturating_add(1)
             }
             Framing::Valid => self
@@ -342,14 +368,16 @@ impl AudioConfig {
         if self.compression == Compression::Kaldi {
             ast::validate(self)?;
         }
-        if self.compression == Compression::FrameMel {
+        if self.compression.full_preemphasis() {
+            let (mut reference, name) = if self.compression == Compression::EfficientMel {
+                (Self::efficient_mel(), "efficient-mel")
+            } else {
+                (Self::frame_mel(), "frame-mel")
+            };
+            reference.stride = self.stride;
             ensure!(
-                *self
-                    == Self {
-                        stride: self.stride,
-                        ..Self::frame_mel()
-                    },
-                "frame-mel requires the frame-wise MobileNet frontend geometry"
+                *self == reference,
+                "{name} requires its MobileNetV3 frontend geometry"
             );
         }
         if self.compression == Compression::DualPower {
@@ -446,10 +474,7 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
     };
     let edges: Vec<_> = if config.compression == Compression::DualPower {
         dual::edges(config)
-    } else if matches!(
-        config.compression,
-        Compression::Kaldi | Compression::FrameMel
-    ) {
+    } else if config.compression.kaldi_bands() {
         ast::edges(config)
     } else {
         (0..rows + 2)
@@ -466,10 +491,7 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
     let frequencies: Vec<_> = (0..=config.n_fft / 2)
         .map(|i| {
             let hz = f64::from(config.sample_rate) * i as f64 / config.n_fft as f64;
-            if matches!(
-                config.compression,
-                Compression::DualPower | Compression::Kaldi | Compression::FrameMel
-            ) {
+            if config.compression == Compression::DualPower || config.compression.kaldi_bands() {
                 f64::from(dual::mel(hz as f32))
             } else if config.scale == FrequencyScale::Mel && !area_normalized {
                 config.scale.scale(hz)
@@ -514,7 +536,7 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
     // its original amplitude. Other transforms use a periodic Hann.
     let (period, scale) = match config.compression {
         Compression::Log | Compression::Pcen => (active - 1, 2.0 / (active - 1) as f64),
-        Compression::Kaldi | Compression::FrameMel => (active - 1, 1.0),
+        c if c.kaldi_bands() => (active - 1, 1.0),
         _ => (active, 1.0),
     };
     for (i, dst) in window[offset..offset + active].iter_mut().enumerate() {
@@ -522,10 +544,7 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
         // Match the single-precision window in the reference transform.
         if config.compression == Compression::DualPower {
             *dst = dual::hann(i, period);
-        } else if matches!(
-            config.compression,
-            Compression::Kaldi | Compression::FrameMel
-        ) {
+        } else if config.compression.kaldi_bands() {
             let phase = (std::f64::consts::TAU / period as f64) as f32 * i as f32;
             *dst = 0.5 * (1.0 - phase.cos());
         } else if config.compression == Compression::PcenDenoise {
@@ -679,7 +698,7 @@ impl Frontend {
         if config.framing == Framing::Reflect {
             let mut samples = config.window_samples();
             let [left, _] = config.padding();
-            if config.compression == Compression::FrameMel {
+            if config.compression.full_preemphasis() {
                 // Conv1d([-0.97, 1]) on the complete, zero-filled recording
                 // precedes reflection, so it shortens the signal by one sample.
                 samples -= 1;
@@ -775,7 +794,8 @@ impl Frontend {
                     Compression::Decibels
                     | Compression::DbImage
                     | Compression::Kaldi
-                    | Compression::FrameMel => bin.norm_sqr(),
+                    | Compression::FrameMel
+                    | Compression::EfficientMel => bin.norm_sqr(),
                     _ => bin.norm_sqr().sqrt(),
                 };
             }
@@ -807,9 +827,16 @@ impl Frontend {
             }
             Compression::Kaldi => ast::normalize(result),
             Compression::DbImage => v2::decibels(result),
-            Compression::FrameMel => {
+            Compression::FrameMel | Compression::EfficientMel => {
+                // EfficientAT adds a small offset to every power. EfficientSED
+                // instead clamps at a lower floor, including on silent input.
                 for x in result {
-                    *x = (x.max(1e-7).ln() + 4.5) / 5.;
+                    let power = if config.compression == Compression::EfficientMel {
+                        *x + 1e-5
+                    } else {
+                        x.max(1e-7)
+                    };
+                    *x = (power.ln() + 4.5) / 5.;
                 }
             }
             Compression::Pcen | Compression::PcenDenoise => {}

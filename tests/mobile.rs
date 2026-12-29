@@ -42,6 +42,58 @@ fn log_mel_patch_matches_the_keras_waveform_frontend() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn efficient_at_matches_full_waveform_preemphasis_and_the_quiet_log_offset() -> Result<()> {
+    let c = ModelId::Mn04.audio_config();
+    assert_eq!(c, ModelId::Mn10.audio_config());
+    assert_eq!(
+        (c.sample_rate, c.window_samples(), c.frames()),
+        (32_000, 320_000, 1000)
+    );
+    let frontend = Frontend::new(c.clone())?;
+    assert!(
+        frontend
+            .extract(&[])?
+            .iter()
+            .all(|x| (x + 1.402_585).abs() < 1e-6)
+    );
+    let mut pcm: Vec<_> = (0..c.window_samples())
+        .map(|i| (((i * 1117) % 211) as f32 - 105.) / 256.)
+        .collect();
+    for x in &mut pcm[5000..270_000] {
+        *x /= 8192.;
+    }
+    // EfficientAT AugmentMelSTFT in eval mode (a425fdc). Check reflection
+    // at both ends and the low-energy bands in the middle independently.
+    let features = frontend.extract(&pcm)?;
+    for (time, band, expected) in [
+        (0, 0, 0.372_958_75),
+        (0, 127, 1.802_168_6),
+        (1, 23, -0.187_621_6),
+        (95, 63, -1.402_509_5),
+        (134, 120, -1.400_065_4),
+        (750, 105, -1.401_416_2),
+        (998, 15, -0.183_599_28),
+        (999, 127, 1.646_217_6),
+    ] {
+        let got = features[band * 1000 + time];
+        assert!(
+            (got - expected).abs() < 4e-4,
+            "{band}, {time}: {got} vs {expected}"
+        );
+    }
+    assert!(
+        AudioConfig {
+            stride: 2.,
+            ..c.clone()
+        }
+        .validate()
+        .is_ok()
+    );
+    assert!(AudioConfig { n_fft: 2048, ..c }.validate().is_err());
+    Ok(())
+}
+
 #[cfg(feature = "training")]
 mod common;
 

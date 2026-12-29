@@ -15,7 +15,7 @@ impl ModelId {
             Self::TinyCnn | Self::DsCnn | Self::ResNet => 3,
             Self::Cnn6 => cnn6::BLOCKS.len(),
             Self::MobileNetV1 => mobilenet::STAGES.len(),
-            Self::Fmn04 | Self::Fmn10 => super::fmn::STAGES,
+            Self::Mn04 | Self::Mn10 | Self::Fmn04 | Self::Fmn10 => super::fmn::STAGES,
             Self::EfficientNetB0 | Self::EfficientNetB3 => Variant::B0.stages().1.len(),
             Self::EfficientNetV2S => efficientnet_v2::FUSED.len() + efficientnet_v2::STAGES.len(),
             Self::EfficientNetDual => efficientnet_dual::STAGES.len(),

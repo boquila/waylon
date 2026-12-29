@@ -48,7 +48,7 @@ fn main() -> waylon::Result<()> {
 | Architecture | Training tasks |
 | --- | --- |
 | `tiny-cnn`, `ds-cnn`, `resnet` | Classify, tag, detect, segment, embeddings |
-| `cnn6`, `mobilenet-v1`, `fmn04`, `fmn10` | Classify, tag, segment, embeddings |
+| `cnn6`, `mobilenet-v1`, `mn04`, `mn10`, `fmn04`, `fmn10` | Classify, tag, segment, embeddings |
 | `ast-tiny`, `ast-base` | Classify, tag, segment, embeddings |
 | `efficientnet-b0`, `efficientnet-b3`, `efficientnet-v2-s`, `efficientnet-dual` | Classify, tag, segment, embeddings |
 | `net2d`, `yolo11n`, `yolo11s` | Detect |

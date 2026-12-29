@@ -116,7 +116,12 @@ pub(super) fn transfer(
         .iter()
         .map(|name| old_ids.get(name).copied())
         .collect();
-    if let (Some(new), Some(prev)) = (&mut net.classifier, &source.classifier) {
+    // A temporal head takes channel vectors directly. It shares no dense
+    // weights with an EfficientAT clip head, even when class names overlap.
+    if net.classifier_hidden.is_some() == source.classifier_hidden.is_some()
+        && let (Some(new), Some(prev)) = (&mut net.classifier, &source.classifier)
+    {
+        net.classifier_hidden = source.classifier_hidden;
         linear(new, prev, &ids)?;
         if net.classifier_norm.is_some() && source.classifier_norm.is_some() {
             net.classifier_norm = source.classifier_norm;
@@ -171,6 +176,7 @@ pub(super) fn tune(net: &mut AudioNet, id: ModelId, mode: BackboneTuning) -> Res
                     }
                 }
             }
+            net.classifier_hidden.visit(&mut Initialize);
             net.prototypes.visit(&mut Initialize);
             net.multihead.visit(&mut Initialize);
             if let Some(model) = &mut net.encoder.yolo11 {
@@ -247,6 +253,39 @@ mod tests {
             values(classifier.bias.as_ref().unwrap().val())?,
             [0., 0., 5.]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn efficient_at_reuses_hidden_weights_only_between_compatible_heads() -> Result<()> {
+        let device = Device::flex().autodiff();
+        let create = |task, labels: [&str; 2]| -> Result<_> {
+            let spec = ModelSpec::new(ModelId::Mn04, task, labels.map(String::from).to_vec());
+            let mut net = spec.init(&device)?;
+            seed_classifier(&mut net, &spec, 42);
+            Ok((net, spec))
+        };
+        let (mut original, old) = create(ModelTask::Tag, ["low", "high"])?;
+        original.classifier_hidden.as_mut().unwrap().bias =
+            Some(Param::from_data([0.75; 512], &device));
+        original.classifier.as_mut().unwrap().bias = Some(Param::from_data([-3., 5.], &device));
+        let (mut net, new) = create(ModelTask::Classify, ["high", "low"])?;
+        transfer(&mut net, &new, original, &old)?;
+        let bias =
+            |head: &Option<Linear>| values(head.as_ref().unwrap().bias.as_ref().unwrap().val());
+        assert_eq!(bias(&net.classifier)?, [5., -3.]);
+        assert_eq!(bias(&net.classifier_hidden)?, [0.75; 512]);
+
+        let (mut frames, segment) = create(ModelTask::Segment, ["low", "high"])?;
+        let initial = bias(&frames.classifier)?;
+        transfer(&mut frames, &segment, net, &new)?;
+        assert!(frames.classifier_hidden.is_none());
+        assert_eq!(bias(&frames.classifier)?, initial);
+
+        let (mut tagger, tag) = create(ModelTask::Tag, ["low", "high"])?;
+        transfer(&mut tagger, &tag, frames, &segment)?;
+        tune(&mut tagger, tag.architecture, BackboneTuning::Frozen)?;
+        assert!(tagger.classifier_hidden.unwrap().weight.is_initialized());
         Ok(())
     }
 

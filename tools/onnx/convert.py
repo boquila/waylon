@@ -85,7 +85,7 @@ def build(info):
         spatial = mobilenet(g, x)
         embedding = g.op("ReduceMean", spatial, axes=[2, 3], keepdims=0)
         raw = None
-    elif arch in ("fmn04", "fmn10"):
+    elif arch in ("fmn04", "fmn10", "mn04", "mn10"):
         from fmn import fmn
         spatial, embedding, raw = fmn(g, x, spec)
     elif arch == "net2d":

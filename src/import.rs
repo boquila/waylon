@@ -73,6 +73,8 @@ impl ModelId {
             Self::Cnn6
                 | Self::MobileNetV1
                 | Self::AstBase
+                | Self::Mn04
+                | Self::Mn10
                 | Self::Fmn04
                 | Self::Fmn10
                 | Self::EfficientNetDual
@@ -91,9 +93,12 @@ impl ModelId {
         match self {
             Self::Cnn6 => &[Tag],
             Self::Fmn04 | Self::Fmn10 => &[Segment, Embeddings],
-            Self::MobileNetV1 | Self::AstBase | Self::EfficientNetV2S | Self::EfficientNetDual => {
-                &[Tag, Classify, Embeddings]
-            }
+            Self::Mn04
+            | Self::Mn10
+            | Self::MobileNetV1
+            | Self::AstBase
+            | Self::EfficientNetV2S
+            | Self::EfficientNetDual => &[Tag, Classify, Embeddings],
             Self::EfficientNetB3 => &[Classify, Tag, Embeddings],
             Self::Net2d | Self::Yolo11s => &[Detect],
             _ => &[],
@@ -103,7 +108,7 @@ impl ModelId {
     fn converter(self) -> Result<&'static str> {
         Ok(match self {
             Self::Cnn6 => include_str!("../tools/cnn6/convert.py"),
-            Self::Fmn04 | Self::Fmn10 => include_str!("../tools/fmn/convert.py"),
+            id if id.is_mobile_v3() => include_str!("../tools/fmn/convert.py"),
             Self::MobileNetV1 => include_str!("../tools/mobilenet/convert.py"),
             Self::EfficientNetB0 | Self::EfficientNetB3 => {
                 include_str!("../tools/efficientnet/convert.py")
@@ -147,7 +152,7 @@ pub fn import_weights(
     let entry = dir.join("convert.py");
     fs::write(&entry, script)?;
     let mut command = python::script(options.python.as_deref(), &entry)?;
-    if matches!(architecture, ModelId::Fmn04 | ModelId::Fmn10) {
+    if architecture.is_mobile_v3() {
         command.arg("--architecture").arg(architecture.as_str());
     }
     match source {
@@ -206,6 +211,9 @@ pub fn import_weights(
                     "frame-wise MobileNet imports support segment or embeddings"
                 );
                 command.arg("--task").arg(task.as_str());
+            }
+            ModelId::Mn04 | ModelId::Mn10 if task == ModelTask::Segment => {
+                bail!("EfficientAT imports support tag, classify or embeddings")
             }
             ModelId::Cnn6 => ensure!(
                 task == ModelTask::Tag,

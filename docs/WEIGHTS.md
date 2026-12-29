@@ -9,6 +9,7 @@ waylon models --pretrained
 waylon predict --pretrained mobilenet-v1 --source recording.wav
 ```
 
+Try [EfficientAT](https://github.com/fschmid56/EfficientAT) for ten-second tags (`mn04` or `mn10`).
 For times use [frame-wise MobileNet](https://github.com/theMoro/EfficientSED). Try `--hysteresis 0.75` to extend events to quieter edges.
 
 ```console

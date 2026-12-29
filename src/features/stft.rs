@@ -120,6 +120,7 @@ mod tests {
             AudioConfig::efficientnet_v2_s(),
             AudioConfig::ast(),
             AudioConfig::frame_mel(),
+            AudioConfig::efficient_mel(),
             AudioConfig::net2d(),
         ] {
             let frames = cfg.stft_frames();

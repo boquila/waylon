@@ -251,6 +251,8 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
     for (id, task) in [
         (ModelId::Cnn6, ModelTask::Tag),
         (ModelId::MobileNetV1, ModelTask::Tag),
+        (ModelId::Mn04, ModelTask::Tag),
+        (ModelId::Mn10, ModelTask::Classify),
         (ModelId::Fmn04, ModelTask::Segment),
         (ModelId::Fmn10, ModelTask::Tag),
         (ModelId::AstTiny, ModelTask::Tag),

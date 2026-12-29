@@ -98,7 +98,7 @@ pub struct ModelSpec {
     pub task: ModelTask,
     pub class_names: Vec<String>,
     pub audio: AudioConfig,
-    /// Number of learned spatial prototypes per class. Zero uses a linear head.
+    /// Number of learned spatial prototypes per class. Zero uses the architecture's standard head.
     #[serde(default)]
     pub prototypes: usize,
     /// The imported encoder reconstructs BatchNorm from folded inference
@@ -119,6 +119,7 @@ impl ModelId {
             Self::AstBase => AudioConfig::ast(),
             Self::Cnn6 => AudioConfig::cnn6(),
             Self::MobileNetV1 => AudioConfig::mobilenet_v1(),
+            Self::Mn04 | Self::Mn10 => AudioConfig::efficient_mel(),
             Self::Fmn04 | Self::Fmn10 => AudioConfig::frame_mel(),
             Self::Net2d => AudioConfig::net2d(),
             Self::Yolo11n | Self::Yolo11s => AudioConfig::yolo11(),
@@ -144,6 +145,9 @@ impl ModelId {
             Self::EfficientNetDual if audio.compression != Compression::DualPower => "dual-power",
             Self::EfficientNetV2S if audio.compression != Compression::DbImage => "normalized dB",
             Self::Net2d if audio.compression != Compression::PcenDenoise => "PCEN denoising",
+            Self::Mn04 | Self::Mn10 if audio.compression != Compression::EfficientMel => {
+                "efficient-mel"
+            }
             Self::Fmn04 | Self::Fmn10 if audio.compression != Compression::FrameMel => "frame-mel",
             Self::Yolo11n | Self::Yolo11s if audio.framing != Framing::Clip => "log-floor clip",
             _ => return Ok(()),

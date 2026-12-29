@@ -1,4 +1,9 @@
-//! [Frame-wise MobileNet V3](https://arxiv.org/abs/2503.11373).
+//! [EfficientAT](https://arxiv.org/abs/2211.04772) and
+//! [frame-wise MobileNetV3](https://arxiv.org/abs/2503.11373).
+//!
+//! [EfficientAT](https://github.com/fschmid56/EfficientAT/blob/a425fdce92572e602a1d5634799bd9f1f2efa806/models/mn/model.py)
+//! downsamples both axes together and pools the final 4 × 32 grid before
+//! the two-layer tag head.
 //!
 //! The [reference encoder](https://github.com/theMoro/EfficientSED/tree/e3449bfd1f4922b81d82410ed842653f462bfca8/models/efficient_cnns/fmn)
 //! reduces 128 mel bins to one, keeping a 40 ms prediction grid. Its basic
@@ -31,9 +36,9 @@ pub(super) const STAGES: usize = PLAN.len();
 /// Width of a single frame and of the mean-pooled embedding.
 pub fn channels(id: ModelId) -> usize {
     match id {
-        ModelId::Fmn04 => 384,
-        ModelId::Fmn10 => 960,
-        _ => unreachable!("expected a frame-wise MobileNet"),
+        ModelId::Mn04 | ModelId::Fmn04 => 384,
+        ModelId::Mn10 | ModelId::Fmn10 => 960,
+        _ => unreachable!("expected a MobileNetV3"),
     }
 }
 
@@ -73,6 +78,17 @@ fn conv(
     ConvNorm::with_bn(config, bn, device)
 }
 
+pub(super) fn linear(input: usize, output: usize, device: &Device) -> Linear {
+    Linear {
+        weight: Initializer::Normal {
+            mean: 0.0,
+            std: 0.01,
+        }
+        .init([input, output], device),
+        bias: Some(Initializer::Zeros.init([output], device)),
+    }
+}
+
 #[derive(Module, Debug)]
 struct Excitation {
     reduce: Linear,
@@ -82,17 +98,9 @@ struct Excitation {
 impl Excitation {
     fn new(width: usize, device: &Device) -> Self {
         let hidden = align((width / 4) as f64);
-        let linear = |i, o| Linear {
-            weight: Initializer::Normal {
-                mean: 0.0,
-                std: 0.01,
-            }
-            .init([i, o], device),
-            bias: Some(Initializer::Zeros.init([o], device)),
-        };
         Self {
-            reduce: linear(width, hidden),
-            excite: linear(hidden, width),
+            reduce: linear(width, hidden, device),
+            excite: linear(hidden, width, device),
         }
     }
 
@@ -123,11 +131,18 @@ super::fold::layers!(Block => expand, depthwise, project);
 super::fold::layers!(FrameMobileNet => stem, blocks, top);
 
 impl Block {
-    fn new(i: usize, input: usize, width: usize, output: usize, device: &Device) -> Self {
+    fn new(
+        id: ModelId,
+        i: usize,
+        input: usize,
+        width: usize,
+        output: usize,
+        device: &Device,
+    ) -> Self {
         let kernel = if matches!(i, 3..=5 | 12..=14) { 5 } else { 3 };
-        let stride = match i {
-            1 => [2, 2],
-            2 | 5 | 7 | 10 | 14 => [2, 1],
+        let stride = match (id.is_efficient_at(), i) {
+            (true, 1 | 3 | 6 | 12) | (false, 1) => [2, 2],
+            (false, 2 | 5 | 7 | 10 | 14) => [2, 1],
             _ => [1, 1],
         };
         Self {
@@ -155,7 +170,7 @@ impl Block {
     }
 }
 
-/// Single-channel encoder with frequency-first downsampling.
+/// Single-channel MobileNetV3 with clip-wise or frame-wise strides.
 #[derive(Module, Debug)]
 pub struct FrameMobileNet {
     stem: ConvNorm,
@@ -182,6 +197,7 @@ impl FrameMobileNet {
             let output = width(out);
             for &expand in expansions {
                 blocks.push(Block::new(
+                    id,
                     blocks.len(),
                     input,
                     width(expand),
@@ -195,7 +211,8 @@ impl FrameMobileNet {
         Self { stem, blocks, top }
     }
 
-    /// Map `[batch, 1, 128, 1000]` log-mel inputs to `[batch, channels, 1, 250]`.
+    /// Encode `[batch, 1, 128, 1000]` inputs into a 4 × 32 clip grid
+    /// (MN) or a 1 × 250 sequence of frames (FMN).
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         let x = hard_swish(self.stem.forward(x));
         let x = self.blocks.iter().fold(x, |x, block| block.forward(x));
@@ -207,6 +224,32 @@ impl FrameMobileNet {
 mod tests {
     use super::*;
     use crate::models::fold::Fold;
+
+    #[test]
+    fn efficient_at_downsamples_both_axes_and_pools_before_the_classifier() {
+        use crate::{
+            ModelTask,
+            models::{AudioNet, Output},
+        };
+        let device = Device::flex();
+        for (id, channels, hidden) in [(ModelId::Mn04, 384, 512), (ModelId::Mn10, 960, 1280)] {
+            let net = AudioNet::new(id, ModelTask::Tag, 3, [128, 1000], 0, &device).unwrap();
+            assert_eq!(
+                net.classifier_hidden.as_ref().unwrap().weight.dims(),
+                [channels, hidden]
+            );
+            assert_eq!(net.classifier.as_ref().unwrap().weight.dims(), [hidden, 3]);
+            let (out, grid, pooled) =
+                net.forward_with_features(Tensor::zeros([1, 1, 128, 33], &device));
+            assert_eq!(grid.dims(), [1, channels, 4, 2]);
+            assert_eq!(pooled.dims(), [1, channels]);
+            assert!(matches!(out, Output::Logits(x) if x.dims() == [1, 3]));
+            let encoder = net.into_embeddings();
+            assert!(
+                matches!(encoder.forward_embedding(pooled), Output::Embeddings(x) if x.dims() == [1, channels])
+            );
+        }
+    }
 
     #[test]
     fn width_rounding_changes_the_fourth_skip_connection() {

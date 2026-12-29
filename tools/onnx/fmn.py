@@ -1,4 +1,4 @@
-"""Frame-wise MobileNet V3 spatial encoder for the 250-step segment head."""
+"""MobileNetV3 encoders and the EfficientAT clip classifier."""
 
 import numpy as np
 from compact import linear, norm
@@ -19,6 +19,7 @@ def _conv(g, x, path, stride=(1, 1), depthwise=False):
 
 
 def fmn(g, x, spec):
+    efficient_at = spec["architecture"] in ("mn04", "mn10")
     root = "encoder.fmn."
     x = g.op("HardSwish", _conv(g, x, root + "stem", (2, 2)))
     channels = g.shape(root + "stem.conv.weight")[0]
@@ -28,7 +29,10 @@ def fmn(g, x, spec):
         previous = x
         if i:
             x = g.op(activate, _conv(g, x, path + "expand"))
-        stride = (2 if i in (1, 2, 5, 7, 10, 14) else 1, 2 if i == 1 else 1)
+        if efficient_at:
+            stride = (2, 2) if i in (1, 3, 6, 12) else (1, 1)
+        else:
+            stride = (2 if i in (1, 2, 5, 7, 10, 14) else 1, 2 if i == 1 else 1)
         x = g.op(activate, _conv(g, x, path + "depthwise", stride, depthwise=True))
         if 3 <= i <= 5 or i >= 10:
             pooled = g.op("ReduceMean", x, axes=[2, 3], keepdims=0)
@@ -43,4 +47,8 @@ def fmn(g, x, spec):
         channels = output
     spatial = g.op("HardSwish", _conv(g, x, root + "top"))
     pooled = g.op("ReduceMean", spatial, axes=[2, 3], keepdims=0)
-    return spatial, pooled, None
+    raw = None
+    if efficient_at and spec["task"] in ("tag", "classify"):
+        hidden = g.op("HardSwish", linear(g, pooled, "classifier_hidden"))
+        raw = linear(g, hidden, "classifier")
+    return spatial, pooled, raw

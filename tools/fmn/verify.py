@@ -11,10 +11,11 @@
 # url = "https://download.pytorch.org/whl/cpu"
 # explicit = true
 # ///
-"""Compare native FMN features and frame scores with a trusted EfficientSED checkout."""
+"""Compare MobileNet V3 features and scores with EfficientAT or EfficientSED."""
 
 import argparse
 import io
+import os
 import sys
 import tempfile
 from contextlib import redirect_stdout
@@ -22,25 +23,56 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from convert import strong_labels
+from convert import resolve_task, strong_labels
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from verify_pretrained import compare, fixture, run
+from verify_pretrained import check_predictions, compare, fixture, run
+from weights import labels_from_file
+
+
+def efficientat(directory, weights, width, samples):
+    # Upstream helpers.utils reads metadata/class_labels_indices.csv on import.
+    cwd = Path.cwd()
+    try:
+        os.chdir(directory)
+        from models.mn.model import get_model
+        from models.preprocess import AugmentMelSTFT
+    finally:
+        os.chdir(cwd)
+
+    with redirect_stdout(io.StringIO()):
+        model = get_model(width_mult=width).eval()
+        mel = AugmentMelSTFT().eval()
+    model.load_state_dict(weights, strict=True)
+    spectrogram = mel(torch.from_numpy(samples)).unsqueeze(1)
+    patches = []
+    with model.features[-1].register_forward_hook(lambda _, __, x: patches.append(x)):
+        logits, pooled = model(spectrogram)
+    return patches[0].numpy(), pooled.numpy(), logits.numpy()
 
 
 @torch.inference_mode()
 def reference(directory, checkpoint, architecture, samples):
-    """Run the original frontend, encoder and linear AudioSet Strong head."""
-    wrapper = directory / "models/efficient_cnns/fmn/fmn_wrapper.py"
+    """Run the original frontend, encoder and prediction head."""
+    framewise = architecture.startswith("fmn")
+    wrapper = directory / (
+        "models/efficient_cnns/fmn/fmn_wrapper.py"
+        if framewise
+        else "models/mn/model.py"
+    )
     if not wrapper.is_file():
         raise ValueError(f"missing reference module {wrapper}")
     torch.set_num_threads(min(4, torch.get_num_threads()))
     sys.path.insert(0, str(directory.resolve()))
+    weights = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    width = 0.4 if architecture.endswith("04") else 1.0
+    if not framewise:
+        return efficientat(directory, weights, width, samples)
+
     from models.efficient_cnns.fmn.fmn_wrapper import FrameMNWrapper
 
-    weights = torch.load(checkpoint, map_location="cpu", weights_only=True)
     with redirect_stdout(io.StringIO()):
-        encoder = FrameMNWrapper(0.4 if architecture == "fmn04" else 1.0).eval()
+        encoder = FrameMNWrapper(width).eval()
     encoder.fmn.load_state_dict(
         {
             k.removeprefix("net.model."): v
@@ -65,15 +97,19 @@ def reference(directory, checkpoint, architecture, samples):
 
 def verify(args, path):
     spec = run(args, "info")
-    if spec["architecture"] not in ("fmn04", "fmn10") or spec["task"] not in (
-        "segment",
-        "embeddings",
-    ):
-        raise ValueError("use an FMN segmentation or embedding Burnpack")
-    samples = fixture(path, 10, rate=16_000)
+    architecture = spec["architecture"]
+    resolve_task(architecture, spec["task"])
+    framewise = architecture.startswith("fmn")
+    samples = fixture(path, 10, rate=16_000 if framewise else 32_000)
     grid, pooled, scores = reference(
-        args.reference, args.checkpoint, spec["architecture"], samples
+        args.reference, args.checkpoint, architecture, samples
     )
+    if not framewise:
+        names = labels_from_file(args.reference / "metadata/class_labels_indices.csv")
+        if spec["task"] != "embeddings" and spec["class_names"] != names:
+            raise ValueError("AudioSet class order differs from reference")
+        check_predictions(args, path, 10, spec, grid, pooled, scores, 2e-3, 1e-4)
+        return
     flags = ["--source", path, "--batch", "2", "--device", args.device]
     result = run(args, "predict", *flags, "--patch-embeddings")
     windows = result["windows"]
@@ -106,10 +142,10 @@ if __name__ == "__main__":
         "--reference",
         type=Path,
         required=True,
-        help="trusted local EfficientSED source directory",
+        help="trusted local EfficientAT or EfficientSED source directory",
     )
     parser.add_argument(
-        "--checkpoint", type=Path, required=True, help="original *_strong.pt file"
+        "--checkpoint", type=Path, required=True, help="original .pt state dictionary"
     )
     parser.add_argument("--waylon", default="waylon", help="path to a release binary")
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu")

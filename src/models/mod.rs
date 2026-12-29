@@ -21,8 +21,11 @@ use crate::{ModelId, ModelTask, Result};
 use anyhow::ensure;
 use burn::{
     module::Module,
-    nn::{LayerNorm, LayerNormConfig, Linear, LinearConfig},
-    tensor::{Device, Tensor, activation::relu},
+    nn::{Dropout, DropoutConfig, LayerNorm, LayerNormConfig, Linear, LinearConfig},
+    tensor::{
+        Device, Tensor,
+        activation::{hard_swish, relu},
+    },
 };
 use cnn6::Cnn6;
 use compact::{Compact, Detector};
@@ -43,7 +46,7 @@ impl ModelId {
             Self::AstTiny => ast::Variant::Tiny.channels(),
             Self::AstBase => ast::Variant::Base.channels(),
             Self::MobileNetV1 => mobilenet::CHANNELS,
-            Self::Fmn04 | Self::Fmn10 => fmn::channels(self),
+            id if id.is_mobile_v3() => fmn::channels(id),
             Self::Net2d => 32,
             Self::Yolo11n => 256,
             Self::Yolo11s => 512,
@@ -53,6 +56,12 @@ impl ModelId {
             Self::EfficientNetDual => efficientnet_dual::CHANNELS,
             id => Compact::widths(id)[2] * 4,
         }
+    }
+
+    /// Width before the output layer of the EfficientAT clip classifier.
+    fn hidden_width(self, task: ModelTask) -> Option<usize> {
+        (self.is_efficient_at() && matches!(task, ModelTask::Tag | ModelTask::Classify))
+            .then(|| self.embedding_dim() * 4 / 3)
     }
 
     pub(crate) fn check_head(
@@ -73,7 +82,7 @@ impl ModelId {
                 || (labels && matches!(id, ModelId::EfficientNetB0 | ModelId::EfficientNetB3)),
             "spatial prototypes require efficientnet-b0 or efficientnet-b3 for classification or tagging"
         );
-        let dim = id.embedding_dim()
+        let dim = id.hidden_width(task).unwrap_or_else(|| id.embedding_dim())
             + if id == ModelId::EfficientNetV2S {
                 4 * 1024
             } else {
@@ -109,7 +118,7 @@ impl ModelId {
                 "efficientnet-dual expects 192 frequency bins × 511 frames"
             );
         }
-        if matches!(self, Self::Fmn04 | Self::Fmn10) {
+        if self.is_mobile_v3() {
             ensure!(
                 [bins, frames] == [128, 1000],
                 "{self} expects 128 mel bands × 1000 frames"
@@ -205,7 +214,7 @@ impl Encoder {
             ModelId::MobileNetV1 => {
                 encoder.mobilenet = Some(Box::new(mobilenet::MobileNetV1::new(device)))
             }
-            ModelId::Fmn04 | ModelId::Fmn10 => {
+            id if id.is_mobile_v3() => {
                 encoder.fmn = Some(Box::new(fmn::FrameMobileNet::new(id, device)))
             }
             _ => encoder.compact = Some(Box::new(Compact::new(id, device))),
@@ -299,6 +308,8 @@ pub struct AudioNet {
     pub(crate) bootstrap: Option<crate::training::byol::Heads>,
     pub encoder: Encoder,
     pub(crate) classifier_norm: Option<LayerNorm>,
+    pub(crate) classifier_hidden: Option<Linear>,
+    classifier_dropout: Option<Dropout>,
     pub(crate) classifier: Option<Linear>,
     temporal: bool,
     pub(crate) prototypes: Option<PrototypeHead>,
@@ -338,6 +349,8 @@ impl AudioNet {
     /// Keep just the encoder of an inference graph with a separate task head.
     pub(crate) fn into_embeddings(mut self) -> Self {
         self.classifier_norm = None;
+        self.classifier_hidden = None;
+        self.classifier_dropout = None;
         self.classifier = None;
         self.temporal = false;
         self.prototypes = None;
@@ -369,6 +382,7 @@ impl AudioNet {
         id.check_head(task, classes, prototypes)?;
         let labels = matches!(task, ModelTask::Classify | ModelTask::Tag);
         let dim = id.embedding_dim();
+        let hidden = id.hidden_width(task);
         Ok(Self {
             #[cfg(feature = "training")]
             auxiliary: None,
@@ -382,12 +396,17 @@ impl AudioNet {
                         .init(device)
                 },
             ),
+            classifier_hidden: hidden.map(|width| fmn::linear(dim, width, device)),
+            classifier_dropout: hidden.map(|_| DropoutConfig::new(0.2).init()),
             multihead: (labels && id == ModelId::EfficientNetV2S)
                 .then(|| MultiHead::new(classes, device)),
             temporal: task == ModelTask::Segment,
             classifier: (task == ModelTask::Segment
                 || (labels && prototypes == 0 && id != ModelId::EfficientNetV2S))
-                .then(|| LinearConfig::new(dim, classes).init(device)),
+                .then(|| match hidden {
+                    Some(width) => fmn::linear(width, classes, device),
+                    None => LinearConfig::new(dim, classes).init(device),
+                }),
             prototypes: (prototypes != 0)
                 .then(|| PrototypeHead::new(dim, classes, prototypes, device)),
             detector: (task == ModelTask::Detect && id.supports(ModelTask::Classify))
@@ -471,6 +490,9 @@ impl AudioNet {
     pub(crate) fn forward_embedding(&self, mut embedding: Tensor<2>) -> Output {
         if let Some(norm) = &self.classifier_norm {
             embedding = norm.forward(embedding);
+        }
+        if let (Some(hidden), Some(dropout)) = (&self.classifier_hidden, &self.classifier_dropout) {
+            embedding = dropout.forward(hard_swish(hidden.forward(embedding)));
         }
         match &self.classifier {
             Some(head) => Output::Logits(head.forward(embedding)),

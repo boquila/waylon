@@ -133,10 +133,7 @@ impl Teacher {
         let (spec, mut model) = artifact::load(path, &device).context("loading teacher")?;
         let order = class_order(&spec, student, temperature)?;
         let width = if student.task == ModelTask::Embeddings {
-            model.classifier_norm = None;
-            model.classifier = None;
-            model.multihead = None;
-            model.prototypes = None;
+            model = model.into_embeddings();
             student.architecture.embedding_dim()
         } else {
             if !order.is_empty() {
