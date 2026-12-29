@@ -11,7 +11,7 @@ Expect `low`. Resume to 40 total epochs. Add `--name copy` to preserve the origi
 
 Use `--batch -1` for AutoBatch or `--json` for live metrics.
 
-Try `--asymmetric` when most tags or frames are negative.
+For sparse tags or segments try `--asymmetric`. Use `--select best-f1` to choose the epoch and confidence cutoff on validation.
 
 For scratch training, try `--window-size 2 --n-bins 96 --compression pcen`. Pretrained models keep their audio settings.
 

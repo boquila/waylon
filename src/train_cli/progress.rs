@@ -78,17 +78,24 @@ impl Output {
             Start {
                 architecture,
                 task,
+                selection_metric,
                 windows,
                 batch_size,
                 parameters,
                 ..
             } => {
-                self.metric = match task {
-                    ModelTask::Classify => "top1",
-                    ModelTask::Detect => "mAP50-95",
-                    ModelTask::Segment => "frame mAP",
-                    ModelTask::Tag => "mAP",
-                    ModelTask::Embeddings => "retrieval top1",
+                self.metric = match selection_metric {
+                    "retrieval_top1" => "retrieval top1",
+                    "map50_95" => "mAP50-95",
+                    "map50" => "mAP50",
+                    "map" if task == ModelTask::Segment => "frame mAP",
+                    "map" => "mAP",
+                    "macro_f1" => "macro F1",
+                    "f1" if task == ModelTask::Segment => "event F1",
+                    "f1" => "F1",
+                    "best_f1" if task == ModelTask::Segment => "best event F1",
+                    "best_f1" => "best F1",
+                    name => name,
                 };
                 let device = self.device.label();
                 eprintln!(
@@ -127,7 +134,7 @@ impl Output {
             } => {
                 self.clear();
                 let score = metrics
-                    .map(|m| format!("  {} {:.4}", self.metric, m.fitness()))
+                    .map(|_| format!("  {} {:.4}", self.metric, stats.fitness))
                     .unwrap_or_default();
                 let best = if stats.epoch == best_epoch {
                     "  best"

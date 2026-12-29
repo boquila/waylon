@@ -5,7 +5,10 @@ mod common;
 use common::Project;
 use serde_json::Value;
 use std::{fs, io::Write, path::Path};
-use waylon::{Result, training::Epoch};
+use waylon::{
+    Result,
+    training::{Epoch, SelectionMetric, TrainingRequest},
+};
 
 fn rows(file: impl AsRef<Path>) -> Result<Vec<Value>> {
     fs::read_to_string(file)?
@@ -76,6 +79,7 @@ fn resume_trims_step_and_validation_logs_to_the_checkpoint() -> Result<()> {
     let summary: Value = serde_json::from_slice(&fs::read(fork.join("summary.json"))?)?;
     let best = summary["best_epoch"].as_u64().unwrap() as usize - 1;
     assert_eq!(summary["epochs_completed"], 2);
+    assert_eq!(summary["selection_metric"], "map");
     assert_eq!(summary["best_fitness"], validation[best]["metrics"]["map"]);
     assert_eq!(
         summary["best_confidence"],
@@ -104,6 +108,129 @@ fn resume_trims_step_and_validation_logs_to_the_checkpoint() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn selected_metric_tracks_one_training_trajectory_and_survives_resume() -> Result<()> {
+    let p = Project::demo("segment");
+    let run = |select: &str, name: &str, epochs: &str| {
+        p.run(&[
+            "train",
+            "--architecture",
+            "tiny-cnn",
+            "--data",
+            "demo",
+            "--epochs",
+            epochs,
+            "--name",
+            name,
+            "--seed",
+            "12",
+            "--median-frames",
+            "3",
+            "--select",
+            select,
+            "--json",
+        ])
+    };
+    run("auto", "default", "3");
+    let log = run("best-f1", "events", "1");
+    let start: Value = serde_json::from_str(log.lines().next().unwrap())?;
+    assert_eq!(start["selection_metric"], "best_f1");
+    let resumed = p.invoke(&[
+        "train",
+        "--resume",
+        "runs/events/checkpoints/last",
+        "--epochs",
+        "3",
+    ]);
+    assert!(resumed.status.success());
+    assert!(String::from_utf8_lossy(&resumed.stderr).contains("best event F1"));
+    let root = p.path().join("runs/events");
+    let config = TrainingRequest::from_config(root.join("args.yaml"))?;
+    assert_eq!(config.options.select, SelectionMetric::BestF1);
+    let validation = rows(root.join("validation.jsonl"))?;
+    assert_eq!(validation.len(), 3);
+    assert_eq!(
+        validation,
+        rows(p.path().join("runs/default/validation.jsonl"))?
+    );
+    let csv = csv::Reader::from_path(root.join("results.csv"))?
+        .deserialize()
+        .collect::<csv::Result<Vec<Epoch>>>()?;
+    for (row, stats) in csv.iter().zip(&validation) {
+        assert_eq!(
+            row.fitness,
+            stats["metrics"]["best_f1"].as_f64().unwrap_or(0.)
+        );
+    }
+    let summary: Value = serde_json::from_slice(&fs::read(root.join("summary.json"))?)?;
+    let best = summary["best_epoch"].as_u64().unwrap() as usize - 1;
+    assert_eq!(summary["selection_metric"], "best_f1");
+    assert!(csv.iter().all(|row| row.fitness <= csv[best].fitness));
+    assert_eq!(summary["best_fitness"], csv[best].fitness);
+    assert_eq!(
+        summary["best_confidence"],
+        validation[best]["metrics"]["best_confidence"]
+    );
+    p.run(&[
+        "train",
+        "--resume",
+        "runs/events/checkpoints/last",
+        "--epochs",
+        "4",
+        "--no-val",
+    ]);
+    let summary: Value = serde_json::from_slice(&fs::read(root.join("summary.json"))?)?;
+    assert_eq!(summary["selection_metric"], "negative_loss");
+    assert_eq!(summary["best_epoch"], 4);
+    assert!(summary["best_confidence"].is_null());
+    Ok(())
+}
+
+#[test]
+fn custom_metrics_are_checked_before_training() -> Result<()> {
+    let p = Project::demo("classify");
+    let base = [
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+        "--select",
+    ];
+    for suffix in [
+        &["f1"][..],
+        &["best-f1"],
+        &["map50"],
+        &["macro-f1", "--no-val"],
+    ] {
+        let output = p.invoke(&[&base[..], suffix].concat());
+        assert!(!output.status.success());
+        assert!(!p.path().join("runs").exists());
+    }
+    let out = p.run(&[&base[..], &["macro-f1", "--json"]].concat());
+    let epoch = out
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find(|e| e["event"] == "epoch")
+        .unwrap();
+    assert_eq!(epoch["fitness"], epoch["metrics"]["macro_f1"]);
+    let output = p.invoke(&[
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo/train",
+        "--select",
+        "macro-f1",
+        "--dry-run",
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("validation split"));
     Ok(())
 }
 

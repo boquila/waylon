@@ -18,7 +18,7 @@ pub mod runtime;
 pub(crate) mod transfer;
 pub use checkpoint::Epoch;
 pub use distill::{DistillOptions, Method as DistillMethod, distill};
-pub use evaluate::{ValidationSummary, evaluate};
+pub use evaluate::{SelectionMetric, ValidationSummary, evaluate};
 pub use events::TrainingEvent;
 pub use input::AudioOverrides;
 pub use runtime::{
@@ -113,6 +113,8 @@ pub struct TrainOptions {
     /// self-distillation after this many supervised warmup epochs.
     pub self_distill_after: Option<usize>,
     pub validation_enabled: bool,
+    /// Metric to maximize when choosing a checkpoint and measuring patience.
+    pub select: SelectionMetric,
     pub val_confidence: f32,
     /// Median width for validation of temporal segments. One disables smoothing.
     pub median_frames: usize,
@@ -155,6 +157,7 @@ impl Default for TrainOptions {
             teacher_temperature: 2.,
             self_distill_after: None,
             validation_enabled: true,
+            select: SelectionMetric::Auto,
             val_confidence: 0.25,
             median_frames: 1,
             val_iou: 0.45,
@@ -169,6 +172,11 @@ impl Default for TrainOptions {
 
 impl TrainOptions {
     pub fn validate(&self, task: ModelTask) -> Result<()> {
+        self.select.validate(task)?;
+        ensure!(
+            self.validation_enabled || self.select == SelectionMetric::Auto,
+            "a custom selection metric requires validation"
+        );
         ensure!(
             self.epochs > 0
                 && self.batch_size > 0
@@ -300,7 +308,10 @@ impl RuntimeOverrides {
         options.workers = self.workers.unwrap_or(options.workers);
         options.prefetch = self.prefetch.unwrap_or(options.prefetch);
         options.cache_mb = self.cache_mb.unwrap_or(options.cache_mb);
-        options.validation_enabled &= !self.no_val;
+        if self.no_val {
+            options.validation_enabled = false;
+            options.select = SelectionMetric::Auto;
+        }
         options.export_artifacts &= !self.no_export;
         options.checkpoint_interval = self.save_period.unwrap_or(options.checkpoint_interval);
     }

@@ -6,8 +6,8 @@ use waylon::{
     ModelId, ModelSpec, ModelTask, Result,
     augmentation::AugmentConfig,
     training::{
-        AudioOverrides, BackboneTuning, RuntimeOverrides, TrainOptions, TrainingInitialization,
-        TrainingRequest,
+        AudioOverrides, BackboneTuning, RuntimeOverrides, SelectionMetric, TrainOptions,
+        TrainingInitialization, TrainingRequest,
         runtime::{self, ValidationSource},
     },
     validation::{Split, ValidationOptions},
@@ -192,6 +192,16 @@ struct Settings {
     /// Stop after N epochs without a better validation score (or lower loss with --no-val). Zero disables.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     patience: Option<usize>,
+    /// Choose checkpoints and measure patience using this validation score.
+    /// best-f1 tunes the cutoff on validation. f1 uses --val-confidence.
+    #[arg(
+        long,
+        value_enum,
+        conflicts_with = "no_val",
+        hide_short_help = true,
+        help_heading = "Validation"
+    )]
+    select: Option<SelectionMetric>,
     /// Confidence threshold for tags, active frames and detections.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
     val_confidence: Option<f32>,
@@ -279,6 +289,7 @@ impl Settings {
             teacher_weight,
             teacher_temperature,
             patience,
+            select,
             val_confidence,
             median_frames,
             val_iou

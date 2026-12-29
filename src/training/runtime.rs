@@ -1,8 +1,8 @@
 //! High-level train, resume, validation and checkpoint export entry points.
 
 pub use super::{
-    BackboneTuning, RuntimeOverrides, TrainOptions, TrainingEvent, TrainingInitialization,
-    TrainingRequest, ValidationSummary,
+    BackboneTuning, RuntimeOverrides, SelectionMetric, TrainOptions, TrainingEvent,
+    TrainingInitialization, TrainingRequest, ValidationSummary,
 };
 use super::{
     checkpoint::{self, Epoch, State},
@@ -239,6 +239,10 @@ fn initialize(
     };
     options.validate(task)?;
     if options.validation_enabled && dataset.val.is_empty() {
+        ensure!(
+            options.select == SelectionMetric::Auto,
+            "a custom selection metric requires a validation split"
+        );
         notify(TrainingEvent::Notice {
             message: "No validation split. Selecting checkpoints by training loss.",
         })?;
@@ -525,6 +529,7 @@ fn train_inner(
         notify(TrainingEvent::Start {
             architecture: state.spec.architecture,
             task,
+            selection_metric: options.selection_metric(task),
             windows: windows_per_epoch,
             batch_size: options.batch_size,
             parameters: model.num_params(),
@@ -715,7 +720,10 @@ fn train_inner(
         } else {
             None
         };
-        let fitness = metrics.as_ref().map_or(-mean, ValidationSummary::fitness);
+        let fitness = match &metrics {
+            Some(summary) => summary.fitness_with(options.select)?,
+            None => -mean,
+        };
         // Warmup and distillation optimize different objectives. Without
         // validation, start comparing losses again at the phase boundary.
         let new_objective = metrics.is_none() && options.self_distill_after == Some(epoch - 1);

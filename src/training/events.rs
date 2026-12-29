@@ -15,6 +15,8 @@ pub enum TrainingEvent<'a> {
     Start {
         architecture: ModelId,
         task: ModelTask,
+        /// Validation field to maximize, or `negative_loss`.
+        selection_metric: &'static str,
         parameters: usize,
         windows: usize,
         batch_size: usize,

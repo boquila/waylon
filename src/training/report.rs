@@ -269,6 +269,7 @@ impl Report {
             "task": state.spec.task,
             "epochs_completed": state.history.len(),
             "best_epoch": state.best_epoch,
+            "selection_metric": state.options.selection_metric(state.spec.task),
             "best_fitness": state.history[best].fitness,
             "best_confidence": cutoff,
             "results": "results.csv",

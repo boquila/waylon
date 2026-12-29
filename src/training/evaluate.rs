@@ -11,6 +11,69 @@ use burn::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
+/// Validation objective for early stopping and retaining the best checkpoint.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum SelectionMetric {
+    /// Top-1, retrieval top-1, tag or frame mAP, or detection mAP50–95.
+    #[default]
+    Auto,
+    /// Micro F1 at the configured confidence. Segments use event matches.
+    F1,
+    /// Micro F1 after tuning one confidence cutoff on the validation split.
+    BestF1,
+    /// Average F1 across classes with support or predictions.
+    MacroF1,
+    /// Detection average precision at 0.50 IoU.
+    Map50,
+}
+
+impl SelectionMetric {
+    pub(super) fn validate(self, task: ModelTask) -> Result<()> {
+        let valid = match self {
+            Self::Auto => true,
+            Self::F1 | Self::BestF1 => matches!(
+                task,
+                ModelTask::Tag | ModelTask::Segment | ModelTask::Detect
+            ),
+            Self::MacroF1 => task != ModelTask::Embeddings,
+            Self::Map50 => task == ModelTask::Detect,
+        };
+        ensure!(
+            valid,
+            "cannot select {} for {task}. Use --select auto",
+            self.key(task)
+        );
+        Ok(())
+    }
+
+    fn key(self, task: ModelTask) -> &'static str {
+        match self {
+            Self::Auto => match task {
+                ModelTask::Classify => "top1",
+                ModelTask::Embeddings => "retrieval_top1",
+                ModelTask::Tag | ModelTask::Segment => "map",
+                ModelTask::Detect => "map50_95",
+            },
+            Self::F1 => "f1",
+            Self::BestF1 => "best_f1",
+            Self::MacroF1 => "macro_f1",
+            Self::Map50 => "map50",
+        }
+    }
+}
+
+impl TrainOptions {
+    /// Field maximized during training, or negative training loss without validation.
+    pub fn selection_metric(&self, task: ModelTask) -> &'static str {
+        if self.validation_enabled {
+            self.select.key(task)
+        } else {
+            "negative_loss"
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ValidationSummary {
@@ -25,11 +88,30 @@ pub enum ValidationSummary {
 }
 
 impl ValidationSummary {
+    /// Default objective for this task.
     pub fn fitness(&self) -> f64 {
         match self {
             Self::Supervised(metrics) => metrics.fitness(),
             Self::Embeddings { retrieval_top1, .. } => *retrieval_top1,
         }
+    }
+
+    /// Score a validation result using the same objective as the trainer.
+    /// A valid metric with no positive examples or no true positives scores zero.
+    pub fn fitness_with(&self, metric: SelectionMetric) -> Result<f64> {
+        let Self::Supervised(scores) = self else {
+            metric.validate(ModelTask::Embeddings)?;
+            return Ok(self.fitness());
+        };
+        metric.validate(scores.task)?;
+        let score = match metric {
+            SelectionMetric::Auto => return Ok(self.fitness()),
+            SelectionMetric::F1 => scores.f1,
+            SelectionMetric::BestF1 => scores.best_f1,
+            SelectionMetric::MacroF1 => scores.macro_f1,
+            SelectionMetric::Map50 => scores.map50,
+        };
+        Ok(score.unwrap_or_default())
     }
 }
 
