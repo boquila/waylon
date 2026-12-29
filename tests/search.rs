@@ -370,3 +370,108 @@ fn nested_inputs_keep_the_first_path_and_all_distinct_windows() -> Result<()> {
     }
     Ok(())
 }
+
+fn truncate(path: &Path) -> Result<()> {
+    let file = fs::OpenOptions::new().write(true).open(path)?;
+    file.set_len(file.metadata()?.len() - 4)?;
+    Ok(())
+}
+
+#[test]
+fn recovered_index_discards_spilled_rows_after_a_late_decode_error() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let model = model(root)?;
+    let clip = root.join("valid.wav");
+    let broken = root.join("short.wav");
+    let clean = root.join("clean.wli");
+    let recovered = root.join("recovered.wli");
+    // Both files emit over 32 KiB of rows before the last packet.
+    Audio::new(tone(0.13).repeat(68), RATE)?.write_wav(&clip)?;
+    fs::copy(&clip, &broken)?;
+    truncate(&broken)?;
+    let options = SearchOptions {
+        batch: 4,
+        ..Default::default()
+    };
+    assert_eq!(model.index([&clip], &clean, options)?, 68);
+    let mut skipped = Vec::new();
+    let count = model.index_with_errors(
+        [&clip, &broken],
+        &recovered,
+        options,
+        Some(&mut |path, error| skipped.push((path.to_owned(), format!("{error:#}")))),
+    )?;
+    assert_eq!(skipped.len(), 1);
+    assert_eq!(skipped[0].0, broken);
+    assert!(skipped[0].1.contains("truncated PCM"));
+    assert_eq!(count, 68);
+    assert_eq!(fs::read(&recovered)?, fs::read(clean)?);
+    assert_eq!(model.open_index(recovered)?.windows(), 68);
+    Ok(())
+}
+
+#[test]
+fn cli_skip_errors_omits_entire_recordings_and_keeps_source_order() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    model(root)?;
+    let audio = root.join("audio");
+    fs::create_dir(&audio)?;
+    let clip = Audio::new(tone(0.13), RATE)?;
+    clip.write_wav(root.join("query.wav"))?;
+    clip.write_wav(audio.join("a.wav"))?;
+    clip.write_wav(audio.join("c.wav"))?;
+    let broken = audio.join("b.wav");
+    Audio::new(clip.samples.repeat(8), RATE)?.write_wav(&broken)?;
+    truncate(&broken)?;
+    let run = |cmd, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(root)
+            .args([cmd, "--model", "model.bpk", "--batch", "3", "--json"])
+            .args(args)
+            .output()
+    };
+    let query = ["--query", "query.wav", "--top-k", "2"];
+    let source = ["--source", "audio"];
+    let output = ["--output", "audio.wli"];
+    for (cmd, base) in [("search", &query[..]), ("index", &output[..])] {
+        let strict = run(cmd, &[base, &source].concat())?;
+        assert!(!strict.status.success());
+        assert!(String::from_utf8_lossy(&strict.stderr).contains("truncated PCM"));
+        let failed = run(
+            cmd,
+            &[base, &["--source", "audio/b.wav", "--skip-errors"]].concat(),
+        )?;
+        assert!(!failed.status.success());
+        assert!(String::from_utf8_lossy(&failed.stderr).contains("could not read any"));
+        assert!(!root.join("audio.wli").exists());
+    }
+
+    let sources = ["--source", "audio", "missing.wav", "--skip-errors"];
+    let direct = run("search", &[&query[..], &sources].concat())?;
+    let made = run("index", &[&output[..], &sources].concat())?;
+    for result in [&direct, &made] {
+        let warnings = String::from_utf8_lossy(&result.stderr);
+        assert!(result.status.success(), "{warnings}");
+        assert!(warnings.contains("b.wav") && warnings.contains("missing.wav"));
+    }
+    let report: serde_json::Value = serde_json::from_slice(&made.stdout)?;
+    assert_eq!(report["windows"], 2);
+    let index = ["--index", "audio.wli"];
+    let via_index = run("search", &[&query[..], &index].concat())?;
+    for result in [direct, via_index] {
+        assert!(result.status.success());
+        let hits: Vec<SearchMatch> = serde_json::from_slice(&result.stdout)?;
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].source.ends_with("a.wav"));
+        assert!(hits[1].source.ends_with("c.wav"));
+    }
+    for args in [
+        [&query[..], &index, &["--skip-errors"]].concat(),
+        [&["--query", "audio/b.wav"][..], &sources].concat(),
+    ] {
+        assert!(!run("search", &args)?.status.success());
+    }
+    Ok(())
+}

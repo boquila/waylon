@@ -60,30 +60,68 @@ struct Ranking {
     hits: Vec<SearchMatch>,
 }
 
-impl Ranking {
-    fn consider(&mut self, source: &Path, window: &WindowEmbedding) {
-        let Some(similarity) = cosine(&self.direction, &window.embedding) else {
-            return;
-        };
-        let rank = self
-            .hits
-            .partition_point(|hit| hit.similarity >= similarity);
-        if rank < self.limit {
-            if self.hits.len() == self.limit {
-                self.hits.pop();
-            }
-            self.hits.insert(
-                rank,
-                SearchMatch {
-                    source: source.to_owned(),
-                    start_time: window.start_time,
-                    end_time: window.end_time,
-                    similarity,
-                },
-            );
+// Only recovery needs per-source staging. The decoder can fail after
+// several complete forward passes, even at the last packet of a WAV.
+trait SearchSink {
+    type Pending;
+    fn pending() -> Self::Pending;
+    fn push(
+        &mut self,
+        path: &Path,
+        window: &WindowEmbedding,
+        pending: Option<&mut Self::Pending>,
+    ) -> Result<()>;
+    fn commit(&mut self, pending: Self::Pending) -> Result<()>;
+}
+
+impl SearchSink for Ranking {
+    type Pending = Vec<SearchMatch>;
+    fn pending() -> Self::Pending {
+        Vec::new()
+    }
+
+    fn push(
+        &mut self,
+        source: &Path,
+        window: &WindowEmbedding,
+        pending: Option<&mut Self::Pending>,
+    ) -> Result<()> {
+        let hits = pending.unwrap_or(&mut self.hits);
+        if let Some(similarity) = cosine(&self.direction, &window.embedding) {
+            insert(hits, self.limit, similarity, || SearchMatch {
+                source: source.to_owned(),
+                start_time: window.start_time,
+                end_time: window.end_time,
+                similarity,
+            });
         }
+        Ok(())
+    }
+
+    fn commit(&mut self, pending: Self::Pending) -> Result<()> {
+        for hit in pending {
+            insert(&mut self.hits, self.limit, hit.similarity, || hit);
+        }
+        Ok(())
     }
 }
+
+fn insert(
+    hits: &mut Vec<SearchMatch>,
+    limit: usize,
+    score: f64,
+    hit: impl FnOnce() -> SearchMatch,
+) {
+    let rank = hits.partition_point(|h| h.similarity >= score);
+    if rank < limit {
+        if hits.len() == limit {
+            hits.pop();
+        }
+        hits.insert(rank, hit());
+    }
+}
+
+type Skip<'a> = &'a mut dyn FnMut(&Path, &anyhow::Error);
 
 impl Predictor {
     /// Find windows whose pooled embeddings are closest to the mean query embedding.
@@ -96,11 +134,20 @@ impl Predictor {
         sources: impl IntoIterator<Item = impl AsRef<Path>>,
         options: SearchOptions,
     ) -> Result<Vec<SearchMatch>> {
+        self.search_with_errors(query, sources, options, None)
+    }
+
+    /// Like [`Self::search`]. With a callback, report and omit unreadable
+    /// recordings. Query, model and directory errors still stop the search.
+    pub fn search_with_errors<'a>(
+        &self,
+        query: impl Into<AudioSource<'a>>,
+        sources: impl IntoIterator<Item = impl AsRef<Path>>,
+        options: SearchOptions,
+        on_skip: Option<Skip<'_>>,
+    ) -> Result<Vec<SearchMatch>> {
         let mut ranking = self.search_query(query, options)?;
-        self.visit_search_windows(sources, options, |source, window| {
-            ranking.consider(source, &window);
-            Ok(())
-        })?;
+        self.visit_search_windows(sources, options, on_skip, &mut ranking)?;
         Ok(ranking.hits)
     }
 
@@ -143,35 +190,65 @@ impl Predictor {
         })
     }
 
-    fn visit_search_windows(
+    fn visit_search_windows<S: SearchSink>(
         &self,
         sources: impl IntoIterator<Item = impl AsRef<Path>>,
         options: SearchOptions,
-        mut visit: impl FnMut(&Path, WindowEmbedding) -> Result<()>,
+        mut on_skip: Option<Skip<'_>>,
+        sink: &mut S,
     ) -> Result<()> {
-        let mut scan = |paths: &[PathBuf]| {
-            self.visit_embeddings_batch(paths, options.windows(), |id, window| {
-                visit(&paths[id], window)
-            })
+        let mut succeeded = false;
+        let mut scan = |paths: &[PathBuf], on_skip: &mut Option<Skip<'_>>| -> Result<()> {
+            if let Some(skip) = on_skip {
+                let mut pending: Vec<_> = paths.iter().map(|_| S::pending()).collect();
+                let results =
+                    self.visit_embeddings_batch_results(paths, options.windows(), |id, window| {
+                        sink.push(&paths[id], &window, Some(&mut pending[id]))
+                    })?;
+                for ((path, result), staged) in paths.iter().zip(results).zip(pending) {
+                    if let Err(error) = result {
+                        skip(path, &error);
+                    } else {
+                        sink.commit(staged)?;
+                        succeeded = true;
+                    }
+                }
+            } else {
+                self.visit_embeddings_batch(paths, options.windows(), |id, window| {
+                    sink.push(&paths[id], &window, None)
+                })?;
+            }
+            Ok(())
         };
         // Fill a forward pass even when each recording contains just one window.
         let mut group = Vec::new();
         let mut seen = HashSet::new();
         for source in sources {
             for path in recording_paths(source)? {
-                if !seen.insert(recording_id(&path)?) {
+                let id = match (recording_id(&path), &mut on_skip) {
+                    (Err(error), Some(skip)) => {
+                        skip(&path, &error);
+                        continue;
+                    }
+                    (id, _) => id?,
+                };
+                if !seen.insert(id) {
                     continue;
                 }
                 group.push(path);
                 if group.len() == options.batch {
-                    scan(&group)?;
+                    scan(&group, &mut on_skip)?;
                     group.clear();
                 }
             }
         }
         if !group.is_empty() {
-            scan(&group)?;
+            scan(&group, &mut on_skip)?;
         }
+        ensure!(
+            on_skip.is_none() || succeeded,
+            "could not read any source recordings"
+        );
         Ok(())
     }
 }

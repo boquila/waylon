@@ -1,7 +1,14 @@
 use crate::InferenceDevice;
 use clap::Args;
-use std::{num::NonZeroUsize, path::PathBuf};
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+};
 use waylon::{Result, SearchOptions};
+
+fn warn(path: &Path, error: &anyhow::Error) {
+    eprintln!("warning: skipping {} ({error:#})", path.display());
+}
 
 #[derive(Debug, Args)]
 struct EmbeddingArgs {
@@ -13,6 +20,9 @@ struct EmbeddingArgs {
     /// Maximum windows per forward pass.
     #[arg(long, default_value = "1")]
     batch: NonZeroUsize,
+    /// Warn and skip unreadable source recordings.
+    #[arg(long)]
+    skip_errors: bool,
     #[command(flatten)]
     compute: InferenceDevice,
 }
@@ -23,8 +33,10 @@ impl EmbeddingArgs {
         sources: &[PathBuf],
         progress: bool,
     ) -> Result<(waylon::Predictor, SearchOptions)> {
-        for path in sources {
-            crate::require_input(path, "recording or folder")?;
+        if !self.skip_errors || !sources.iter().any(|path| path.exists()) {
+            for path in sources {
+                crate::require_input(path, "recording or folder")?;
+            }
         }
         let model = self
             .compute
@@ -54,8 +66,14 @@ pub struct IndexArgs {
 
 impl IndexArgs {
     pub fn run(self) -> Result<()> {
+        let skip = self.embed.skip_errors;
         let (model, options) = self.embed.load(&self.source, !self.json)?;
-        let windows = model.index(self.source, &self.output, options)?;
+        let windows = model.index_with_errors(
+            self.source,
+            &self.output,
+            options,
+            skip.then_some(&mut warn),
+        )?;
         crate::stdout(|out| {
             if self.json {
                 writeln!(
@@ -87,7 +105,7 @@ pub struct SearchArgs {
     #[arg(long, num_args = 1..)]
     source: Vec<PathBuf>,
     /// Search an existing .wli file without reading the source recordings.
-    #[arg(long, conflicts_with = "stride")]
+    #[arg(long, conflicts_with_all = ["stride", "skip_errors"])]
     index: Option<PathBuf>,
     /// Maximum matches across all recordings.
     #[arg(long, default_value = "5")]
@@ -103,11 +121,17 @@ impl SearchArgs {
         if let Some(path) = &self.index {
             crate::require_input(path, "search index")?;
         }
+        let skip = self.embed.skip_errors;
         let (model, mut options) = self.embed.load(&self.source, !self.json)?;
         options.top_k = self.top_k.get();
         let matches = match self.index {
             Some(path) => model.open_index(path)?.search(self.query, options)?,
-            None => model.search(self.query, self.source, options)?,
+            None => model.search_with_errors(
+                self.query,
+                self.source,
+                options,
+                skip.then_some(&mut warn),
+            )?,
         };
         crate::stdout(|out| {
             if self.json {

@@ -2,7 +2,7 @@
 //! length repeats the previous path. The file ends with the number of rows
 //! and the SHA-256 digest of all preceding bytes, including that count.
 
-use super::{SearchMatch, SearchOptions};
+use super::{SearchMatch, SearchOptions, SearchSink, Skip};
 use crate::{AudioSource, Predictor, Result, WindowEmbedding};
 use anyhow::{Context, ensure};
 use burn_store::ModuleSnapshot;
@@ -29,6 +29,69 @@ pub struct SearchIndex<'a> {
     end: u64,
 }
 
+struct Rows<'a> {
+    write: &'a mut dyn FnMut(&[u8]) -> io::Result<()>,
+    windows: u64,
+    previous: PathBuf,
+    row: Vec<u8>,
+}
+
+impl SearchSink for Rows<'_> {
+    type Pending = (tempfile::SpooledTempFile, u64);
+
+    fn pending() -> Self::Pending {
+        // Keep short clips in memory. Long recordings spill to a temporary file.
+        (tempfile::spooled_tempfile(32 * 1024), 0)
+    }
+
+    fn push(
+        &mut self,
+        source: &Path,
+        window: &WindowEmbedding,
+        pending: Option<&mut Self::Pending>,
+    ) -> Result<()> {
+        let row = &mut self.row;
+        row.clear();
+        if source.as_os_str() == self.previous.as_os_str() {
+            row.extend_from_slice(&0u32.to_le_bytes());
+        } else {
+            let absolute = std::path::absolute(source)?;
+            let name = absolute.to_str().context("index paths must be UTF-8")?;
+            ensure!(name.len() <= MAX_PATH, "index path too long");
+            row.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            row.extend_from_slice(name.as_bytes());
+            self.previous = source.to_owned();
+        }
+        row.extend_from_slice(&window.start_time.to_le_bytes());
+        row.extend_from_slice(&window.end_time.to_le_bytes());
+        for x in &window.embedding {
+            row.extend_from_slice(&x.to_le_bytes());
+        }
+        if let Some((file, count)) = pending {
+            file.write_all(row)?;
+            *count += 1;
+        } else {
+            (self.write)(row)?;
+            self.windows += 1;
+        }
+        Ok(())
+    }
+
+    fn commit(&mut self, (mut file, count): Self::Pending) -> Result<()> {
+        file.rewind()?;
+        let mut bytes = [0; 8192];
+        loop {
+            let n = file.read(&mut bytes)?;
+            if n == 0 {
+                break;
+            }
+            (self.write)(&bytes[..n])?;
+        }
+        self.windows += count;
+        Ok(())
+    }
+}
+
 impl Predictor {
     // Hash named encoder tensors one at a time, omitting volatile parameter
     // IDs and the potentially much larger classification head.
@@ -53,6 +116,18 @@ impl Predictor {
         output: impl AsRef<Path>,
         options: SearchOptions,
     ) -> Result<u64> {
+        self.index_with_errors(sources, output, options, None)
+    }
+
+    /// Like [`Self::index`]. With a callback, report and omit unreadable
+    /// recordings. Model and index write errors still abort the operation.
+    pub fn index_with_errors(
+        &self,
+        sources: impl IntoIterator<Item = impl AsRef<Path>>,
+        output: impl AsRef<Path>,
+        options: SearchOptions,
+        on_skip: Option<Skip<'_>>,
+    ) -> Result<u64> {
         let stride = self.window_stride(options.windows())?;
         let output = output.as_ref();
         ensure!(!output.try_exists()?, "{} already exists", output.display());
@@ -62,7 +137,7 @@ impl Predictor {
             .unwrap_or(Path::new("."));
         fs::create_dir_all(parent)?;
         let mut file = NamedTempFile::new_in(parent)?;
-        let mut windows = 0u64;
+        let windows;
         {
             let mut writer = BufWriter::new(&mut file);
             let mut hash = Sha256::new();
@@ -75,29 +150,14 @@ impl Predictor {
             write(&self.encoder_digest()?)?;
             write(&u32::try_from(dim)?.to_le_bytes())?;
             write(&(stride as u64).to_le_bytes())?;
-            let mut previous = PathBuf::new();
-            let mut row = Vec::with_capacity(12 + 4 * dim);
-            self.visit_search_windows(sources, options, |source, window| {
-                row.clear();
-                if source.as_os_str() == previous.as_os_str() {
-                    row.extend_from_slice(&0u32.to_le_bytes());
-                } else {
-                    let absolute = std::path::absolute(source)?;
-                    let name = absolute.to_str().context("index paths must be UTF-8")?;
-                    ensure!(name.len() <= MAX_PATH, "index path too long");
-                    row.extend_from_slice(&(name.len() as u32).to_le_bytes());
-                    row.extend_from_slice(name.as_bytes());
-                    previous = source.to_owned();
-                }
-                row.extend_from_slice(&window.start_time.to_le_bytes());
-                row.extend_from_slice(&window.end_time.to_le_bytes());
-                for x in window.embedding {
-                    row.extend_from_slice(&x.to_le_bytes());
-                }
-                write(&row)?;
-                windows += 1;
-                Ok(())
-            })?;
+            let mut rows = Rows {
+                write: &mut write,
+                windows: 0,
+                previous: PathBuf::new(),
+                row: Vec::with_capacity(12 + 4 * dim),
+            };
+            self.visit_search_windows(sources, options, on_skip, &mut rows)?;
+            windows = rows.windows;
             ensure!(windows > 0, "no windows to index");
             write(&windows.to_le_bytes())?;
             writer.write_all(&hash.finalize())?;
@@ -218,7 +278,7 @@ impl SearchIndex<'_> {
                 *dst = f32::from_le_bytes(*src);
                 ensure!(dst.is_finite(), "non-finite index embedding");
             }
-            ranking.consider(&source, &window);
+            ranking.push(&source, &window, None)?;
         }
         ensure!(
             self.file.stream_position()? == self.end,
