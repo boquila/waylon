@@ -10,7 +10,8 @@ use waylon::{ModelTask, Result, dataset};
   waylon data --path demo/data.yaml
   waylon data inspect --path sounds/data.yaml --verify-audio --check
   waylon data split --path clips --val 0.2 --test 0.1 --out-dir splits
-  waylon data convert --path events/data.yaml --to classify --out-dir clips")]
+  waylon data convert --path events/data.yaml --to classify --out-dir clips
+  waylon data resample --path clips/data.yaml --sample-rate 32000 --out-dir resampled")]
 pub struct DataArgs {
     /// Print machine-readable results.
     #[arg(long, global = true)]
@@ -81,6 +82,20 @@ enum DataCommand {
         #[arg(long)]
         copy: bool,
         /// Preview the resulting split sizes without writing any files.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Resample every recording to mono WAV while keeping labels and splits.
+    Resample {
+        #[command(flatten)]
+        source: Source,
+        /// Recording rate in Hz. The model frontend is unchanged.
+        #[arg(long, value_name = "HZ")]
+        sample_rate: u32,
+        /// New self-contained dataset directory.
+        #[arg(long)]
+        out_dir: PathBuf,
+        /// Decode and check all annotations without writing files.
         #[arg(long)]
         dry_run: bool,
     },
@@ -199,6 +214,49 @@ pub fn run(args: DataArgs) -> Result<()> {
                 );
                 println!("{}", report.manifest.display());
             }
+        }
+        DataCommand::Resample {
+            source,
+            sample_rate,
+            out_dir,
+            dry_run,
+        } => {
+            let report = dataset::resample(path(source)?, out_dir, sample_rate, dry_run)?;
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "{} {} recordings at {sample_rate} Hz, mono WAV",
+                    if dry_run { "Preview" } else { "Resampled" },
+                    report.recordings,
+                );
+                if report.downsampled > 0 {
+                    println!(
+                        "{} recordings lose frequencies above {} Hz",
+                        report.downsampled, report.nyquist_hz
+                    );
+                }
+                if let Some(rate) = report
+                    .frontend_sample_rate
+                    .filter(|&rate| rate != sample_rate)
+                {
+                    println!("Model frontend stays at {rate} Hz");
+                }
+                for issue in report.issues.iter().take(5) {
+                    println!("  {}", issue.message);
+                }
+                if report.issues.len() > 5 {
+                    println!("Use --json for all issues.");
+                }
+                if report.issues.is_empty() {
+                    println!("{}", report.manifest.display());
+                }
+            }
+            ensure!(
+                report.issues.is_empty(),
+                "{} recordings cannot be resampled",
+                report.issues.len()
+            );
         }
         DataCommand::Convert {
             source,

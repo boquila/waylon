@@ -159,10 +159,32 @@ pub(super) fn write_dataset(
     copy: bool,
     padding: f32,
 ) -> Result<()> {
+    write_mapped(stage, index, to, padding, copy.then_some(copy_audio))
+}
+
+fn copy_audio(record: &Recording, stage: &Path, id: &str) -> Result<String> {
+    let ext = record
+        .path
+        .extension()
+        .and_then(|e| e.to_str())
+        .context("missing audio extension")?;
+    let file = format!("{id}.{ext}");
+    fs::copy(&record.path, stage.join(&file))?;
+    Ok(file)
+}
+
+/// Keep annotations, groups and provenance identical for copied and rewritten audio.
+pub(super) fn write_mapped(
+    stage: &Path,
+    index: &manifest::Index,
+    to: ModelTask,
+    padding: f32,
+    mut write_audio: Option<impl FnMut(&Recording, &Path, &str) -> Result<String>>,
+) -> Result<()> {
     let dataset = &index.dataset;
     let stage = &fs::canonicalize(stage)?;
     let crop = dataset.task == ModelTask::Detect && to == ModelTask::Classify;
-    let mut provenance = if copy {
+    let mut provenance = if write_audio.is_some() {
         Some(BufWriter::new(fs::File::create(
             stage.join("sources.jsonl"),
         )?))
@@ -173,7 +195,7 @@ pub(super) fn write_dataset(
         if records.is_empty() || (crop && output_count(records, to) == 0) {
             continue;
         }
-        if copy {
+        if write_audio.is_some() {
             fs::create_dir(stage.join(split))?;
         }
         let mut csv = csv::Writer::from_path(stage.join(format!("{split}.csv")))?;
@@ -237,15 +259,8 @@ pub(super) fn write_dataset(
                     source(&file, Some([start, end]))?;
                 }
             } else {
-                let file = if copy {
-                    let ext = record
-                        .path
-                        .extension()
-                        .and_then(|e| e.to_str())
-                        .context("missing audio extension")?;
-                    let file = format!("{id}.{ext}");
-                    fs::copy(&record.path, stage.join(&file))?;
-                    file
+                let file = if let Some(write) = &mut write_audio {
+                    write(record, stage, &id)?
                 } else {
                     relative_path(stage, &record.path)?
                 };

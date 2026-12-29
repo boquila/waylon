@@ -12,6 +12,22 @@ mod stream;
 
 pub use stream::{AudioInfo, StreamWindow};
 
+pub(crate) const MAX_WAV_SAMPLES: usize = (u32::MAX as usize - 128) / 4;
+
+pub(crate) fn create_wav(
+    path: &Path,
+    sample_rate: u32,
+) -> Result<hound::WavWriter<std::io::BufWriter<std::fs::File>>> {
+    ensure!(sample_rate <= u32::MAX / 4, "WAV byte rate overflows");
+    let spec = hound::WavSpec {
+        channels: 1,
+        sample_rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    Ok(hound::WavWriter::create(path, spec)?)
+}
+
 /// File extensions considered when scanning directories. Actual decoding probes the content.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
     "wav", "wave", "flac", "mp3", "ogg", "oga", "m4a", "aac", "aif", "aiff",
@@ -76,18 +92,11 @@ impl Audio {
     /// Write floating-point mono WAV, replacing the contents of the destination.
     pub fn write_wav(&self, path: impl AsRef<Path>) -> Result<()> {
         self.validate()?;
-        ensure!(self.sample_rate <= u32::MAX / 4, "WAV byte rate overflows");
         ensure!(
-            self.samples.len() <= (u32::MAX as usize - 128) / 4,
+            self.samples.len() <= MAX_WAV_SAMPLES,
             "audio exceeds WAV size limit"
         );
-        let spec = hound::WavSpec {
-            channels: 1,
-            sample_rate: self.sample_rate,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        };
-        let mut writer = hound::WavWriter::create(path, spec)?;
+        let mut writer = create_wav(path.as_ref(), self.sample_rate)?;
         for &sample in &self.samples {
             writer.write_sample(sample)?;
         }
