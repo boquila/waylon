@@ -19,6 +19,8 @@ use burn::{
     },
 };
 
+mod cpu;
+
 /// Width and depth presets. Both accept one spectrogram channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Variant {
@@ -318,7 +320,9 @@ impl PrototypeHead {
             freq * time,
             classes * prototypes,
         ]);
-        let peaks = scores.max_dim(1).reshape([batch, classes, prototypes]);
+        let peaks = cpu::spatial_max(&scores)
+            .unwrap_or_else(|| scores.max_dim(1))
+            .reshape([batch, classes, prototypes]);
         let logits = (peaks * scale.reshape([1, classes, prototypes]))
             .sum_dim(2)
             .reshape([batch, classes]);
