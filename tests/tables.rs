@@ -1,0 +1,227 @@
+use burn_store::{ModuleSnapshot, SafetensorsStore};
+use std::{fs, path::Path, process::Command};
+use waylon::{
+    Audio, Classification, Detection, Device, Embeddings, ModelId, ModelSpec, ModelTask,
+    Prediction, Result, dataset::Dataset, pack_weights_to,
+};
+
+fn clip(path: &Path) -> Result<()> {
+    let samples = (0..7654).map(|i| (i as f32 * 0.21).sin()).collect();
+    Audio::new(samples, 16000)?.write_wav(path)
+}
+
+#[test]
+fn raven_and_csv_preserve_events_and_literal_quotes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let name = "song, α.wav";
+    clip(&root.join(name))?;
+    let event = Detection {
+        class_id: 0,
+        class_name: "\"low\", α".to_owned(),
+        confidence: 0.88,
+        start_time: 0.00002,
+        end_time: 0.312345,
+        low_freq: 185.125,
+        high_freq: 3125.1,
+    };
+    let prediction = Prediction::Detections(vec![event.clone()]);
+    let mut raven = Vec::new();
+    prediction.write_raven(&mut raven)?;
+    let table = std::str::from_utf8(&raven)?;
+    let mut lines = table.lines();
+    assert_eq!(
+        lines.next().unwrap(),
+        "Selection\tView\tChannel\tBegin Time (s)\tEnd Time (s)\tLow Freq (Hz)\tHigh Freq (Hz)\tLabel\tConfidence"
+    );
+    let row = lines.next().unwrap();
+    assert!(row.starts_with("1\tSpectrogram 1\t1\t"));
+    assert!(row.ends_with("\t\"low\", α\t0.88"));
+    assert_eq!(row.matches('\t').count(), 8);
+    fs::write(root.join("review.txt"), &raven)?;
+    prediction.write_csv(name, fs::File::create(root.join("review.csv"))?)?;
+    for source in ["{audio: 'song, α.wav', raven: review.txt}", "review.csv"] {
+        fs::write(
+            root.join("data.yaml"),
+            format!("task: detect\ntrain: {source}\n"),
+        )?;
+        let dataset = Dataset::load(root)?;
+        assert_eq!(dataset.class_names, [event.class_name.as_str()]);
+        assert_eq!(dataset.train[0].events, [event.event()]);
+    }
+    let invalid = Prediction::Detections(vec![Detection {
+        class_name: "a\tb".into(),
+        ..event
+    }]);
+    assert!(invalid.write_raven(Vec::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn raven_counts_one_event_per_selection_across_views() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    clip(&root.join("clip.wav"))?;
+    fs::write(
+        root.join("data.yaml"),
+        "task: detect\ntrain: {audio: clip.wav, raven: review.txt}\n",
+    )?;
+    let table = concat!(
+        "Selection\tView\tChannel\tBegin Time (s)\tEnd Time (s)\tLow Freq (Hz)\tHigh Freq (Hz)\tAnnotation\n",
+        "1\tWaveform 1\t1\t0.01\t0.2\t400\t1500\tcall\n",
+        "2\tSpectrogram 1\t1\t0.21\t0.4\t400\t1500\tcall\n",
+        "1\tSpectrogram 1\t1\t0.01\t0.2\t400\t1500\tcall\n",
+    );
+    fs::write(root.join("review.txt"), table)?;
+    let dataset = Dataset::load(root)?;
+    let events = &dataset.train[0].events;
+    assert_eq!(events.len(), 2);
+    assert_eq!([events[0].start_time, events[1].start_time], [0.01, 0.21]);
+    fs::write(root.join("review.txt"), table.replace("1500", "NaN"))?;
+    assert!(Dataset::load(root).is_err());
+    Ok(())
+}
+
+#[test]
+fn csv_quotes_labels_and_empty_tables_keep_their_header() -> Result<()> {
+    let label = Classification {
+        class_id: 0,
+        class_name: "a, \"b\"\nc".into(),
+        confidence: 0.75,
+        start_time: 0.,
+        end_time: 1.,
+    };
+    for result in [
+        Prediction::Classifications(vec![label.clone()]),
+        Prediction::Tags(vec![label.clone()]),
+    ] {
+        let mut bytes = vec![];
+        result.write_csv("x,y.wav", &mut bytes)?;
+        let mut reader = csv::Reader::from_reader(bytes.as_slice());
+        assert_eq!(
+            reader.headers()?.iter().collect::<Vec<_>>(),
+            ["path", "label", "start_time", "end_time", "confidence"]
+        );
+        let row = reader.records().next().unwrap()?;
+        assert_eq!(&row[0], "x,y.wav");
+        assert_eq!(row[1], label.class_name);
+        assert!(result.write_raven(Vec::new()).is_err());
+    }
+    let empty = Prediction::Detections(vec![]);
+    let mut bytes = vec![];
+    empty.write_raven(&mut bytes)?;
+    assert_eq!(std::str::from_utf8(&bytes)?.lines().count(), 1);
+    bytes.clear();
+    empty.write_csv("example.wav", &mut bytes)?;
+    assert_eq!(
+        std::str::from_utf8(&bytes)?,
+        "path,label,start_time,end_time,low_freq,high_freq,confidence\n"
+    );
+    let embeddings = Prediction::Embeddings(Embeddings {
+        audio_embedding: vec![],
+        windows: vec![],
+    });
+    assert!(embeddings.write_csv("x.wav", Vec::new()).is_err());
+    Ok(())
+}
+
+#[test]
+fn cli_exports_nested_recordings_and_converts_reviewed_raven_tables() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    fs::create_dir_all(root.join("audio/trip"))?;
+    clip(&root.join("audio/trip/a.wav"))?;
+    clip(&root.join("audio/b.wav"))?;
+    let weights = root.join("weights.safetensors");
+    let manifest = root.join("model.json");
+    let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Detect, vec!["call".into()]);
+    spec.audio.window_size = 0.32;
+    spec.audio.stride = 0.16;
+    spec.audio.n_bins = 32;
+    spec.init(&Device::flex())?
+        .save_into(&mut SafetensorsStore::from_file(&weights))?;
+    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
+    pack_weights_to(spec.architecture, weights, manifest, root.join("best.bpk"))?;
+    let cmd = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(root)
+            .args(args)
+            .output()
+    };
+    let predict = |format: &str, output: &str| {
+        cmd(&[
+            "predict",
+            "--model",
+            "best.bpk",
+            "--source",
+            "audio",
+            "--confidence",
+            "0",
+            "--max-detections",
+            "3",
+            "--format",
+            format,
+            "--output",
+            output,
+            "--json",
+        ])
+    };
+    let run = predict("raven", "tables")?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let json: Vec<serde_json::Value> = std::str::from_utf8(&run.stdout)?
+        .lines()
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    assert_eq!(json.len(), 2);
+    let events: Vec<Detection> = serde_json::from_value(json[1]["prediction"].clone())?;
+    assert!(!events.is_empty());
+    let path = root.join("tables/trip/a.wav.selections.txt");
+    let before = fs::read(&path)?;
+    assert!(!predict("raven", "tables")?.status.success());
+    assert_eq!(fs::read(&path)?, before);
+    assert!(predict("csv", "csv")?.status.success());
+    fs::write(
+        root.join("data.yaml"),
+        "task: detect\ntrain: csv/trip/a.wav.csv\n",
+    )?;
+    let csv = Dataset::load(root)?;
+    // Simulate deleting every selection for one recording in Raven.
+    Prediction::Detections(vec![])
+        .write_raven(fs::File::create(root.join("tables/b.wav.selections.txt"))?)?;
+    fs::write(
+        root.join("data.yaml"),
+        "task: detect\ntrain: {audio: audio, raven: tables}\n",
+    )?;
+    let dataset = Dataset::load(root)?;
+    assert!(dataset.train[0].events.is_empty());
+    assert_eq!(dataset.train[1].events, csv.train[0].events);
+    assert_eq!(dataset.train[1].events.len(), events.len());
+    for event in events {
+        assert!(event.end_time <= 7654. / 16000.);
+        assert!(dataset.train[1].events.contains(&event.event()));
+    }
+    let output = cmd(&[
+        "data",
+        "convert",
+        "--path",
+        "data.yaml",
+        "--to",
+        "classify",
+        "--out-dir",
+        "crops",
+    ])?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        Dataset::load(root.join("crops"))?.train.len(),
+        dataset.train[1].events.len()
+    );
+    Ok(())
+}

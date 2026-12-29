@@ -31,6 +31,7 @@ pub mod dataset;
 pub mod metrics;
 pub mod plot;
 mod results;
+pub mod tables;
 #[cfg(feature = "training")]
 pub mod training;
 pub mod validation;

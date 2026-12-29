@@ -44,6 +44,9 @@ train/b.wav,,,,,,site-b
 
 Blank labels mark background. Optional `group` keeps recordings together during splits.
 
+For Raven, run `waylon predict --model best.bpk --source audio --format raven --output tables`.
+Review `Label`, then use `train: {audio: audio, raven: tables}` in `data.yaml`.
+
 For `task: tag`, keep `path,label,group`. Repeat paths for multiple tags.
 
 ## Split or convert

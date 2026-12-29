@@ -58,10 +58,11 @@ fn validate_name(name: &str) -> Result<()> {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum Sources {
     One(PathBuf),
     Many(Vec<PathBuf>),
+    Raven { audio: PathBuf, raven: PathBuf },
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -318,6 +319,7 @@ struct Row {
     label: Option<String>,
     labels: Option<String>,
     class_id: Option<usize>,
+    confidence: Option<f32>,
     #[serde(alias = "group_id")]
     group: Option<String>,
     #[serde(alias = "start")]
@@ -341,6 +343,29 @@ impl RawSplit {
         let sources = match sources {
             Sources::One(path) => vec![path],
             Sources::Many(paths) => paths,
+            Sources::Raven { audio, raven } => {
+                ensure!(
+                    task == ModelTask::Detect,
+                    "Raven tables require task: detect"
+                );
+                let audio = root.join(audio);
+                let tables = root.join(raven);
+                let folder = audio.is_dir();
+                if folder {
+                    split.directories.push(fs::canonicalize(&audio)?);
+                }
+                for path in crate::recording_paths(&audio)? {
+                    let table = if folder {
+                        let mut name = path.strip_prefix(&audio)?.as_os_str().to_owned();
+                        name.push(crate::tables::RAVEN_SUFFIX);
+                        tables.join(name)
+                    } else {
+                        tables.clone()
+                    };
+                    split.raven(path, &table)?;
+                }
+                return Ok(split);
+            }
         };
         for source in sources {
             let path = root.join(source);
@@ -413,6 +438,37 @@ impl RawSplit {
         Ok(())
     }
 
+    fn raven(&mut self, path: PathBuf, table: &Path) -> Result<()> {
+        let mut empty = true;
+        crate::tables::read_raven(table, |label, [start, end, low, high]| {
+            empty = false;
+            self.add(
+                Row {
+                    path: path.clone(),
+                    label: Some(label.to_owned()),
+                    start_time: Some(start),
+                    end_time: Some(end),
+                    low_freq: Some(low),
+                    high_freq: Some(high),
+                    ..Default::default()
+                },
+                ModelTask::Detect,
+                None,
+            )
+        })?;
+        if empty {
+            self.add(
+                Row {
+                    path,
+                    ..Default::default()
+                },
+                ModelTask::Detect,
+                None,
+            )?;
+        }
+        Ok(())
+    }
+
     fn csv(&mut self, file: &Path, task: ModelTask, names: Option<&[String]>) -> Result<()> {
         let mut reader = csv::ReaderBuilder::new()
             .trim(csv::Trim::All)
@@ -462,6 +518,11 @@ impl RawSplit {
     }
 
     fn add(&mut self, row: Row, task: ModelTask, names: Option<&[String]>) -> Result<()> {
+        // A reviewed detection CSV can retain its original model confidence.
+        ensure!(
+            row.confidence.is_none_or(|x| (0.0..=1.0).contains(&x)),
+            "confidence must be in [0,1]"
+        );
         let path = if let Some((source, canonical)) = &self.last_file
             && source == &row.path
         {

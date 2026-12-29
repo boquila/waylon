@@ -8,7 +8,18 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
-use waylon::{PredictOptions, Prediction, Predictor, Result, WindowOptions, recording_paths};
+use waylon::{
+    ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions, recording_paths,
+    tables::RAVEN_SUFFIX,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, clap::ValueEnum)]
+enum Format {
+    #[default]
+    Json,
+    Csv,
+    Raven,
+}
 
 #[derive(Debug, Args)]
 pub struct PredictArgs {
@@ -49,9 +60,12 @@ pub struct PredictArgs {
     /// Include spatial features and shape. Implies --embeddings.
     #[arg(long, hide_short_help = true, help_heading = "Embeddings")]
     patch_embeddings: bool,
-    /// Write a new JSON file or a directory of per-source JSON files.
+    /// Write a new file, or a directory of per-source files for a folder.
     #[arg(short, long)]
     output: Option<PathBuf>,
+    /// File format for --output. Defaults to JSON. Raven requires detections.
+    #[arg(long, value_enum, requires = "output")]
+    format: Option<Format>,
     /// Save an annotated spectrogram as SVG. For a folder, supply a directory.
     #[arg(long)]
     plot: Option<PathBuf>,
@@ -68,6 +82,19 @@ impl PredictArgs {
         };
         let predictor =
             Predictor::with_options_on_device(self.model, self.device.resolve()?, options)?;
+        let format = self.format.unwrap_or_default();
+        if format != Format::Json {
+            ensure!(
+                !self.embeddings
+                    && !self.patch_embeddings
+                    && predictor.task() != ModelTask::Embeddings,
+                "use JSON for embeddings"
+            );
+            ensure!(
+                format != Format::Raven || predictor.task() == ModelTask::Detect,
+                "Raven requires detection results"
+            );
+        }
         let windows = WindowOptions {
             batch: self.batch.get(),
             stride: self.stride,
@@ -77,8 +104,8 @@ impl PredictArgs {
             patch_embeddings: self.patch_embeddings,
         };
         let folder = self.source.is_dir();
-        if !folder && let (Some(json), Some(svg)) = (&self.output, &self.plot) {
-            ensure!(json != svg, "--output and --plot need separate files");
+        if !folder && let (Some(output), Some(svg)) = (&self.output, &self.plot) {
+            ensure!(output != svg, "--output and --plot need separate files");
         }
         let paths = recording_paths(&self.source)?;
         for chunk in paths.chunks(windows.batch) {
@@ -101,7 +128,17 @@ impl PredictArgs {
                     })?;
                 }
                 if let Some(output) = &self.output {
-                    save_json(&target(output, ".json")?, &Payload(&prediction))?;
+                    match format {
+                        Format::Json => {
+                            save_json(&target(output, ".json")?, &Payload(&prediction))?
+                        }
+                        Format::Csv => save(&target(output, ".csv")?, |writer| {
+                            prediction.write_csv(std::path::absolute(path)?, writer)
+                        })?,
+                        Format::Raven => save(&target(output, RAVEN_SUFFIX)?, |writer| {
+                            prediction.write_raven(writer)
+                        })?,
+                    }
                 }
                 if self.json {
                     let mut out = io::BufWriter::new(io::stdout().lock());
