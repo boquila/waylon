@@ -1,10 +1,24 @@
-"""Shared, dependency-free input checks for the offline weight converters."""
+"""Shared input checks and CLI for offline weight conversion."""
 
+import argparse
 import csv
 import hashlib
 import io
 import json
 import string
+from pathlib import Path
+from urllib.request import urlopen
+
+
+def fetch(url, digest, limit=25_000_000):
+    """Return a size-limited, checksum-verified public checkpoint or label table."""
+    with urlopen(url, timeout=90) as response:
+        contents = response.read(limit + 1)
+    if len(contents) > limit:
+        raise ValueError(f"download exceeds {limit} bytes for {url}")
+    if hashlib.sha256(contents).hexdigest() != digest:
+        raise ValueError(f"SHA-256 mismatch for {url}")
+    return contents
 
 
 def verify(path, expected):
@@ -75,6 +89,76 @@ def labels_from_file(path, *, label_column=None, index_column="index"):
         path.suffix,
         label_column=label_column,
         index_column=index_column,
+    )
+
+
+def encoder_args(description, source_help, *, default_output=None, official_help=None):
+    """Parse local tag, classification or embedding imports with an optional official preset."""
+    parser = argparse.ArgumentParser(description=description)
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--source", type=Path, help=source_help)
+    if official_help:
+        source.add_argument("--official", action="store_true", help=official_help)
+    parser.add_argument("--sha256", help="expected SHA-256 of source")
+    parser.add_argument(
+        "--labels", type=Path, help="ordered class names in CSV, JSON or text"
+    )
+    parser.add_argument("--labels-sha256", help="expected SHA-256 of labels")
+    parser.add_argument("--label-column", help="CSV column for class names")
+    parser.add_argument(
+        "--index-column", default="index", help="zero-based CSV index column"
+    )
+    parser.add_argument(
+        "--task", choices=("tag", "classify", "embeddings"), default="tag"
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=default_output is None,
+        default=default_output,
+        help="new .safetensors file",
+    )
+    args = parser.parse_args()
+    metadata = args.output.with_suffix(".json")
+    if args.output.suffix != ".safetensors":
+        parser.error("--output must end in .safetensors")
+    if args.output.exists() or metadata.exists():
+        parser.error(
+            f"choose new output files, {args.output} or {metadata} already exists"
+        )
+    if not args.labels and (
+        args.labels_sha256 or args.label_column or args.index_column != "index"
+    ):
+        parser.error("label options require --labels")
+    if args.source is None:
+        if args.labels or args.sha256:
+            parser.error("--official supplies its own labels and checksum")
+        return args, []
+    if not args.labels and args.task != "embeddings":
+        parser.error(
+            "provide --labels for classification or tagging, or select --task embeddings"
+        )
+    verify(args.source, args.sha256)
+    labels = []
+    if args.labels:
+        verify(args.labels, args.labels_sha256)
+        labels = labels_from_file(
+            args.labels, label_column=args.label_column, index_column=args.index_column
+        )
+    return args, labels
+
+
+def save_import(output, state, spec):
+    """Write a SafeTensors state and its sibling JSON model specification."""
+    from safetensors.numpy import save_file
+
+    output.parent.mkdir(exist_ok=True, parents=True)
+    save_file(state, output)
+    output.with_suffix(".json").write_text(
+        json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    print(
+        f'waylon pack-weights --architecture {spec["architecture"]} --state "{output}"'
     )
 
 

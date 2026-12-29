@@ -6,6 +6,7 @@
 mod checkpoint;
 mod data;
 pub mod distill;
+mod ema;
 mod evaluate;
 mod loss;
 pub(crate) mod pretraining;
@@ -13,6 +14,7 @@ mod report;
 pub mod runtime;
 mod transfer;
 pub use checkpoint::Epoch;
+pub use distill::{DistillOptions, Method as DistillMethod, distill};
 pub use evaluate::{ValidationSummary, evaluate};
 pub use runtime::{export, train, train_on_device, validate, validate_with_options};
 pub(crate) use transfer::linear as transfer_linear;
@@ -32,12 +34,34 @@ pub enum TrainingInitialization {
 
 /// Freezing disables both gradients and training behavior in the backbone,
 /// including dropout, stochastic depth and normalization updates.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BackboneTuning {
     Frozen,
+    /// Train this many final encoder stages, including the output projection.
+    /// See [`ModelId::backbone_stages`] for each architecture's limit.
+    Last(usize),
     #[default]
     All,
+}
+
+impl std::str::FromStr for BackboneTuning {
+    type Err = String;
+
+    fn from_str(value: &str) -> std::result::Result<Self, Self::Err> {
+        match value {
+            "frozen" => Ok(Self::Frozen),
+            "all" => Ok(Self::All),
+            _ => value
+                .parse::<usize>()
+                .ok()
+                .filter(|&n| n > 0)
+                .map(Self::Last)
+                .ok_or_else(|| {
+                    "expected all, frozen or a positive number of trailing stages".into()
+                }),
+        }
+    }
 }
 
 /// Reproducible training settings saved with every resumable checkpoint.
@@ -49,8 +73,12 @@ pub struct TrainOptions {
     pub accumulation: usize,
     pub learning_rate: f64,
     pub weight_decay: f32,
+    /// Use an exponential moving average for validation and deployment.
+    pub ema: bool,
     pub cosine: bool,
     pub workers: usize,
+    /// Maximum number of CPU batches to prepare ahead. Zero is synchronous.
+    pub prefetch: usize,
     pub cache_mb: usize,
     pub seed: u64,
     pub train_backbone: BackboneTuning,
@@ -71,6 +99,7 @@ pub struct TrainOptions {
     pub validation_enabled: bool,
     pub val_confidence: f32,
     pub val_iou: f32,
+    pub max_detections: Option<usize>,
     pub export_artifacts: bool,
     pub checkpoint_interval: usize,
     pub patience: usize,
@@ -84,8 +113,10 @@ impl Default for TrainOptions {
             accumulation: 1,
             learning_rate: 1e-3,
             weight_decay: 1e-4,
+            ema: false,
             cosine: false,
             workers: crate::dataset::default_workers(),
+            prefetch: 2,
             cache_mb: 256,
             seed: 0,
             train_backbone: BackboneTuning::All,
@@ -101,6 +132,7 @@ impl Default for TrainOptions {
             validation_enabled: true,
             val_confidence: 0.25,
             val_iou: 0.45,
+            max_detections: None,
             export_artifacts: true,
             checkpoint_interval: 10,
             patience: 0,
@@ -139,6 +171,10 @@ impl TrainOptions {
             "contrastive learning requires batch >= 2"
         );
         ensure!(
+            self.train_backbone != BackboneTuning::Last(0),
+            "train-backbone requires a positive stage count"
+        );
+        ensure!(
             task != ModelTask::Embeddings || self.train_backbone != BackboneTuning::Frozen,
             "contrastive learning requires a trainable backbone"
         );
@@ -157,7 +193,7 @@ impl TrainOptions {
                 "self-distillation needs at least one warmup epoch"
             );
             ensure!(
-                task == ModelTask::Classify && self.train_backbone == BackboneTuning::All,
+                task == ModelTask::Classify && self.train_backbone != BackboneTuning::Frozen,
                 "self-distillation requires classification with a trainable backbone"
             );
             ensure!(
@@ -172,6 +208,10 @@ impl TrainOptions {
         ensure!(
             self.background.is_none() || self.augment.noise_snr_db.is_some(),
             "background noise needs a configured SNR"
+        );
+        ensure!(
+            self.max_detections != Some(0),
+            "max-detections must be positive"
         );
         crate::PredictOptions {
             confidence: self.val_confidence,

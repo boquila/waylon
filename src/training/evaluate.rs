@@ -77,7 +77,7 @@ pub fn evaluate(
         if chunk.len() < 2 {
             continue;
         }
-        let batch = loader.batch(chunk, 0, &predictor.device)?;
+        let batch = loader.prepare(chunk, 0)?.into_device(&predictor.device);
         let z = predictor.net.encoder.forward(batch.input);
         let norm = z.clone().square().sum_dim(1).clamp_min(1e-12).sqrt();
         let emb = z / norm;

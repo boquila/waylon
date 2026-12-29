@@ -3,6 +3,10 @@
 /runs
 *.bpk
 *.bq
+*.tflite
+*.h5
+*.hdf5
+*.keras
 *.safetensors
 *.onnx
 *.pth

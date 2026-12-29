@@ -169,6 +169,7 @@ fn snapshot(
         "version":env!("CARGO_PKG_VERSION"), "model":predictor.spec(), "batch":batch,
         "dynamic_batch":options.dynamic_batch, "frames":frames, "samples":samples,
         "window":predictor.frontend.window(), "filterbank":predictor.frontend.filterbank(),
+        "secondary_band":predictor.frontend.secondary_band(),
         "padding":cfg.padding(), "pcen_coefficient":cfg.pcen_coefficient(), "shapes":shapes,
     });
     fs::write(dir.join("export.json"), serde_json::to_vec(&metadata)?)?;
@@ -184,6 +185,11 @@ fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
             include_str!("../tools/onnx/frontend_v2.py"),
         ),
         ("compact.py", include_str!("../tools/onnx/compact.py")),
+        ("mobilenet.py", include_str!("../tools/onnx/mobilenet.py")),
+        (
+            "efficientnet_dual.py",
+            include_str!("../tools/onnx/efficientnet_dual.py"),
+        ),
         (
             "efficientnet.py",
             include_str!("../tools/onnx/efficientnet.py"),

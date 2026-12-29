@@ -23,6 +23,9 @@ use burn::{
 pub const CHANNELS: usize = 1280;
 const HIDDEN: usize = 1024;
 const MIN_RATIO: f32 = 1. / 16384.;
+pub(super) const FUSED: [(usize, usize, usize); 3] = [(24, 2, 1), (48, 4, 4), (64, 4, 4)];
+pub(super) const STAGES: [(usize, usize, usize, usize); 3] =
+    [(128, 6, 4, 2), (160, 9, 6, 1), (256, 15, 6, 2)];
 
 fn conv3(input: usize, output: usize, stride: usize, device: &Device) -> ConvNorm {
     let cfg = Conv2dConfig::new([input, output], [3, 3])
@@ -94,12 +97,25 @@ pub struct EfficientNetV2 {
 }
 
 impl EfficientNetV2 {
+    #[cfg(feature = "training")]
+    pub(super) fn freeze_first(&mut self, count: usize) {
+        let fused = FUSED.iter().take(count).map(|stage| stage.1).sum();
+        let blocks = STAGES
+            .iter()
+            .take(count.saturating_sub(FUSED.len()))
+            .map(|stage| stage.1)
+            .sum();
+        super::tuning::freeze(&mut self.stem);
+        super::tuning::freeze_first(&mut self.fused, fused);
+        super::tuning::freeze_first(&mut self.blocks, blocks);
+    }
+
     /// Create a new encoder. All stride-two convolutions use SAME_UPPER.
     pub fn new(device: &Device) -> Self {
         let stem = conv3(3, 24, 2, device);
         let mut input = 24;
         let mut fused = Vec::with_capacity(10);
-        for (output, repeats, factor) in [(24, 2, 1), (48, 4, 4), (64, 4, 4)] {
+        for (output, repeats, factor) in FUSED {
             for block in 0..repeats {
                 let stride = if block == 0 && factor > 1 { 2 } else { 1 };
                 let expanded = factor * input;
@@ -112,9 +128,7 @@ impl EfficientNetV2 {
             }
         }
         let mut blocks = Vec::with_capacity(30);
-        for (output, repeats, factor, first_stride) in
-            [(128, 6, 4, 2), (160, 9, 6, 1), (256, 15, 6, 2)]
-        {
+        for (output, repeats, factor, first_stride) in STAGES {
             for block in 0..repeats {
                 let stride = if block == 0 { first_stride } else { 1 };
                 blocks.push(MbConv::new(

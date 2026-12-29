@@ -13,7 +13,7 @@ Audio classification, tagging, event detection and embeddings in Rust with Burn
 
 </div>
 
-![Two overlapping sounds detected in a spectrogram](docs/detection.svg)
+![Two overlapping sounds detected in a spectrogram](docs/detection.png)
 
 ## Quickstart
 
@@ -48,5 +48,6 @@ fn main() -> waylon::Result<()> {
 | Architecture | Training tasks |
 | --- | --- |
 | `tiny-cnn`, `ds-cnn`, `resnet` | Classify, tag, detect, embeddings |
-| `cnn6`, `efficientnet-b0`, `efficientnet-b3`, `efficientnet-v2-s` | Classify, tag, embeddings |
+| `cnn6`, `mobilenet-v1` | Classify, tag, embeddings |
+| `efficientnet-b0`, `efficientnet-b3`, `efficientnet-v2-s`, `efficientnet-dual` | Classify, tag, embeddings |
 | `net2d` | Detect |

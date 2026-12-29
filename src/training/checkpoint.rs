@@ -1,4 +1,4 @@
-use super::TrainOptions;
+use super::{TrainOptions, ema::Ema};
 use crate::{Device, ModelSpec, Result, artifact, dataset::Dataset, models::AudioNet};
 use anyhow::{Context, ensure};
 use burn::optim::{AdamWConfig, ModuleOptimizer, OptimizerRecord};
@@ -12,6 +12,7 @@ use std::{
 
 const VERSION: u32 = 1;
 const MODEL: &str = "model.bpk";
+const EMA: &str = "ema.bpk";
 const OPTIMIZER: &str = "optimizer.bpk";
 
 /// A completed epoch. Keeping the measured history together with the model lets
@@ -46,6 +47,8 @@ struct Manifest {
     version: u32,
     state: State,
     model_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ema_sha256: Option<String>,
     optimizer_sha256: String,
 }
 
@@ -116,8 +119,10 @@ pub(super) fn save(
     root: &Path,
     state: &State,
     net: &AudioNet,
+    ema: Option<&Ema>,
     optimizer: &ModuleOptimizer,
 ) -> Result<()> {
+    ensure!(state.options.ema == ema.is_some(), "inconsistent EMA state");
     let dir = root.parent().context("missing checkpoint parent")?;
     fs::create_dir_all(dir)?;
     let stage = tempfile::Builder::new()
@@ -129,18 +134,27 @@ pub(super) fn save(
     let mut store =
         BurnpackStore::from_file(&model).metadata("waylon.format", "waylon-training-v1");
     net.save_into(&mut store)?;
+    let ema_sha256 = if let Some(average) = ema {
+        let path = stage.path().join(EMA);
+        let mut store = BurnpackStore::from_file(&path).metadata("waylon.format", "waylon-ema-v1");
+        average.0.save_into(&mut store)?;
+        Some(digest(&path)?)
+    } else {
+        None
+    };
     optimizer.to_record().save(&opt)?;
     let manifest = Manifest {
         version: VERSION,
         state: state.clone(),
         model_sha256: digest(&model)?,
+        ema_sha256,
         optimizer_sha256: digest(&opt)?,
     };
     fs::write(
         stage.path().join("manifest.json"),
         serde_json::to_vec_pretty(&manifest)?,
     )?;
-    // Stage both payloads before moving a previous complete generation aside.
+    // Stage every payload before moving a previous complete generation aside.
     let backup = stage.path().with_extension("previous");
     let had_previous = root.exists();
     if had_previous {
@@ -157,12 +171,11 @@ pub(super) fn save(
         );
         for item in fs::read_dir(root)? {
             let item = item?;
+            let name = item.file_name();
+            let known = matches!(name.to_str(), Some(MODEL | OPTIMIZER | "manifest.json"))
+                || (name == EMA && previous.ema_sha256.is_some());
             ensure!(
-                item.file_type()?.is_file()
-                    && matches!(
-                        item.file_name().to_str(),
-                        Some(MODEL | OPTIMIZER | "manifest.json")
-                    ),
+                item.file_type()?.is_file() && known,
                 "refusing to replace unrecognized checkpoint content {}",
                 item.path().display()
             );
@@ -193,20 +206,11 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
         manifest.version == VERSION,
         "unsupported training checkpoint version"
     );
-    Ok(manifest)
-}
-
-pub(super) fn read_options(path: &Path) -> Result<TrainOptions> {
-    Ok(read_manifest(path)?.state.options)
-}
-
-pub(super) fn load(
-    path: &Path,
-    device: &Device,
-    restore_optimizer: bool,
-) -> Result<(State, AudioNet, Option<ModuleOptimizer>)> {
-    let manifest = read_manifest(path)?;
-    let state = manifest.state;
+    let state = &manifest.state;
+    ensure!(
+        state.options.ema == manifest.ema_sha256.is_some(),
+        "inconsistent checkpoint EMA state"
+    );
     state.options.validate(state.spec.task)?;
     ensure!(
         !state.history.is_empty()
@@ -219,14 +223,31 @@ pub(super) fn load(
                 .all(|(i, e)| e.epoch == i + 1),
         "inconsistent training progress"
     );
-    let model = path.join(MODEL);
+    Ok(manifest)
+}
+
+pub(super) fn read_options(path: &Path) -> Result<TrainOptions> {
+    Ok(read_manifest(path)?.state.options)
+}
+
+fn read_payload(path: &Path, expected: &str, name: &str) -> Result<burn_pack::Bytes> {
     // Keep file mappings out of the training graph. A Windows process cannot
     // reliably rename a checkpoint directory containing live mapped weights.
-    let bytes = fs::read(&model)?;
+    let bytes = fs::read(path).with_context(|| format!("reading {}", path.display()))?;
     ensure!(
-        format!("{:x}", Sha256::digest(&bytes)) == manifest.model_sha256,
-        "checkpoint model checksum mismatch"
+        format!("{:x}", Sha256::digest(&bytes)) == expected,
+        "{name} checksum mismatch"
     );
+    Ok(burn_pack::Bytes::from_bytes_vec(bytes))
+}
+
+fn load_raw(path: &Path, device: &Device, manifest: &Manifest) -> Result<AudioNet> {
+    let state = &manifest.state;
+    let bytes = read_payload(
+        &path.join(MODEL),
+        &manifest.model_sha256,
+        "checkpoint model",
+    )?;
     let mut net = state.spec.init(device)?;
     if state.options.self_distill_after.is_some() {
         net.auxiliary = Some(super::pretraining::AuxiliaryHeads::new(
@@ -235,21 +256,58 @@ pub(super) fn load(
             device,
         )?);
     }
-    let mut store = BurnpackStore::from_bytes(Some(burn_pack::Bytes::from_bytes_vec(bytes)));
-    let result = net.load_from(&mut store)?;
-    artifact::check_applied(result)?;
-    let opt = if restore_optimizer {
-        let path = path.join(OPTIMIZER);
-        let bytes = fs::read(path)?;
-        ensure!(
-            format!("{:x}", Sha256::digest(&bytes)) == manifest.optimizer_sha256,
-            "optimizer checksum mismatch"
-        );
-        let record = OptimizerRecord::from_bytes(burn_pack::Bytes::from_bytes_vec(bytes))?;
-        ensure!(!record.is_empty(), "checkpoint has no optimizer state");
-        Some(optimizer(&state.options).try_load_record(record)?)
+    artifact::check_applied(net.load_from(&mut BurnpackStore::from_bytes(Some(bytes)))?)?;
+    Ok(net)
+}
+
+fn load_average(path: &Path, hash: &str, net: &mut AudioNet) -> Result<()> {
+    let bytes = read_payload(&path.join(EMA), hash, "EMA")?;
+    artifact::check_applied(net.load_from(&mut BurnpackStore::from_bytes(Some(bytes)))?)
+}
+
+pub(super) struct Restored {
+    pub state: State,
+    pub model: AudioNet,
+    pub ema: Option<Ema>,
+    pub optimizer: ModuleOptimizer,
+}
+
+pub(super) fn load(path: &Path, device: &Device) -> Result<Restored> {
+    let manifest = read_manifest(path)?;
+    let model = load_raw(path, device, &manifest)?;
+    let ema = if let Some(hash) = &manifest.ema_sha256 {
+        // Clone the restored graph to keep running-buffer IDs in sync.
+        let mut average = Ema::new(&model);
+        load_average(path, hash, &mut average.0)?;
+        Some(average)
     } else {
         None
     };
-    Ok((state, net, opt))
+    let bytes = read_payload(
+        &path.join(OPTIMIZER),
+        &manifest.optimizer_sha256,
+        "optimizer",
+    )?;
+    let record = OptimizerRecord::from_bytes(bytes)?;
+    ensure!(!record.is_empty(), "checkpoint has no optimizer state");
+    let optimizer = optimizer(&manifest.state.options).try_load_record(record)?;
+    Ok(Restored {
+        state: manifest.state,
+        model,
+        ema,
+        optimizer,
+    })
+}
+
+/// Read only the weights used for validation and deployment.
+pub(super) fn load_for_inference(path: &Path, device: &Device) -> Result<(State, AudioNet)> {
+    let manifest = read_manifest(path)?;
+    let model = if let Some(hash) = &manifest.ema_sha256 {
+        let mut net = manifest.state.spec.init(device)?.for_inference();
+        load_average(path, hash, &mut net)?;
+        net
+    } else {
+        load_raw(path, device, &manifest)?
+    };
+    Ok((manifest.state, model.inference_snapshot()))
 }

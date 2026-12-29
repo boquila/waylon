@@ -29,6 +29,9 @@ pub struct PredictArgs {
     /// Results per window. Defaults to five classes or all above-threshold tags.
     #[arg(long)]
     top_k: Option<NonZeroUsize>,
+    /// Keep the strongest N detections across each recording after suppression.
+    #[arg(long)]
+    max_detections: Option<NonZeroUsize>,
     /// Minimum confidence for multi-label tags or detections.
     #[arg(long, default_value_t = 0.25)]
     confidence: f32,
@@ -64,6 +67,7 @@ impl PredictArgs {
             batch: self.batch.get(),
             stride: self.stride,
             top_k: self.top_k.map(NonZeroUsize::get),
+            max_detections: self.max_detections.map(NonZeroUsize::get),
             embeddings: self.embeddings,
             patch_embeddings: self.patch_embeddings,
         };

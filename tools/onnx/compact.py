@@ -3,12 +3,12 @@
 import numpy as np
 
 
-def norm(g, x, path):
+def norm(g, x, path, epsilon=1e-5):
     stats = [
         g.param(path + "." + name)
         for name in ("gamma", "beta", "running_mean", "running_var")
     ]
-    return g.op("BatchNormalization", x, *stats, epsilon=1e-5)
+    return g.op("BatchNormalization", x, *stats, epsilon=epsilon)
 
 
 def block(g, x, path, groups=1, activate=True):

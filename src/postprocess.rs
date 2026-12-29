@@ -82,7 +82,12 @@ pub(crate) fn decode(
 
 /// Only nearby windows can overlap. Bucket by class and start time to avoid
 /// quadratic work in the length of a field recording.
-pub(crate) fn nms(mut candidates: Vec<Detection>, threshold: f32, duration: f32) -> Vec<Detection> {
+pub(crate) fn nms(
+    mut candidates: Vec<Detection>,
+    threshold: f32,
+    duration: f32,
+    limit: Option<usize>,
+) -> Vec<Detection> {
     candidates.sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
     let mut kept: Vec<Detection> = Vec::new();
     let mut buckets: HashMap<(usize, i64), Vec<usize>> = HashMap::new();
@@ -100,6 +105,9 @@ pub(crate) fn nms(mut candidates: Vec<Detection>, threshold: f32, duration: f32)
                 .or_default()
                 .push(kept.len());
             kept.push(candidate);
+            if Some(kept.len()) == limit {
+                break;
+            }
         }
     }
     kept.sort_by(|a, b| {
@@ -134,7 +142,7 @@ mod tests {
         assert_eq!(hit.high_freq, spec.audio.unit_to_hz(0.5));
         assert_eq!(hit.low_freq, 0.);
         hits.push(hit);
-        let hits = nms(hits, 0.4, 1.);
+        let hits = nms(hits, 0.4, 1., None);
         assert_eq!(hits.len(), 2);
         assert_ne!(hits[0].class_id, hits[1].class_id);
     }

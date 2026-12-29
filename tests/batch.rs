@@ -139,6 +139,41 @@ fn mixed_inputs_keep_source_times_scores_and_embedding_means() -> Result<()> {
 }
 
 #[test]
+fn score_rows_keep_input_and_window_order_across_forwards() -> Result<()> {
+    let clips = clips()?;
+    let options = WindowOptions {
+        batch: 3,
+        stride: Some(0.16),
+        top_k: Some(1),
+        ..Default::default()
+    };
+    for task in [ModelTask::Classify, ModelTask::Tag] {
+        let model = predictor(task)?;
+        let mut expected = Vec::new();
+        for (i, clip) in clips.iter().enumerate() {
+            let rows = model.predict_scores(
+                clip,
+                WindowOptions {
+                    batch: 1,
+                    ..options
+                },
+            )?;
+            expected.extend(rows.into_iter().map(|row| (i, row)));
+        }
+        let mut expected = expected.into_iter();
+        model.visit_scores_batch(&clips, options, |i, start, end, scores| {
+            let (source, row) = expected.next().unwrap();
+            assert_eq!((i, start, end), (source, row.start_time, row.end_time));
+            assert_eq!(scores.len(), model.class_names().len());
+            features(scores, &row.scores);
+            Ok(())
+        })?;
+        assert!(expected.next().is_none());
+    }
+    Ok(())
+}
+
+#[test]
 fn nms_and_frequency_clipping_are_per_recording() -> Result<()> {
     let model = predictor(ModelTask::Detect)?;
     let mut clips = clips()?;
@@ -160,11 +195,29 @@ fn nms_and_frequency_clipping_are_per_recording() -> Result<()> {
         ..Default::default()
     };
     let overlapping = model.inference_batch(&clips, options)?;
-    for (recording, prediction) in clips.iter().zip(overlapping) {
+    let strongest = model.inference_batch(
+        &clips,
+        WindowOptions {
+            max_detections: Some(1),
+            ..options
+        },
+    )?;
+    for ((recording, prediction), limited) in clips.iter().zip(overlapping).zip(strongest) {
         let expected = model.inference_with(recording, options)?;
         same_events(
             prediction.detections().unwrap(),
             expected.detections().unwrap(),
+        );
+        let best = prediction
+            .detections()
+            .unwrap()
+            .iter()
+            .map(|d| d.confidence)
+            .max_by(f32::total_cmp);
+        assert_eq!(limited.len(), usize::from(best.is_some()));
+        assert_eq!(
+            limited.detections().unwrap().first().map(|d| d.confidence),
+            best
         );
     }
     Ok(())
@@ -187,6 +240,10 @@ fn empty_batches_and_invalid_sources() -> Result<()> {
         },
         WindowOptions {
             top_k: Some(0),
+            ..options
+        },
+        WindowOptions {
+            max_detections: Some(0),
             ..options
         },
     ] {

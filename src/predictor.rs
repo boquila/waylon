@@ -52,6 +52,8 @@ pub struct WindowOptions {
     /// Class results per window. Defaults to five for classification and
     /// all tags above the confidence threshold for multi-label models.
     pub top_k: Option<usize>,
+    /// Keep up to this many strongest detections per recording after suppression.
+    pub max_detections: Option<usize>,
     /// Request embeddings regardless of the model's training task.
     pub embeddings: bool,
     /// Include spatial features as well as a pooled embedding.
@@ -63,6 +65,7 @@ impl Default for WindowOptions {
             batch: 1,
             stride: None,
             top_k: None,
+            max_detections: None,
             embeddings: false,
             patch_embeddings: false,
         }
@@ -147,6 +150,45 @@ impl Predictor {
         let (spec, net) = artifact::load(&checkpoint.into(), &device)?;
         Self::from_parts(spec, net, options, device)
     }
+    /// Load a Burnpack on CPU, requiring the specified architecture.
+    pub fn from_checkpoint(
+        model_id: ModelId,
+        checkpoint: impl Into<PathBuf>,
+        options: PredictOptions,
+    ) -> Result<Self> {
+        Self::from_checkpoint_on_device(model_id, checkpoint, Device::flex(), options)
+    }
+
+    /// Load a Burnpack on an explicit device, rejecting a mismatched architecture.
+    pub fn from_checkpoint_on_device(
+        model_id: ModelId,
+        checkpoint: impl Into<PathBuf>,
+        device: Device,
+        options: PredictOptions,
+    ) -> Result<Self> {
+        options.validate()?;
+        let (spec, net) = artifact::load_for(&checkpoint.into(), &device, Some(model_id))?;
+        Self::from_parts(spec, net, options, device)
+    }
+
+    /// Load an exported training artifact, including its labels and frontend.
+    pub fn from_trained_artifact(
+        model_id: ModelId,
+        checkpoint: impl Into<PathBuf>,
+        options: PredictOptions,
+    ) -> Result<Self> {
+        Self::from_checkpoint(model_id, checkpoint, options)
+    }
+
+    /// Explicit-device variant of [`Self::from_trained_artifact`].
+    pub fn from_trained_artifact_on_device(
+        model_id: ModelId,
+        checkpoint: impl Into<PathBuf>,
+        device: Device,
+        options: PredictOptions,
+    ) -> Result<Self> {
+        Self::from_checkpoint_on_device(model_id, checkpoint, device, options)
+    }
     pub fn new_from_bytes(artifact: impl AsRef<[u8]>) -> Result<Self> {
         Self::with_options_from_bytes(artifact, PredictOptions::default())
     }
@@ -188,6 +230,10 @@ impl Predictor {
 
     pub fn model_id(&self) -> ModelId {
         self.spec.architecture
+    }
+    /// Thresholds used for tagging and detection.
+    pub const fn options(&self) -> PredictOptions {
+        self.options
     }
     /// Share the loaded tensors while changing postprocessing thresholds.
     pub fn with_thresholds(&self, options: PredictOptions) -> Result<Self> {
@@ -340,11 +386,16 @@ impl Predictor {
         Ok(recordings
             .into_iter()
             .zip(info)
-            .map(|(recording, info)| (self.finish(recording, mode), info))
+            .map(|(recording, info)| (self.finish(recording, mode, options.max_detections), info))
             .collect())
     }
 
-    fn finish(&self, recording: RecordingOutput, mode: ModelTask) -> Prediction {
+    fn finish(
+        &self,
+        recording: RecordingOutput,
+        mode: ModelTask,
+        max_detections: Option<usize>,
+    ) -> Prediction {
         match mode {
             ModelTask::Classify => Prediction::Classifications(recording.classes),
             ModelTask::Tag => Prediction::Tags(recording.classes),
@@ -352,6 +403,7 @@ impl Predictor {
                 recording.events,
                 self.options.iou,
                 self.spec.audio.window_size,
+                max_detections,
             )),
             ModelTask::Embeddings => {
                 let embeddings = recording.embeddings;
@@ -450,20 +502,43 @@ impl Predictor {
         options: WindowOptions,
         mut visit: impl FnMut(f32, f32, &[f32]) -> Result<()>,
     ) -> Result<()> {
+        self.visit_scores_batch([source], options, |_, start, end, row| {
+            visit(start, end, row)
+        })
+    }
+
+    /// Like [`Self::visit_scores`], streaming windows across recordings.
+    /// The callback also receives each source's zero-based input index.
+    /// Windows arrive in input order, then chronological order within each source.
+    pub fn visit_scores_batch<'a, I>(
+        &self,
+        sources: I,
+        options: WindowOptions,
+        mut visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
+    ) -> Result<()>
+    where
+        I: IntoIterator,
+        I::IntoIter: ExactSizeIterator,
+        I::Item: Into<AudioSource<'a>>,
+    {
         ensure!(
             matches!(self.task(), ModelTask::Classify | ModelTask::Tag),
             "model has no classification head"
         );
-        self.visit(std::iter::once(source.into()), options, |batch, tensor| {
-            let scores = self.scores(tensor)?;
-            for (span, row) in batch
-                .iter()
-                .zip(scores.chunks_exact(self.class_names().len()))
-            {
-                visit(span.start, span.end, row)?;
-            }
-            Ok(())
-        })
+        self.visit(
+            sources.into_iter().map(Into::into),
+            options,
+            |batch, tensor| {
+                let scores = self.scores(tensor)?;
+                for (span, row) in batch
+                    .iter()
+                    .zip(scores.chunks_exact(self.class_names().len()))
+                {
+                    visit(span.recording, span.start, span.end, row)?;
+                }
+                Ok(())
+            },
+        )
         .map(drop)
     }
 
@@ -556,8 +631,8 @@ impl Predictor {
         mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
     ) -> Result<Vec<AudioInfo>> {
         ensure!(
-            options.batch > 0 && options.top_k != Some(0),
-            "batch size and top-k must be positive"
+            options.batch > 0 && options.top_k != Some(0) && options.max_detections != Some(0),
+            "batch size, top-k and max-detections must be positive"
         );
         let cfg = self.audio_config();
         let stride = options

@@ -4,8 +4,12 @@
 pub mod cnn6;
 mod compact;
 pub mod efficientnet;
+pub mod efficientnet_dual;
 pub mod efficientnet_v2;
+pub mod mobilenet;
 pub mod net2d;
+#[cfg(feature = "training")]
+mod tuning;
 
 use crate::{ModelId, ModelTask, Result};
 use anyhow::ensure;
@@ -19,15 +23,23 @@ use compact::{Compact, Detector};
 use efficientnet::{EfficientNet, PrototypeHead, Variant};
 use efficientnet_v2::{EfficientNetV2, MultiHead};
 
+fn batch_norm(norm: &burn::nn::BatchNorm, input: Tensor<4>) -> Tensor<4> {
+    #[cfg(feature = "training")]
+    crate::training::distill::observe(norm, &input);
+    norm.forward(input)
+}
+
 impl ModelId {
     /// Number of floats in the representation of one audio window.
     pub fn embedding_dim(self) -> usize {
         match self {
             Self::Cnn6 => 512,
+            Self::MobileNetV1 => mobilenet::CHANNELS,
             Self::Net2d => 32,
             Self::EfficientNetB0 => Variant::B0.channels(),
             Self::EfficientNetB3 => Variant::B3.channels(),
             Self::EfficientNetV2S => efficientnet_v2::CHANNELS,
+            Self::EfficientNetDual => efficientnet_dual::CHANNELS,
             id => Compact::widths(id)[2] * 4,
         }
     }
@@ -67,6 +79,12 @@ impl ModelId {
     }
 
     pub(crate) fn check_shape(self, bins: usize, frames: usize) -> Result<()> {
+        if self == Self::EfficientNetDual {
+            ensure!(
+                [bins, frames] == [192, 511],
+                "efficientnet-dual expects 192 frequency bins × 511 frames"
+            );
+        }
         if self == Self::Net2d {
             ensure!(
                 [bins, frames] == [128, 500],
@@ -78,6 +96,7 @@ impl ModelId {
         }
         let (min_bins, min_frames) = match self {
             Self::Cnn6 => (16, 16),
+            Self::MobileNetV1 => (1, 1),
             Self::EfficientNetB0 | Self::EfficientNetB3 => (3, 3),
             _ => (32, 8),
         };
@@ -90,13 +109,17 @@ impl ModelId {
 }
 
 /// A spatial encoder and its architecture-specific pooling operation.
+// Keep inactive families pointer-sized. Training, EMA and resume each need
+// several model values on the stack, including in unoptimized CLI builds.
 #[derive(Module, Debug)]
 pub struct Encoder {
-    compact: Option<Compact>,
-    cnn6: Option<Cnn6>,
-    efficientnet: Option<EfficientNet>,
-    efficientnet_v2: Option<EfficientNetV2>,
-    pub(crate) net2d: Option<net2d::Net2d>,
+    compact: Option<Box<Compact>>,
+    cnn6: Option<Box<Cnn6>>,
+    mobilenet: Option<Box<mobilenet::MobileNetV1>>,
+    efficientnet: Option<Box<EfficientNet>>,
+    efficientnet_dual: Option<Box<efficientnet_dual::EfficientNetDual>>,
+    efficientnet_v2: Option<Box<EfficientNetV2>>,
+    pub(crate) net2d: Option<Box<net2d::Net2d>>,
 }
 
 impl Encoder {
@@ -104,26 +127,43 @@ impl Encoder {
         let mut encoder = Self {
             compact: None,
             cnn6: None,
+            mobilenet: None,
             efficientnet: None,
+            efficientnet_dual: None,
             efficientnet_v2: None,
             net2d: None,
         };
         match id {
-            ModelId::EfficientNetV2S => encoder.efficientnet_v2 = Some(EfficientNetV2::new(device)),
-            ModelId::Net2d => encoder.net2d = Some(net2d::Net2d::new(classes, device)),
+            ModelId::EfficientNetDual => {
+                encoder.efficientnet_dual =
+                    Some(Box::new(efficientnet_dual::EfficientNetDual::new(device)))
+            }
+            ModelId::EfficientNetV2S => {
+                encoder.efficientnet_v2 = Some(Box::new(EfficientNetV2::new(device)))
+            }
+            ModelId::Net2d => encoder.net2d = Some(Box::new(net2d::Net2d::new(classes, device))),
             ModelId::EfficientNetB0 => {
-                encoder.efficientnet = Some(EfficientNet::new(Variant::B0, device))
+                encoder.efficientnet = Some(Box::new(EfficientNet::new(Variant::B0, device)))
             }
             ModelId::EfficientNetB3 => {
-                encoder.efficientnet = Some(EfficientNet::new(Variant::B3, device))
+                encoder.efficientnet = Some(Box::new(EfficientNet::new(Variant::B3, device)))
             }
-            ModelId::Cnn6 => encoder.cnn6 = Some(Cnn6::new(bins, device)),
-            _ => encoder.compact = Some(Compact::new(id, device)),
+            ModelId::Cnn6 => encoder.cnn6 = Some(Box::new(Cnn6::new(bins, device))),
+            ModelId::MobileNetV1 => {
+                encoder.mobilenet = Some(Box::new(mobilenet::MobileNetV1::new(device)))
+            }
+            _ => encoder.compact = Some(Box::new(Compact::new(id, device))),
         }
         encoder
     }
 
     pub fn spatial(&self, x: Tensor<4>) -> Tensor<4> {
+        if let Some(model) = &self.efficientnet_dual {
+            return model.forward(x);
+        }
+        if let Some(model) = &self.mobilenet {
+            return model.forward(x);
+        }
         if let Some(model) = &self.efficientnet_v2 {
             return model.forward(x);
         }
@@ -143,6 +183,9 @@ impl Encoder {
     }
 
     pub fn pool(&self, spatial: Tensor<4>) -> Tensor<2> {
+        if let Some(model) = &self.efficientnet_dual {
+            return model.pool(spatial);
+        }
         if let Some(model) = &self.efficientnet_v2 {
             return model.pool(spatial);
         }

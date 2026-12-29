@@ -33,16 +33,18 @@ waylon pretrain --architecture ds-cnn --data recordings --batch 8 --epochs 30 --
 waylon train --model runs/features/exports/best.bpk --data sounds --train-backbone frozen --epochs 20
 ```
 
-[SimCLR](https://arxiv.org/abs/2002.05709) needs two or more windows. Next, train on [labeled folders](DATASETS.md). Omit `--train-backbone frozen` to fine-tune the encoder.
+[SimCLR](https://arxiv.org/abs/2002.05709) needs two or more windows. On [labeled folders](DATASETS.md), `--train-backbone` accepts `frozen`, a count of final stages, or `all` (default).
 
 ## Distillation
 
 ```console
 waylon train --architecture ds-cnn --data demo --teacher runs/demo/exports/best.bpk --epochs 30
+waylon distill --teacher runs/demo/exports/best.bpk --student ds-cnn --iterations 20
 waylon train --architecture efficientnet-b3 --data sounds --self-distill-after 20 --epochs 40
 ```
 
 - `--teacher` needs matching audio settings and all student classes. With `pretrain`, it transfers similarities without labels.
+- `distill` synthesizes spectrograms without a dataset. Check accuracy on real audio.
 - [Perch 2.0](https://arxiv.org/html/2508.04665v1#S2) learns classes and recording identity from mixtures. After epoch 20, prototypes teach a linear classifier. Export keeps the encoder and prototypes.
 
 ## Spoken digits

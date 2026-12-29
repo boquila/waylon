@@ -10,18 +10,27 @@ use burn::{
     tensor::{Device, Tensor, activation::relu},
 };
 
+pub(super) const BLOCKS: [(usize, usize); 4] = [(1, 64), (64, 128), (128, 256), (256, 512)];
+
 #[derive(Module, Debug)]
 pub struct Cnn6 {
     mel_norm: BatchNorm,
     blocks: Vec<ConvBn>,
     dense: Linear,
-    dropout: Dropout,
+    dropout: Vec<Dropout>,
     final_dropout: Dropout,
 }
 
 impl Cnn6 {
+    #[cfg(feature = "training")]
+    pub(super) fn freeze_first(&mut self, count: usize) {
+        super::tuning::freeze(&mut self.mel_norm);
+        super::tuning::freeze_first(&mut self.blocks, count);
+        super::tuning::freeze_first(&mut self.dropout, count);
+    }
+
     pub fn new(bins: usize, device: &Device) -> Self {
-        let blocks = [(1, 64), (64, 128), (128, 256), (256, 512)]
+        let blocks = BLOCKS
             .into_iter()
             .map(|(input, output)| ConvBn::new(input, output, 5, 1, device))
             .collect();
@@ -29,15 +38,17 @@ impl Cnn6 {
             mel_norm: BatchNormConfig::new(bins).init(device),
             blocks,
             dense: LinearConfig::new(512, 512).init(device),
-            dropout: DropoutConfig::new(0.2).init(),
+            dropout: (0..BLOCKS.len())
+                .map(|_| DropoutConfig::new(0.2).init())
+                .collect(),
             final_dropout: DropoutConfig::new(0.5).init(),
         }
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        let mut x = self.mel_norm.forward(x.swap_dims(1, 2)).swap_dims(1, 2);
-        for block in &self.blocks {
-            x = self.dropout.forward(halve(block.forward(x)));
+        let mut x = super::batch_norm(&self.mel_norm, x.swap_dims(1, 2)).swap_dims(1, 2);
+        for (block, dropout) in self.blocks.iter().zip(&self.dropout) {
+            x = dropout.forward(halve(block.forward(x)));
         }
         x
     }

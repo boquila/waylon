@@ -58,6 +58,9 @@ struct Settings {
     /// Number of CPU preprocessing threads.
     #[arg(long)]
     workers: Option<usize>,
+    /// CPU batches to prepare ahead of training. Use 0 to disable (default 2).
+    #[arg(long)]
+    prefetch: Option<usize>,
     /// Maximum mono PCM cache in MiB. Long overflow recordings use temporary storage.
     #[arg(long)]
     cache_mb: Option<usize>,
@@ -68,11 +71,14 @@ struct Settings {
     learning_rate: Option<f64>,
     #[arg(long)]
     weight_decay: Option<f32>,
+    /// Validate and export an exponential moving average of model weights.
+    #[arg(long)]
+    ema: bool,
     /// Decay the learning rate to 1% with a cosine schedule.
     #[arg(long)]
     cosine: bool,
-    /// Train all weights, or fit just the head on a frozen encoder.
-    #[arg(long, value_enum)]
+    /// Train all weights (default), just the head (frozen), or the last N encoder stages and head.
+    #[arg(long, value_name = "all|frozen|N")]
     train_backbone: Option<BackboneTuning>,
     /// Spatial prototypes per class for EfficientNet. Zero selects a linear head.
     #[arg(long)]
@@ -112,6 +118,9 @@ struct Settings {
     val_confidence: Option<f32>,
     #[arg(long)]
     val_iou: Option<f32>,
+    /// Maximum detections kept per validation recording after suppression.
+    #[arg(long)]
+    max_detections: Option<usize>,
     /// Skip validation and select by training loss.
     #[arg(long)]
     no_val: bool,
@@ -154,8 +163,10 @@ impl TrainArgs {
                 augment,
                 background: s.background,
                 teacher: s.teacher,
+                ema: s.ema,
                 cosine: s.cosine,
                 prototypes: s.prototypes,
+                max_detections: s.max_detections,
                 validation_enabled: !s.no_val,
                 export_artifacts: !s.no_export,
                 ..Default::default()
@@ -170,6 +181,7 @@ impl TrainArgs {
             assign!(
                 accumulation,
                 workers,
+                prefetch,
                 cache_mb,
                 seed,
                 learning_rate,
@@ -234,6 +246,9 @@ pub struct ValArgs {
     /// Defaults to the checkpoint setting or 0.45 for an inference artifact.
     #[arg(long)]
     iou: Option<f32>,
+    /// Maximum detections kept per recording after suppression.
+    #[arg(long)]
+    max_detections: Option<usize>,
     #[arg(long)]
     json: bool,
 }
@@ -263,6 +278,7 @@ impl ValArgs {
             ValidationOptions {
                 confidence: self.confidence.unwrap_or(defaults.confidence),
                 iou: self.iou.unwrap_or(defaults.iou),
+                max_detections: self.max_detections.or(defaults.max_detections),
                 batch: self.batch.unwrap_or(defaults.batch),
                 split: self.split,
             },

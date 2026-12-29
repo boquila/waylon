@@ -5,7 +5,7 @@ mod common;
 use common::Project;
 use serde_json::Value;
 use std::fs;
-use waylon::{Audio, Model, ModelId, ModelTask, PredictOptions, Result, WindowOptions};
+use waylon::{Audio, Model, ModelId, ModelTask, PredictOptions, Predictor, Result, WindowOptions};
 
 const CLASS: &str = "demo/val/low/000.wav";
 const MODEL: &str = "runs/train/exports/last.bpk";
@@ -42,6 +42,8 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
             name,
             "--seed",
             "12",
+            "--prefetch",
+            if name == "reference" { "0" } else { "2" },
             "--batch",
             "8",
             "--accumulation",
@@ -94,6 +96,18 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
     let reference = Model::new(p.path().join("runs/reference/exports/last.bpk"))?;
     let clip = Audio::from_file(p.path().join(CLASS))?;
     let expected = reference.predict_scores(&clip, WindowOptions::default())?;
+    let path = p.path().join("new.bpk");
+    let options = PredictOptions {
+        confidence: 0.6,
+        iou: 0.3,
+    };
+    assert!(Predictor::from_checkpoint(ModelId::DsCnn, &path, options).is_err());
+    let exported = Predictor::from_trained_artifact(ModelId::TinyCnn, &path, options)?;
+    assert_eq!(exported.options(), options);
+    assert_eq!(
+        exported.predict_scores(&clip, WindowOptions::default())?,
+        expected
+    );
     for name in [MODEL, "new.bpk"] {
         let model = Model::new(p.path().join(name))?;
         assert_eq!(
@@ -469,8 +483,15 @@ fn detection_bounds_dry_run_and_export_only_from_checkpoint() -> Result<()> {
         "--no-export",
         "--cache-mb",
         "0",
+        "--max-detections",
+        "2",
     ]);
     assert!(!p.path().join(MODEL).exists());
+    assert_eq!(
+        waylon::training::runtime::checkpoint_validation_options(p.path().join(CHECKPOINT))?
+            .max_detections,
+        Some(2)
+    );
     p.run(&[
         "export-checkpoint",
         "--checkpoint",
@@ -478,6 +499,19 @@ fn detection_bounds_dry_run_and_export_only_from_checkpoint() -> Result<()> {
         "--output",
         "events.bpk",
     ]);
+    let output = json(p.run(&[
+        "predict",
+        "--model",
+        "events.bpk",
+        "--source",
+        "demo/val/002.wav",
+        "--confidence",
+        "0",
+        "--max-detections",
+        "1",
+        "--json",
+    ]));
+    assert_eq!(output.as_array().unwrap().len(), 1);
     let model = Model::with_options(
         p.path().join("events.bpk"),
         PredictOptions {

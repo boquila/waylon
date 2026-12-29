@@ -32,8 +32,10 @@ impl ModelId {
     pub fn audio_config(self) -> AudioConfig {
         match self {
             Self::Cnn6 => AudioConfig::cnn6(),
+            Self::MobileNetV1 => AudioConfig::mobilenet_v1(),
             Self::Net2d => AudioConfig::net2d(),
             Self::EfficientNetV2S => AudioConfig::efficientnet_v2_s(),
+            Self::EfficientNetDual => AudioConfig::efficientnet_dual(),
             Self::EfficientNetB0 | Self::EfficientNetB3 => AudioConfig::efficientnet_b3(),
             _ => AudioConfig::default(),
         }
@@ -58,6 +60,16 @@ impl ModelSpec {
     /// Reject mismatched class tables, tasks and spectrogram dimensions.
     pub fn validate(&self) -> Result<()> {
         self.audio.validate()?;
+        ensure!(
+            self.architecture != ModelId::EfficientNetDual
+                || self.audio.compression == crate::features::Compression::DualPower,
+            "efficientnet-dual requires its dual-power preset"
+        );
+        ensure!(
+            self.task != ModelTask::Detect
+                || self.audio.compression != crate::features::Compression::DualPower,
+            "event detection needs a single continuous frequency axis"
+        );
         if self.architecture == ModelId::EfficientNetV2S {
             ensure!(
                 self.audio.compression == crate::features::Compression::DbImage,
@@ -131,6 +143,14 @@ pub(crate) fn check_applied(result: ApplyResult) -> Result<()> {
 }
 
 pub(crate) fn load(path: &Path, device: &Device) -> Result<(ModelSpec, AudioNet)> {
+    load_for(path, device, None)
+}
+
+pub(crate) fn load_for(
+    path: &Path,
+    device: &Device,
+    expected: Option<ModelId>,
+) -> Result<(ModelSpec, AudioNet)> {
     // A live file-backed tensor on Windows blocks replacing last.bpk while
     // a predictor is using the previous epoch. Keep an owned snapshot there.
     #[cfg(windows)]
@@ -140,20 +160,32 @@ pub(crate) fn load(path: &Path, device: &Device) -> Result<(ModelSpec, AudioNet)
     #[cfg(not(windows))]
     let reader =
         Reader::from_file_exact(path).with_context(|| format!("opening {}", path.display()))?;
-    load_reader(reader, device)
+    load_reader(reader, device, expected)
 }
 
 pub(crate) fn load_bytes(data: &[u8], device: &Device) -> Result<(ModelSpec, AudioNet)> {
     load_reader(
         Reader::from_bytes(Bytes::from_bytes_vec(data.to_vec()))?,
         device,
+        None,
     )
 }
 
-fn load_reader(reader: Reader, device: &Device) -> Result<(ModelSpec, AudioNet)> {
+fn load_reader(
+    reader: Reader,
+    device: &Device,
+    expected: Option<ModelId>,
+) -> Result<(ModelSpec, AudioNet)> {
     // Read metadata and all tensors from the same generation, even if a
     // training process atomically replaces the artifact during this load.
     let spec = ModelSpec::read(&reader)?;
+    if let Some(id) = expected {
+        ensure!(
+            id == spec.architecture,
+            "Burnpack architecture is {}, but {id} was requested",
+            spec.architecture
+        );
+    }
     let mut net = spec.init(device)?.for_inference();
     check_applied(net.apply(reader.into_tensors()?, None, None, false))?;
     Ok((spec, net))
@@ -207,8 +239,8 @@ pub fn pack_weights(model_id: ModelId, input: impl AsRef<Path>) -> Result<Packed
     )
 }
 
-/// Import a tensor-only SafeTensors state and a JSON manifest. Missing *audio*
-/// settings use the architecture preset. An existing output is never replaced.
+/// Import a tensor-only SafeTensors state and a JSON manifest. Missing audio
+/// fields use the architecture preset. An existing output is never replaced.
 pub fn pack_weights_to(
     model_id: ModelId,
     input: impl AsRef<Path>,
@@ -219,8 +251,12 @@ pub fn pack_weights_to(
     let data = fs::read(metadata).with_context(|| format!("reading {}", metadata.display()))?;
     let mut json: serde_json::Value = serde_json::from_slice(&data)?;
     if let Some(obj) = json.as_object_mut() {
-        obj.entry("audio")
-            .or_insert(serde_json::to_value(model_id.audio_config())?);
+        let mut preset = serde_json::to_value(model_id.audio_config())?;
+        if let Some(fields) = obj.get("audio") {
+            let fields = fields.as_object().context("audio must be a JSON object")?;
+            preset.as_object_mut().unwrap().extend(fields.clone());
+        }
+        obj.insert("audio".into(), preset);
     }
     let spec: ModelSpec = serde_json::from_value(json)?;
     ensure!(

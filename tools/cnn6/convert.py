@@ -12,19 +12,17 @@
 """Convert a PANNs CNN6 state dictionary and its ordered labels for Waylon."""
 
 import argparse
-import hashlib
 import io
 import json
 import pickle
 import sys
 from pathlib import Path
-from urllib.request import urlopen
 
 import torch
 from safetensors.torch import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import labels_from_file, parse_labels
+from weights import fetch, labels_from_file, parse_labels
 
 WEIGHTS = (
     "https://zenodo.org/records/3987831/files/Cnn6_mAP=0.343.pth?download=1",
@@ -37,14 +35,6 @@ LABELS = (
     ),
     "cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429",
 )
-
-
-def fetch(url, digest):
-    with urlopen(url, timeout=90) as response:
-        contents = response.read(25_000_000)
-    if hashlib.sha256(contents).hexdigest() != digest:
-        raise ValueError(f"SHA-256 mismatch for {url}")
-    return contents
 
 
 def convert(checkpoint, classes):

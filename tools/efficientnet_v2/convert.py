@@ -8,18 +8,15 @@ Reads inline tensors without executing the graph. Use --task embeddings
 to retain the backbone and global GeM pool alone.
 """
 
-import argparse
-import json
 import sys
 from pathlib import Path
 
 import numpy as np
 import onnx
 from google.protobuf.message import DecodeError
-from safetensors.numpy import save_file
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import checked_labels, labels_from_file, verify
+from weights import checked_labels, encoder_args, save_import
 
 
 def attrs(node):
@@ -264,58 +261,12 @@ def convert(graph, labels, task):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--source", type=Path, required=True, help="local FP32 ONNX graph"
-    )
-    parser.add_argument("--sha256", help="expected SHA-256 of source")
-    parser.add_argument(
-        "--labels", type=Path, help="ordered class names in CSV, JSON or text"
-    )
-    parser.add_argument("--labels-sha256", help="expected SHA-256 of labels")
-    parser.add_argument(
-        "--label-column", help="name of the CSV column to use for class names"
-    )
-    parser.add_argument(
-        "--index-column", default="index", help="zero-based CSV index column"
-    )
-    parser.add_argument(
-        "--task", choices=("tag", "classify", "embeddings"), default="tag"
-    )
-    parser.add_argument(
-        "--output", type=Path, required=True, help="new .safetensors file"
-    )
-    args = parser.parse_args()
-    if args.source.suffix.lower() != ".onnx" or args.output.suffix != ".safetensors":
-        parser.error("use an .onnx source and a .safetensors output")
-    metadata = args.output.with_suffix(".json")
-    if args.output.exists() or metadata.exists():
-        parser.error(
-            f"choose new output files, {args.output} or {metadata} already exists"
-        )
-    if not args.labels and (
-        args.task != "embeddings" or args.labels_sha256 or args.label_column
-    ):
-        parser.error(
-            "provide --labels for classification or tagging, or select --task embeddings"
-        )
-    labels = []
-    if args.labels:
-        verify(args.labels, args.labels_sha256)
-        labels = labels_from_file(
-            args.labels, label_column=args.label_column, index_column=args.index_column
-        )
-    verify(args.source, args.sha256)
+    args, labels = encoder_args(__doc__, "local FP32 ONNX graph")
+    if args.source.suffix.lower() != ".onnx":
+        raise ValueError("use an .onnx source")
     graph = onnx.load_model_from_string(args.source.read_bytes()).graph
     state, spec = convert(graph, labels, args.task)
-    args.output.parent.mkdir(exist_ok=True, parents=True)
-    save_file(state, args.output)
-    metadata.write_text(
-        json.dumps(spec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-    )
-    print(
-        f'waylon pack-weights --architecture efficientnet-v2-s --state "{args.output}" --metadata "{metadata}"'
-    )
+    save_import(args.output, state, spec)
 
 
 if __name__ == "__main__":

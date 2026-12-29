@@ -25,14 +25,14 @@ from pathlib import Path
 import numpy as np
 
 
-def fixture(path, seconds):
+def fixture(path, seconds, rate=32_000):
     """Two windows in one WAV. A swept tone in noise exercises both axes."""
-    t = np.arange(32_000 * seconds) / 32_000
+    t = np.arange(rate * seconds) / rate
     sweep = 0.1 * np.sin(2 * np.pi * (380 * t + 523 * t**2)) * np.sin(0.7 * t) ** 2
     sweep += 0.003 * np.random.default_rng(42).standard_normal(t.size)
     pcm = np.rint(np.stack([sweep, np.zeros_like(sweep)]) * 32768).astype("<i2")
     with wave.open(str(path), "wb") as stream:
-        stream.setparams((1, 2, 32_000, pcm.size, "NONE", ""))
+        stream.setparams((1, 2, rate, pcm.size, "NONE", ""))
         stream.writeframes(pcm.tobytes())
     return pcm.astype(np.float32) / 32768
 
@@ -180,12 +180,13 @@ def compare(name, actual, expected, tolerance):
     np.testing.assert_allclose(actual, expected, atol=tolerance, rtol=0)
 
 
-def check(args, folder):
-    def run(command, *flags):
-        cmd = [args.waylon, command, "--model", args.model, "--json", *flags]
-        return json.loads(subprocess.check_output(cmd))
+def run(args, command, *flags):
+    cmd = [args.waylon, command, "--model", args.model, "--json", *flags]
+    return json.loads(subprocess.check_output(cmd))
 
-    spec = run("info")
+
+def check(args, folder):
+    spec = run(args, "info")
     is_cnn = spec["architecture"] == "cnn6"
     is_v2 = spec["architecture"] == "efficientnet-v2-s"
     durations = {
@@ -217,27 +218,37 @@ def check(args, folder):
                 args.reference, samples, with_logits
             )
 
+    # V2's high-order GeM is sensitive to small changes in the largest cells.
+    tolerances = (6e-4, 1.5e-4) if is_v2 else (2e-4, 2e-5)
+    if with_logits:
+        logits = logits * args.logit_scale + args.logit_bias
+    check_predictions(
+        args, audio, seconds, spec, spatial, embedding, logits, *tolerances
+    )
+
+
+def check_predictions(
+    args, audio, seconds, spec, spatial, embedding, logits, grid_tol, tol
+):
+    """Compare native patch and recording embeddings plus every class score."""
     flags = ["--source", audio, "--batch", "2", "--device", args.device]
-    result = run("predict", *flags, "--patch-embeddings")
+    result = run(args, "predict", *flags, "--patch-embeddings")
     windows = result["windows"]
     patches = [w["patch_embeddings"] for w in windows]
     maps = [np.reshape(p["values"], p["shape"]) for p in patches]
-    # V2's high-order GeM is sensitive to small changes in the largest cells,
-    # particularly on the constant zero-input image in the second window.
-    tol = 1.5e-4 if is_v2 else 2e-5
-    compare("spatial", maps, spatial, 6e-4 if is_v2 else 2e-4)
+    compare("spatial", maps, spatial, grid_tol)
     compare("embedding", [w["embedding"] for w in windows], embedding, tol)
     compare("recording mean", result["audio_embedding"], embedding.mean(0), tol)
-    if not with_logits:
+    if spec["task"] == "embeddings":
         return
-    z = logits * args.logit_scale + args.logit_bias
+    z = logits
     if spec["task"] == "classify":
         exp = np.exp(z - z.max(1, keepdims=True))
         expected = exp / exp.sum(1, keepdims=True)
     else:
         expected = 1.0 / (1.0 + np.exp(-z))
     rows = run(
-        "predict", *flags, "--confidence", "0", "--top-k", str(expected.shape[1])
+        args, "predict", *flags, "--confidence", "0", "--top-k", str(expected.shape[1])
     )
     actual = np.full_like(expected, np.nan)
     for row in rows:

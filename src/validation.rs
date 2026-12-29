@@ -61,12 +61,14 @@ impl Split {
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ValidationOptions {
-    /// Windows per model forward. Recordings are evaluated independently.
+    /// Windows per forward pass, including windows from different recordings.
     pub batch: usize,
     /// Operating point for tagging and detection precision, recall and F1.
     pub confidence: f32,
     /// IoU for class-aware suppression of overlapping detection candidates.
     pub iou: f32,
+    /// Limit detections per recording after class-aware suppression.
+    pub max_detections: Option<usize>,
     pub split: Split,
 }
 
@@ -77,6 +79,7 @@ impl Default for ValidationOptions {
             batch: 1,
             confidence: options.confidence,
             iou: options.iou,
+            max_detections: None,
             split: Split::Val,
         }
     }
@@ -118,6 +121,7 @@ pub fn validate(
     let mut metrics = Metrics::new(task, names.to_vec(), options.confidence)?;
     let windows = WindowOptions {
         batch: options.batch,
+        max_detections: options.max_detections,
         ..Default::default()
     };
 
@@ -137,43 +141,56 @@ pub fn validate(
     } else {
         predictor
     };
-    for recording in recordings {
+    // Keep at most one group of summaries or unsuppressed event lists in
+    // memory. The predictor streams PCM and fills batches across file boundaries.
+    for group in recordings.chunks(options.batch) {
+        let paths = group.iter().map(|recording| &recording.path);
         match task {
             ModelTask::Classify => {
-                let [label] = recording.labels.as_slice() else {
-                    bail!("{} must have exactly one class", recording.path.display());
-                };
-                let id = *model_ids
-                    .get(*label)
-                    .context("unknown classification label")?;
-                let scores = mean_scores(predictor, &recording.path, windows)?;
-                metrics.update_scores(&[id], &scores)?;
+                let mut means = vec![MeanScores::default(); group.len()];
+                predictor.visit_scores_batch(paths, windows, |i, start, end, row| {
+                    means[i].add(start, end, row);
+                    Ok(())
+                })?;
+                for (recording, mean) in group.iter().zip(means) {
+                    let [label] = recording.labels.as_slice() else {
+                        bail!("{} must have exactly one class", recording.path.display());
+                    };
+                    let id = *model_ids
+                        .get(*label)
+                        .context("unknown classification label")?;
+                    metrics.update_scores(&[id], &mean.finish()?)?;
+                }
             }
             ModelTask::Tag => {
-                let mut maxima = vec![0.0_f32; model_ids.len()];
-                predictor.visit_scores(&recording.path, windows, |_, _, scores| {
-                    for (maximum, &id) in maxima.iter_mut().zip(&model_ids) {
+                let mut maxima = vec![vec![0.0_f32; model_ids.len()]; group.len()];
+                predictor.visit_scores_batch(paths, windows, |i, _, _, scores| {
+                    for (maximum, &id) in maxima[i].iter_mut().zip(&model_ids) {
                         *maximum = maximum.max(scores[id]);
                     }
                     Ok(())
                 })?;
-                metrics.update_scores(&recording.labels, &maxima)?;
+                for (recording, row) in group.iter().zip(maxima) {
+                    metrics.update_scores(&recording.labels, &row)?;
+                }
             }
             ModelTask::Detect => {
-                let (prediction, info) = predictor.inference_with_info(&recording.path, windows)?;
-                recording.validate_info(info, predictor.audio_config())?;
-                let Prediction::Detections(mut predictions) = prediction else {
-                    bail!("detector returned an unexpected prediction type");
-                };
-                predictions.retain_mut(|p| {
-                    if let Some(id) = dataset_ids[p.class_id] {
-                        p.class_id = id;
-                        true
-                    } else {
-                        false
-                    }
-                });
-                metrics.update_detections(&recording.events, &predictions)?;
+                let results = predictor.inference_batch_with_info(paths, windows)?;
+                for (recording, (prediction, info)) in group.iter().zip(results) {
+                    recording.validate_info(info, predictor.audio_config())?;
+                    let Prediction::Detections(mut predictions) = prediction else {
+                        bail!("detector returned an unexpected prediction type");
+                    };
+                    predictions.retain_mut(|p| {
+                        if let Some(id) = dataset_ids[p.class_id] {
+                            p.class_id = id;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    metrics.update_detections(&recording.events, &predictions)?;
+                }
             }
             ModelTask::Embeddings => unreachable!(),
         }
@@ -203,24 +220,31 @@ fn model_class_ids(model: &[String], dataset: &[String]) -> Result<Vec<usize>> {
         .collect()
 }
 
-fn mean_scores(
-    predictor: &Predictor,
-    path: &std::path::Path,
-    options: WindowOptions,
-) -> Result<Vec<f32>> {
-    let mut weighted = vec![0.0_f64; predictor.class_names().len()];
-    let mut total = 0.0;
-    predictor.visit_scores(path, options, |start, end, scores| {
+#[derive(Clone, Default)]
+struct MeanScores {
+    weighted: Vec<f64>,
+    total: f64,
+}
+
+impl MeanScores {
+    fn add(&mut self, start: f32, end: f32, scores: &[f32]) {
         // A padded final window contributes only its real duration.
         let weight = f64::from(end) - f64::from(start);
-        total += weight;
-        for (sum, &score) in weighted.iter_mut().zip(scores) {
+        self.total += weight;
+        self.weighted.resize(scores.len(), 0.0);
+        for (sum, &score) in self.weighted.iter_mut().zip(scores) {
             *sum += f64::from(score) * weight;
         }
-        Ok(())
-    })?;
-    ensure!(total > 0.0, "no audio available to score");
-    Ok(weighted.into_iter().map(|v| (v / total) as f32).collect())
+    }
+
+    fn finish(self) -> Result<Vec<f32>> {
+        ensure!(self.total > 0.0, "no audio available to score");
+        Ok(self
+            .weighted
+            .into_iter()
+            .map(|v| (v / self.total) as f32)
+            .collect())
+    }
 }
 
 #[cfg(test)]
@@ -349,6 +373,71 @@ mod tests {
             );
         }
         assert_eq!(actual.classes[0].support, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn batches_preserve_metrics_on_short_and_multi_window_recordings() -> Result<()> {
+        for task in [ModelTask::Classify, ModelTask::Tag, ModelTask::Detect] {
+            let (dir, mut data, mut model) = fixture(task)?;
+            for (i, (rate, samples)) in [(8_000, 960), (16_000, 33_001), (16_000, 3200)]
+                .into_iter()
+                .enumerate()
+            {
+                let path = dir.path().join(format!("{i}.wav"));
+                Audio::new(vec![0.1; samples], rate)?.write_wav(&path)?;
+                data.val.push(Recording {
+                    path,
+                    labels: vec![1 - i % 2],
+                    events: Vec::new(),
+                });
+            }
+            if let Some(head) = &mut model.net.detector {
+                // One peak per class per window, with a higher score for "a".
+                let device = Device::flex();
+                head.heat.weight =
+                    Param::from_tensor(Tensor::zeros(head.heat.weight.dims(), &device));
+                head.heat.bias = Some(Param::from_data([-8.0, 2.0, 1.5], &device));
+                data.val[1].events.push(Event {
+                    class_id: 1,
+                    start_time: 0.01,
+                    end_time: 0.10,
+                    low_freq: 40.0,
+                    high_freq: 3_900.0,
+                });
+            }
+            let options = ValidationOptions::default();
+            let expected = validate(&model, &data, options)?;
+            assert_eq!(expected.recordings, 4);
+            for batch in [2, 3, 8] {
+                assert_eq!(
+                    validate(&model, &data, ValidationOptions { batch, ..options })?,
+                    expected,
+                );
+            }
+            if task == ModelTask::Detect {
+                data.val[1].events[0].high_freq = 4_100.0;
+                let error = validate(
+                    &model,
+                    &data,
+                    ValidationOptions {
+                        batch: 3,
+                        ..options
+                    },
+                )
+                .unwrap_err();
+                assert!(error.to_string().contains("Nyquist"));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn classification_tail_uses_only_real_duration() -> Result<()> {
+        let mut mean = MeanScores::default();
+        mean.add(0.0, 1.0, &[1.0, 0.0]);
+        mean.add(1.0, 1.25, &[0.0, 1.0]);
+        assert_eq!(mean.finish()?, [0.8, 0.2]);
         Ok(())
     }
 

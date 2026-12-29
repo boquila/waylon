@@ -28,6 +28,25 @@ waylon predict --model efficientnet-v2-s.bpk --source recording.wav --top-k 5 --
 
 Start with `--train-backbone frozen` for transfer. Convolutions already include batch normalization.
 
+## EfficientNet Dual · 3 s at 48 kHz
+
+Extract the [BirdNET 2.4 Keras archive](https://zenodo.org/records/15050749) ([CC BY-NC-SA 4.0](https://birdnet-team.github.io/BirdNET-Analyzer/stable/models.html#licenses)). Fine-tune on your own class folders.
+
+```console
+uv run tools/efficientnet_dual/convert.py --source audio-model.h5 --labels labels/en_us.txt --output dual.safetensors
+waylon pack-weights --architecture efficientnet-dual --state dual.safetensors
+waylon train --model efficientnet-dual.bpk --data sounds --learning-rate 0.0001 --epochs 10
+```
+
+## MobileNet V1 · 0.975 s at 16 kHz
+
+```console
+uv run tools/mobilenet/convert.py --official
+waylon pack-weights --architecture mobilenet-v1 --state mobilenet-v1.safetensors
+```
+
+[YAMNet](https://github.com/tensorflow/models/tree/master/research/audioset/yamnet) provides 521 AudioSet tags.
+
 ## CNN6 · 10 s at 32 kHz
 
 ```console

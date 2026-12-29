@@ -35,7 +35,7 @@ impl Variant {
         }
     }
 
-    fn stages(self) -> (usize, [(usize, usize); 7]) {
+    pub(super) fn stages(self) -> (usize, [(usize, usize); 7]) {
         // Stem width, then (output channels, repetitions) for each stage.
         match self {
             Self::B0 => (
@@ -69,15 +69,19 @@ impl Variant {
 #[derive(Module, Debug)]
 pub(super) struct ConvNorm {
     conv: Conv2d,
-    bn: BatchNorm,
+    pub(super) bn: BatchNorm,
 }
 
 impl ConvNorm {
     pub(super) fn new(config: Conv2dConfig, device: &Device) -> Self {
         let out = config.channels[1];
+        Self::with_bn(config, BatchNormConfig::new(out), device)
+    }
+
+    pub(super) fn with_bn(config: Conv2dConfig, norm: BatchNormConfig, device: &Device) -> Self {
         Self {
             conv: config.with_bias(false).init(device),
-            bn: BatchNormConfig::new(out).init(device),
+            bn: norm.init(device),
         }
     }
 
@@ -86,7 +90,7 @@ impl ConvNorm {
     }
 
     pub(super) fn forward(&self, x: Tensor<4>) -> Tensor<4> {
-        self.bn.forward(self.conv.forward(x))
+        super::batch_norm(&self.bn, self.conv.forward(x))
     }
 }
 
@@ -146,18 +150,18 @@ impl MbConv {
             .forward(x * gate.reshape([batch, channels, 1, 1]));
 
         if self.residual {
-            // Stochastic depth drops an entire branch separately for each clip.
-            if self.drop_path.prob > 0.
-                && x.device().is_autodiff()
-                && self.drop_path.training.is_enabled()
-            {
-                let keep = self
-                    .drop_path
-                    .forward(Tensor::<4>::ones([batch, 1, 1, 1], &x.device()));
-                x = x * keep;
-            }
-            x = x + input;
+            x = stochastic_depth(x, &self.drop_path) + input;
         }
+        x
+    }
+}
+
+/// Drop an entire residual branch separately for each clip.
+pub(super) fn stochastic_depth(x: Tensor<4>, drop_path: &Dropout) -> Tensor<4> {
+    if drop_path.prob > 0. && x.device().is_autodiff() && drop_path.training.is_enabled() {
+        let keep = drop_path.forward(Tensor::<4>::ones([x.dims()[0], 1, 1, 1], &x.device()));
+        x * keep
+    } else {
         x
     }
 }
@@ -171,6 +175,14 @@ pub struct EfficientNet {
 }
 
 impl EfficientNet {
+    #[cfg(feature = "training")]
+    pub(super) fn freeze_first(&mut self, variant: Variant, count: usize) {
+        let (_, stages) = variant.stages();
+        let blocks = stages[..count].iter().map(|stage| stage.1).sum();
+        super::tuning::freeze(&mut self.stem);
+        super::tuning::freeze_first(&mut self.blocks, blocks);
+    }
+
     /// Construct a trainable encoder on the given Burn device.
     pub fn new(variant: Variant, device: &Device) -> Self {
         let (mut channels, stages) = variant.stages();

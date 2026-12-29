@@ -39,11 +39,23 @@ pub(super) struct Loader<'a> {
     pool: rayon::ThreadPool,
 }
 
-pub(super) struct Batch {
-    pub input: Tensor<4>,
+pub(super) struct Batch<T = Tensor<4>> {
+    pub input: T,
     pub labels: Vec<f32>,
     pub sources: Vec<Vec<usize>>,
     pub events: Vec<Vec<Event>>,
+}
+
+impl Batch<TensorData> {
+    // Keep WGPU uploads and autodiff graph construction on the training thread.
+    pub fn into_device(self, device: &Device) -> Batch {
+        Batch {
+            input: Tensor::from_data(self.input, device),
+            labels: self.labels,
+            sources: self.sources,
+            events: self.events,
+        }
+    }
 }
 
 struct Example {
@@ -344,7 +356,41 @@ impl<'a> Loader<'a> {
         })
     }
 
-    pub fn batch(&self, ids: &[usize], epoch: usize, device: &Device) -> Result<Batch> {
+    /// Deliver batches in shuffle order, even when individual files decode
+    /// at different speeds. Dropping the receiver cancels a blocked producer.
+    pub fn batches<'s, 'env>(
+        &'env self,
+        scope: &'s std::thread::Scope<'s, 'env>,
+        order: &'env [usize],
+        epoch: usize,
+        size: usize,
+        prefetch: usize,
+    ) -> impl Iterator<Item = Result<Batch<TensorData>>> + 's {
+        let chunks = order.chunks(size);
+        let queue = if prefetch == 0 || chunks.len() <= 1 {
+            None
+        } else {
+            // Count the batch currently being prepared against the budget.
+            let (send, receive) = std::sync::mpsc::sync_channel(prefetch.min(chunks.len()) - 1);
+            let work = chunks.clone();
+            scope.spawn(move || {
+                for ids in work {
+                    let batch = self.prepare(ids, epoch);
+                    let failed = batch.is_err();
+                    if send.send(batch).is_err() || failed {
+                        break;
+                    }
+                }
+            });
+            Some(receive)
+        };
+        chunks.map(move |ids| match &queue {
+            Some(receiver) => receiver.recv().context("training data worker stopped")?,
+            None => self.prepare(ids, epoch),
+        })
+    }
+
+    pub fn prepare(&self, ids: &[usize], epoch: usize) -> Result<Batch<TensorData>> {
         let mut rows = self.pool.install(|| {
             ids.par_iter()
                 .map(|&i| self.example(i, epoch))
@@ -384,7 +430,7 @@ impl<'a> Loader<'a> {
                 sources.push(example.sources);
             }
         }
-        let input = Tensor::from_data(TensorData::new(features, shape), device);
+        let input = TensorData::new(features, shape);
         Ok(Batch {
             sources,
             input,

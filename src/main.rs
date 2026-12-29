@@ -6,6 +6,8 @@ use waylon::{ModelId, ModelSpec, Result};
 mod autobatch;
 mod bench_cli;
 mod data_cli;
+#[cfg(feature = "training")]
+mod distill_cli;
 mod predict_cli;
 #[cfg(feature = "training")]
 mod train_cli;
@@ -53,6 +55,9 @@ enum Command {
     /// Learn embeddings from two augmented views of each unlabeled window.
     #[cfg(feature = "training")]
     Pretrain(train_cli::TrainArgs),
+    /// Train a classifier or tagger from a frozen teacher without a dataset.
+    #[cfg(feature = "training")]
+    Distill(distill_cli::DistillArgs),
     /// Evaluate held-out recordings from a dataset or checkpoint.
     #[cfg(feature = "training")]
     Val(train_cli::ValArgs),
@@ -124,6 +129,8 @@ fn run(cmd: Command) -> Result<()> {
         Command::Train(args) => args.run(false)?,
         #[cfg(feature = "training")]
         Command::Pretrain(args) => args.run(true)?,
+        #[cfg(feature = "training")]
+        Command::Distill(args) => args.run()?,
         #[cfg(feature = "training")]
         Command::Val(args) => args.run()?,
         #[cfg(feature = "training")]

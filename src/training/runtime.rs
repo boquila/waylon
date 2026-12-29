@@ -6,6 +6,7 @@ pub use super::{
 use super::{
     checkpoint::{self, Epoch, State},
     data::Loader,
+    ema::{self, Ema},
     evaluate::evaluate,
     loss, report, transfer,
 };
@@ -30,6 +31,7 @@ struct Run {
     state: State,
     dataset: Dataset,
     model: AudioNet,
+    ema: Option<Ema>,
     optimizer: ModuleOptimizer,
     root: PathBuf,
 }
@@ -78,7 +80,12 @@ fn check_background(options: &TrainOptions, dataset: &Dataset) -> Result<()> {
 
 fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Run> {
     ensure!(request.data.is_none(), "resume uses the saved data path");
-    let (mut state, mut model, optimizer) = checkpoint::load(path, device, true)?;
+    let checkpoint::Restored {
+        mut state,
+        mut model,
+        ema,
+        optimizer,
+    } = checkpoint::load(path, device)?;
     ensure!(
         !request.options.pretrain || state.spec.task == ModelTask::Embeddings,
         "pretrain --resume requires an embedding checkpoint"
@@ -132,11 +139,16 @@ fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Ru
         }
         root
     };
-    transfer::tune(&mut model, state.options.train_backbone);
+    transfer::tune(
+        &mut model,
+        state.spec.architecture,
+        state.options.train_backbone,
+    )?;
     Ok(Run {
         state,
         model,
-        optimizer: optimizer.unwrap(),
+        ema,
+        optimizer,
         dataset,
         root,
     })
@@ -235,7 +247,7 @@ fn initialize(request: &TrainingRequest, device: &Device, benchmark: bool) -> Re
     if let Some((old, net)) = source {
         transfer::transfer(&mut model, &spec, net, &old)?;
     }
-    transfer::tune(&mut model, options.train_backbone);
+    transfer::tune(&mut model, spec.architecture, options.train_backbone)?;
     let optimizer = checkpoint::optimizer(&options);
     // Probes never write checkpoint state. Keep them independent of the
     // full byte scans used to verify a resumable run or replay a report.
@@ -274,6 +286,7 @@ fn initialize(request: &TrainingRequest, device: &Device, benchmark: bool) -> Re
         dataset,
         root,
         model,
+        ema: None,
         optimizer,
     })
 }
@@ -350,6 +363,7 @@ fn train_inner(
         mut state,
         dataset,
         mut model,
+        mut ema,
         mut optimizer,
         root,
     } = initialize(&request, &ad, step_limit.is_some())?;
@@ -395,11 +409,17 @@ fn train_inner(
                 );
                 state.best_epoch = state.history.len();
             }
-            checkpoint::save(&root.join("checkpoints/best"), &state, &model, &optimizer)?;
+            checkpoint::save(
+                &root.join("checkpoints/best"),
+                &state,
+                &model,
+                ema.as_ref(),
+                &optimizer,
+            )?;
             if options.export_artifacts {
                 fs::create_dir_all(root.join("exports"))?;
                 artifact::save(
-                    &model.inference_snapshot(),
+                    &ema::snapshot(&model, ema.as_ref()),
                     &state.spec,
                     &root.join("exports/best.bpk"),
                     true,
@@ -425,33 +445,50 @@ fn train_inner(
         ad.seed(options.seed.wrapping_add(epoch as u64));
         let mut loss_sum = 0.;
         let mut seen = 0;
-        for group in order.chunks(options.batch_size * options.accumulation) {
-            let mut accum = GradientsAccumulator::<AudioNet>::new();
-            for chunk in group.chunks(options.batch_size) {
-                let batch = loader.batch(chunk, epoch, &ad)?;
-                let loss =
-                    loss::loss(&model, batch, &state.spec, options, teacher.as_ref(), epoch)?;
-                let value = loss.clone().into_scalar::<f64>();
-                ensure!(
-                    value.is_finite(),
-                    "non-finite loss at epoch {epoch}, step {steps}"
-                );
-                loss_sum += value * chunk.len() as f64;
-                seen += chunk.len();
-                let weighted = loss * (chunk.len() as f64 / group.len() as f64);
-                let gradients = GradientsParams::from_grads(weighted.backward(), &model);
-                ensure!(
-                    !gradients.is_empty(),
-                    "training objective produced no gradients"
-                );
-                if request.dry_run {
-                    eprintln!("Dry run passed. Loss {value:.6}. No training files written.");
-                    return Ok((root, None));
+        model = std::thread::scope(|scope| -> Result<_> {
+            let depth = if request.dry_run { 0 } else { options.prefetch };
+            let mut batches = loader.batches(scope, &order, epoch, options.batch_size, depth);
+            for group in order.chunks(options.batch_size * options.accumulation) {
+                let mut accum = GradientsAccumulator::<AudioNet>::new();
+                for chunk in group.chunks(options.batch_size) {
+                    let batch = batches
+                        .next()
+                        .context("missing training batch")??
+                        .into_device(&ad);
+                    let loss =
+                        loss::loss(&model, batch, &state.spec, options, teacher.as_ref(), epoch)?;
+                    let value = loss.clone().into_scalar::<f64>();
+                    ensure!(
+                        value.is_finite(),
+                        "non-finite loss at epoch {epoch}, step {steps}"
+                    );
+                    loss_sum += value * chunk.len() as f64;
+                    seen += chunk.len();
+                    let weighted = loss * (chunk.len() as f64 / group.len() as f64);
+                    let gradients = GradientsParams::from_grads(weighted.backward(), &model);
+                    ensure!(
+                        !gradients.is_empty(),
+                        "training objective produced no gradients"
+                    );
+                    if request.dry_run {
+                        eprintln!("Dry run passed. Loss {value:.6}. No training files written.");
+                        return Ok(model);
+                    }
+                    accum.accumulate(&model, gradients);
                 }
-                accum.accumulate(&model, gradients);
+                if options.ema && ema.is_none() {
+                    ema = Some(Ema::new(&model));
+                }
+                model = optimizer.step(lr, model, accum.grads());
+                steps += 1;
+                if let Some(ema) = &mut ema {
+                    ema.update(&model, steps)?;
+                }
             }
-            model = optimizer.step(lr, model, accum.grads());
-            steps += 1;
+            Ok(model)
+        })?;
+        if request.dry_run {
+            return Ok((root, None));
         }
         let mean = loss_sum / seen as f64;
         if let (Some(stats), Some(timer)) = (&mut benchmark, timer) {
@@ -463,7 +500,7 @@ fn train_inner(
             stats.optimizer_steps_per_epoch = steps - first_step;
             continue;
         }
-        let snapshot = model.inference_snapshot();
+        let snapshot = ema::snapshot(&model, ema.as_ref());
         let metrics = if options.validation_enabled {
             let predictor = Predictor::from_parts(
                 state.spec.clone(),
@@ -478,6 +515,7 @@ fn train_inner(
                     batch: options.batch_size,
                     confidence: options.val_confidence,
                     iou: options.val_iou,
+                    max_detections: options.max_detections,
                     split: Split::Val,
                 },
             )?)
@@ -516,10 +554,22 @@ fn train_inner(
         report::epoch(&root, &state, metrics.as_ref())?;
         if save {
             let checkpoints = root.join("checkpoints");
-            checkpoint::save(&checkpoints.join("last"), &state, &model, &optimizer)
-                .context("writing last checkpoint")?;
+            checkpoint::save(
+                &checkpoints.join("last"),
+                &state,
+                &model,
+                ema.as_ref(),
+                &optimizer,
+            )
+            .context("writing last checkpoint")?;
             if improved {
-                checkpoint::save(&checkpoints.join("best"), &state, &model, &optimizer)?;
+                checkpoint::save(
+                    &checkpoints.join("best"),
+                    &state,
+                    &model,
+                    ema.as_ref(),
+                    &optimizer,
+                )?;
             }
             if options.export_artifacts {
                 let exports = root.join("exports");
@@ -554,13 +604,8 @@ fn rate(options: &TrainOptions, epoch: usize) -> f64 {
 
 /// Export an inference-only Burnpack, preserving the best model's frontend.
 pub fn export(checkpoint: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<PathBuf> {
-    let (state, model, _) = checkpoint::load(checkpoint.as_ref(), &Device::flex(), false)?;
-    artifact::save(
-        &model.inference_snapshot(),
-        &state.spec,
-        output.as_ref(),
-        false,
-    )?;
+    let (state, model) = checkpoint::load_for_inference(checkpoint.as_ref(), &Device::flex())?;
+    artifact::save(&model, &state.spec, output.as_ref(), false)?;
     Ok(output.as_ref().to_owned())
 }
 
@@ -577,6 +622,7 @@ pub fn checkpoint_validation_options(path: impl AsRef<Path>) -> Result<Validatio
         batch: options.batch_size,
         confidence: options.val_confidence,
         iou: options.val_iou,
+        max_detections: options.max_detections,
         split: Split::Val,
     })
 }
@@ -601,19 +647,14 @@ pub fn validate_with_options(
             Dataset::load(data)?,
         ),
         ValidationSource::Checkpoint(path) => {
-            let (state, net, _) = checkpoint::load(&path, &device, false)?;
+            let (state, net) = checkpoint::load_for_inference(&path, &device)?;
             let dataset = Dataset::load(&state.data)?;
             ensure!(
                 checkpoint::fingerprint(&dataset)? == state.dataset_fingerprint,
                 "checkpoint dataset has changed"
             );
             (
-                Predictor::from_parts(
-                    state.spec,
-                    net.inference_snapshot(),
-                    PredictOptions::default(),
-                    device,
-                )?,
+                Predictor::from_parts(state.spec, net, PredictOptions::default(), device)?,
                 dataset,
             )
         }

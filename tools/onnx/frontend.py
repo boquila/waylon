@@ -50,6 +50,32 @@ def _pcen(g, bands, bins, coefficient, denoise=False):
     return response
 
 
+def _dual_power(g, x, config, info, integers, floats):
+    """Normalize each clip, then project the real FFT before squaring."""
+    x = g.op("Sub", x, g.op("ReduceMin", x, axes=[1], keepdims=1))
+    span = g.op("Add", g.op("ReduceMax", x, axes=[1], keepdims=1), floats(1e-6))
+    x = g.op("Mul", g.op("Sub", g.op("Div", x, span), floats(0.5)), floats(2))
+    bands = [
+        (info["window"], config["hop_length"], info["filterbank"]),
+        info["secondary_band"],
+    ]
+    features = []
+    for window, hop, filters in bands:
+        # Match the native f32 window product followed by a double FFT.
+        # Tiny real residuals near zero become visible after fractional powers.
+        starts = integers(np.arange(info["frames"])[:, None] * hop)
+        indices = g.op("Add", starts, integers(np.arange(len(window))))
+        frames = g.op("Mul", g.op("Gather", x, indices, axis=1), floats(window))
+        signal = g.op("Cast", g.op("Unsqueeze", frames, integers([3])), to=TensorProto.DOUBLE)
+        spectrum = g.op("DFT", signal, axis=2, onesided=1)
+        real = g.op("Cast", g.op("Gather", spectrum, integers(0), axis=-1), to=TensorProto.FLOAT)
+        bank = np.asarray(filters, np.float32).reshape(config["n_bins"] // 2, -1)
+        projected = g.op("MatMul", real, floats(bank.T))
+        features.append(g.op("Mul", projected, projected))
+    stacked = g.op("Transpose", g.op("Concat", *features, axis=2), perm=[0, 2, 1])
+    return g.op("Unsqueeze", stacked, integers([1]))
+
+
 def frontend(g, x, spec, info):
     """Map a batch of mono waveform windows [N, samples] to [N, 1, F, T]."""
     config = spec["audio"]
@@ -61,6 +87,9 @@ def frontend(g, x, spec, info):
 
     def floats(values):
         return g.const(np.asarray(values, np.float32))
+
+    if compression == "dual-power":
+        return _dual_power(g, x, config, info, integers, floats)
 
     left, right = info["padding"]
     mode = "reflect" if config["framing"] == "reflect" else "constant"
@@ -93,6 +122,8 @@ def frontend(g, x, spec, info):
         return db_image(g, bands, spec, info)
     if compression == "pcen" or denoise:
         features = _pcen(g, bands, bins, info["pcen_coefficient"], denoise)
+    elif compression == "log-offset":
+        features = g.op("Log", g.op("Add", bands, floats(0.001)))
     else:
         floor, factor = (1e-10, 10.0 / np.log(10.0)) if compression == "decibels" else (1e-5, 0.1)
         logarithm = g.op("Log", g.op("Max", bands, floats(floor)))

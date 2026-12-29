@@ -4,6 +4,10 @@
 //! order. Embedding pretraining compares pairwise cosine similarities, so a
 //! small student can learn from a wider teacher without a learned projection.
 
+mod synthetic;
+pub(crate) use synthetic::observe;
+pub use synthetic::{DistillOptions, Method, distill};
+
 use crate::{
     AudioConfig, Device, ModelSpec, ModelTask, Result, artifact,
     models::{AudioNet, Output},

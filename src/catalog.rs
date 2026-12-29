@@ -47,6 +47,10 @@ pub enum ModelId {
     ResNet,
     /// Four 5×5 convolution blocks, temporal max + mean and a dense embedding.
     Cnn6,
+    /// Depthwise MobileNet V1 audio encoder with global average pooling.
+    #[serde(rename = "mobilenet-v1")]
+    #[value(name = "mobilenet-v1")]
+    MobileNetV1,
     /// Coordinate convolutions, temporal self-attention and a skip decoder.
     Net2d,
     /// EfficientNet-B0 with a single input channel.
@@ -61,6 +65,10 @@ pub enum ModelId {
     #[serde(rename = "efficientnet-v2-s")]
     #[value(name = "efficientnet-v2-s")]
     EfficientNetV2S,
+    /// Two-resolution mel input, inverted bottlenecks and a pooled 1024-D vector.
+    #[serde(rename = "efficientnet-dual")]
+    #[value(name = "efficientnet-dual")]
+    EfficientNetDual,
 }
 
 impl ModelId {
@@ -70,10 +78,12 @@ impl ModelId {
             Self::DsCnn => "ds-cnn",
             Self::ResNet => "resnet",
             Self::Cnn6 => "cnn6",
+            Self::MobileNetV1 => "mobilenet-v1",
             Self::Net2d => "net2d",
             Self::EfficientNetB0 => "efficientnet-b0",
             Self::EfficientNetB3 => "efficientnet-b3",
             Self::EfficientNetV2S => "efficientnet-v2-s",
+            Self::EfficientNetDual => "efficientnet-dual",
         }
     }
 

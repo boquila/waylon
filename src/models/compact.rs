@@ -37,7 +37,7 @@ impl ConvBn {
     }
 
     fn linear(&self, x: Tensor<4>) -> Tensor<4> {
-        self.norm.forward(self.conv.forward(x))
+        super::batch_norm(&self.norm, self.conv.forward(x))
     }
 
     pub(super) fn forward(&self, x: Tensor<4>) -> Tensor<4> {
@@ -99,6 +99,11 @@ pub struct Compact {
 }
 
 impl Compact {
+    #[cfg(feature = "training")]
+    pub(super) fn freeze_first(&mut self, count: usize) {
+        super::tuning::freeze_first(&mut self.stages, count);
+    }
+
     pub(super) fn widths(id: ModelId) -> [usize; 3] {
         match id {
             ModelId::TinyCnn => [8, 16, 32],

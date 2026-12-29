@@ -90,9 +90,11 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
     device.seed(42);
     for id in [
         ModelId::Cnn6,
+        ModelId::MobileNetV1,
         ModelId::EfficientNetB0,
         ModelId::EfficientNetB3,
         ModelId::EfficientNetV2S,
+        ModelId::EfficientNetDual,
         ModelId::Net2d,
     ] {
         let task = if id == ModelId::Net2d {

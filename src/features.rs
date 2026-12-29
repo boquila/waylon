@@ -1,7 +1,7 @@
 //! Short-time Fourier analysis and frequency-band features shared by every task.
 //!
-//! The feature layout is frequency-major `[bins, frames]`. Row 0 has the lowest
-//! frequencies. Time advances from left to right with a fixed hop in samples.
+//! The feature layout is frequency-major `[bins, frames]`. Within each analysis
+//! band frequency increases with row and time increases with column.
 
 use std::sync::Arc;
 
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 mod denoise;
+mod dual;
 mod v2;
 
 /// Spacing and shape of analysis filters.
@@ -52,6 +53,10 @@ impl FrequencyScale {
 pub enum Compression {
     /// Scaled natural logarithm of band magnitude with a floor at 1e-5.
     Log,
+    /// Natural log of magnitude plus 0.001, with a periodic Hann window.
+    LogOffset,
+    /// Two squared mel projections of the real FFT, compressed by the encoder.
+    DualPower,
     /// Power in dB relative to 1, with a floor at -100 dB.
     Decibels,
     /// Per-channel energy normalization with a 400 ms smoothing time.
@@ -70,6 +75,8 @@ pub enum Framing {
     Same,
     /// Center the first frame on sample zero and reflect at both boundaries.
     Reflect,
+    /// Keep only complete analysis frames, zero-padding each to the FFT size.
+    Valid,
 }
 
 /// Audio geometry and feature extraction settings persisted with the model.
@@ -121,6 +128,20 @@ impl Default for AudioConfig {
 }
 
 impl AudioConfig {
+    /// 96 complete 25 ms frames with a 10 ms hop and 64 mel bands.
+    pub fn mobilenet_v1() -> Self {
+        Self {
+            window_size: 0.975,
+            stride: 0.48,
+            win_length: Some(400),
+            f_min: 125.,
+            f_max: Some(7500.),
+            compression: Compression::LogOffset,
+            framing: Framing::Valid,
+            ..Self::default()
+        }
+    }
+
     /// Five seconds of 32 kHz audio, producing 128 mel bands by 500 frames.
     pub fn efficientnet_b3() -> Self {
         Self {
@@ -199,6 +220,10 @@ impl AudioConfig {
         match self.framing {
             Framing::Same => self.window_samples().div_ceil(self.hop_length),
             Framing::Reflect => (self.window_samples() / self.hop_length).saturating_add(1),
+            Framing::Valid => self
+                .window_samples()
+                .checked_sub(self.win_length.unwrap_or(self.n_fft))
+                .map_or(0, |remaining| 1 + remaining / self.hop_length),
         }
     }
 
@@ -207,6 +232,11 @@ impl AudioConfig {
     pub fn padding(&self) -> [usize; 2] {
         match self.framing {
             Framing::Reflect => [self.n_fft / 2; 2],
+            Framing::Valid => [
+                0,
+                self.n_fft
+                    .saturating_sub(self.win_length.unwrap_or(self.n_fft)),
+            ],
             Framing::Same => {
                 let active = self.win_length.unwrap_or(self.n_fft);
                 let pad = self
@@ -265,6 +295,9 @@ impl AudioConfig {
 
     /// Validate dimensions and frequency limits before building a transform.
     pub fn validate(&self) -> Result<()> {
+        if self.compression == Compression::DualPower {
+            dual::validate(self)?;
+        }
         if self.compression == Compression::DbImage {
             v2::validate(self)?;
         }
@@ -314,6 +347,10 @@ impl AudioConfig {
             self.framing != Framing::Reflect || self.window_samples() > self.n_fft / 2,
             "reflect framing requires a window longer than n_fft / 2 samples"
         );
+        ensure!(
+            self.framing != Framing::Valid || self.window_samples() >= active,
+            "valid framing requires at least one complete analysis window"
+        );
         // Bound each buffer independently, including the dense filterbank used for export.
         ensure!(
             self.window_samples() <= 1 << 26
@@ -350,20 +387,26 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
     } else {
         config.n_bins
     };
-    let edges: Vec<_> = (0..rows + 2)
-        .map(|i| {
-            let v = low + (high - low) * i as f64 / (rows + 1) as f64;
-            if config.scale == FrequencyScale::Slaney {
-                config.scale.unscale(v)
-            } else {
-                v
-            }
-        })
-        .collect();
+    let edges: Vec<_> = if config.compression == Compression::DualPower {
+        dual::edges(config)
+    } else {
+        (0..rows + 2)
+            .map(|i| {
+                let v = low + (high - low) * i as f64 / (rows + 1) as f64;
+                if config.scale == FrequencyScale::Slaney {
+                    config.scale.unscale(v)
+                } else {
+                    v
+                }
+            })
+            .collect()
+    };
     let frequencies: Vec<_> = (0..=config.n_fft / 2)
         .map(|i| {
             let hz = f64::from(config.sample_rate) * i as f64 / config.n_fft as f64;
-            if config.scale == FrequencyScale::Mel {
+            if config.compression == Compression::DualPower {
+                f64::from(dual::mel(hz as f32))
+            } else if config.scale == FrequencyScale::Mel {
                 config.scale.scale(hz)
             } else {
                 hz
@@ -398,19 +441,21 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
     let active = config.win_length.unwrap_or(config.n_fft);
     let mut window = vec![0.0; config.n_fft];
     let offset = match config.framing {
-        Framing::Same => 0,
+        Framing::Same | Framing::Valid => 0,
         Framing::Reflect => (config.n_fft - active) / 2,
     };
-    // Magnitude frontends use a symmetric Hann with unit sum. Power in dB
-    // follows the periodic, unnormalized convention of common STFT libraries.
+    // Scaled-log and PCEN use a symmetric Hann with unit sum. The remaining
+    // transforms follow the periodic, unnormalized STFT convention.
     let (period, scale) = match config.compression {
-        Compression::Decibels | Compression::PcenDenoise | Compression::DbImage => (active, 1.0),
-        _ => (active - 1, 2.0 / (active - 1) as f64),
+        Compression::Log | Compression::Pcen => (active - 1, 2.0 / (active - 1) as f64),
+        _ => (active, 1.0),
     };
     for (i, dst) in window[offset..offset + active].iter_mut().enumerate() {
         // PCEN denoising amplifies small differences near the noise floor.
         // Match the single-precision window in the reference transform.
-        if config.compression == Compression::PcenDenoise {
+        if config.compression == Compression::DualPower {
+            *dst = dual::hann(i, period);
+        } else if config.compression == Compression::PcenDenoise {
             let phase = std::f32::consts::TAU * i as f32 / period as f32;
             *dst = 0.5 * (1.0 - phase.cos());
         } else {
@@ -421,27 +466,66 @@ pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
     window
 }
 
-/// A reusable, thread-safe FFT plan, Hann window and sparse filterbank.
 #[derive(Clone)]
-pub struct Frontend {
-    config: AudioConfig,
-    fft: Arc<dyn RealToComplex<f32>>,
+struct Band {
     window: Vec<f32>,
     filters: Vec<Filter>,
+    hop: usize,
 }
 
-impl Frontend {
-    pub fn new(config: AudioConfig) -> Result<Self> {
-        config.validate()?;
-        let filters = filters(&config);
+impl Band {
+    fn new(config: &AudioConfig) -> Result<Self> {
+        let filters = filters(config);
         ensure!(
             filters.iter().any(|f| !f.weights.is_empty()),
             "frequency range contains no FFT bins"
         );
         Ok(Self {
-            fft: RealFftPlanner::new().plan_fft_forward(config.n_fft),
-            window: hann(&config),
+            window: hann(config),
             filters,
+            hop: config.hop_length,
+        })
+    }
+
+    fn matrix(&self) -> Vec<f32> {
+        let columns = self.window.len() / 2 + 1;
+        let mut matrix = vec![0.0; self.filters.len() * columns];
+        for (row, filter) in matrix.chunks_exact_mut(columns).zip(&self.filters) {
+            row[filter.start..filter.start + filter.weights.len()].copy_from_slice(&filter.weights);
+        }
+        matrix
+    }
+}
+
+#[derive(Clone)]
+enum Transform {
+    Single(Arc<dyn RealToComplex<f32>>),
+    Dual(dual::Dual),
+}
+
+/// Reusable, thread-safe FFT plans, Hann windows and sparse filterbanks.
+#[derive(Clone)]
+pub struct Frontend {
+    config: AudioConfig,
+    primary: Band,
+    transform: Transform,
+}
+
+impl Frontend {
+    pub fn new(config: AudioConfig) -> Result<Self> {
+        config.validate()?;
+        let (primary, transform) = if config.compression == Compression::DualPower {
+            let (low, plan) = dual::Dual::new(&config)?;
+            (low, Transform::Dual(plan))
+        } else {
+            (
+                Band::new(&config)?,
+                Transform::Single(RealFftPlanner::new().plan_fft_forward(config.n_fft)),
+            )
+        };
+        Ok(Self {
+            primary,
+            transform,
             config,
         })
     }
@@ -452,19 +536,22 @@ impl Frontend {
 
     /// Analysis window of length `n_fft`, including zero-padding.
     pub fn window(&self) -> &[f32] {
-        &self.window
+        &self.primary.window
     }
 
     /// Dense row-major matrix `[filters, n_fft/2 + 1]` for inspection and export.
     /// Before resizing, PCEN denoising selects a raw FFT crop and the normalized
-    /// dB image uses 128 mel filters. Other modes use `n_bins` filters.
+    /// dB image uses 128 mel filters. Dual power returns the first 96 here.
     pub fn filterbank(&self) -> Vec<f32> {
-        let columns = self.fft.complex_len();
-        let mut matrix = vec![0.0; self.filters.len() * columns];
-        for (row, filter) in matrix.chunks_exact_mut(columns).zip(&self.filters) {
-            row[filter.start..filter.start + filter.weights.len()].copy_from_slice(&filter.weights);
-        }
-        matrix
+        self.primary.matrix()
+    }
+
+    /// Optional second analysis window, hop and row-major filter matrix.
+    pub fn secondary_band(&self) -> Option<(&[f32], usize, Vec<f32>)> {
+        let Transform::Dual(plan) = &self.transform else {
+            return None;
+        };
+        Some((&plan.upper.window, plan.upper.hop, plan.upper.matrix()))
     }
 
     /// Extract frequency-major `[n_bins, frames]` features from one mono model
@@ -480,6 +567,10 @@ impl Frontend {
         let [left, right] = config.padding();
         let mut padded = vec![0.0; left + samples + right];
         padded[left..left + window.len()].copy_from_slice(window);
+        let fft = match &self.transform {
+            Transform::Single(fft) => fft,
+            Transform::Dual(plan) => return plan.extract(&self.primary, padded),
+        };
         if config.framing == Framing::Reflect {
             for i in 1..=left {
                 padded[left - i] = padded[left + i];
@@ -488,26 +579,25 @@ impl Frontend {
         }
 
         let frames = config.stft_frames();
-        let mut result = vec![0.0; frames * self.filters.len()];
-        let mut input = self.fft.make_input_vec();
-        let mut spectrum = self.fft.make_output_vec();
-        let mut scratch = self.fft.make_scratch_vec();
-        let mut energy = vec![0.0; self.fft.complex_len()];
+        let mut result = vec![0.0; frames * self.primary.filters.len()];
+        let mut input = fft.make_input_vec();
+        let mut spectrum = fft.make_output_vec();
+        let mut scratch = fft.make_scratch_vec();
+        let mut energy = vec![0.0; fft.complex_len()];
         for t in 0..frames {
             let start = t * config.hop_length;
             let block = &padded[start..start + config.n_fft];
-            for ((x, &sample), &weight) in input.iter_mut().zip(block).zip(&self.window) {
+            for ((x, &sample), &weight) in input.iter_mut().zip(block).zip(&self.primary.window) {
                 *x = sample * weight;
             }
-            self.fft
-                .process_with_scratch(&mut input, &mut spectrum, &mut scratch)?;
+            fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch)?;
             for (dst, bin) in energy.iter_mut().zip(&spectrum) {
                 *dst = match config.compression {
                     Compression::Decibels | Compression::DbImage => bin.norm_sqr(),
                     _ => bin.norm_sqr().sqrt(),
                 };
             }
-            for (f, filter) in self.filters.iter().enumerate() {
+            for (f, filter) in self.primary.filters.iter().enumerate() {
                 result[f * frames + t] = energy[filter.start..]
                     .iter()
                     .zip(&filter.weights)
@@ -520,9 +610,15 @@ impl Frontend {
             "non-finite FFT energy"
         );
         match config.compression {
+            Compression::DualPower => unreachable!("dual frontend handled before the single FFT"),
             Compression::Log => {
                 for x in &mut result {
                     *x = 0.1 * x.max(1e-5).ln();
+                }
+            }
+            Compression::LogOffset => {
+                for x in &mut result {
+                    *x = (*x + 0.001).ln();
                 }
             }
             Compression::Decibels => {

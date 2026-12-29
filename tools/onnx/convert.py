@@ -65,10 +65,18 @@ def build(info):
     if arch == "efficientnet-v2-s":
         from efficientnet_v2 import efficientnet_v2
         spatial, embedding, raw = efficientnet_v2(g, x, spec)
+    elif arch == "efficientnet-dual":
+        from efficientnet_dual import efficientnet_dual
+        spatial, embedding, raw = efficientnet_dual(g, x, spec)
     elif arch.startswith("efficientnet-"):
         spatial, embedding, raw = efficientnet(g, x, spec)
     elif arch == "cnn6":
         spatial, embedding, raw = cnn6(g, x)
+    elif arch == "mobilenet-v1":
+        from mobilenet import mobilenet
+        spatial = mobilenet(g, x)
+        embedding = g.op("ReduceMean", spatial, axes=[2, 3], keepdims=0)
+        raw = None
     elif arch == "net2d":
         spatial, embedding, raw = net2d(g, x, spec)
     else:

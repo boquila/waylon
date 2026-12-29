@@ -122,6 +122,18 @@ pub struct Net2d {
 }
 
 impl Net2d {
+    #[cfg(feature = "training")]
+    pub(super) fn freeze_first(&mut self, count: usize) {
+        let reductions = self.down.len();
+        super::tuning::freeze_first(&mut self.down, count.min(reductions));
+        if count > reductions {
+            super::tuning::freeze(&mut self.context);
+            super::tuning::freeze(&mut self.vertical);
+            super::tuning::freeze(&mut self.attention);
+            super::tuning::freeze_first(&mut self.up, count - reductions - 1);
+        }
+    }
+
     /// Create a network for the given number of foreground classes.
     pub fn new(classes: usize, device: &Device) -> Self {
         let mut classifier = Conv2dConfig::new([32, classes + 1], [1, 1]).init(device);

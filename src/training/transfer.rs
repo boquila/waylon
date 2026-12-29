@@ -1,5 +1,5 @@
 use super::BackboneTuning;
-use crate::{ModelSpec, Result, models::AudioNet, predictor::values};
+use crate::{ModelId, ModelSpec, Result, models::AudioNet, predictor::values};
 use burn::{
     module::{Module, Param},
     nn::{Linear, conv::Conv2d},
@@ -134,14 +134,19 @@ pub(super) fn transfer(
     Ok(())
 }
 
-pub(super) fn tune(net: &mut AudioNet, mode: BackboneTuning) {
-    if mode == BackboneTuning::Frozen {
-        net.encoder = net.encoder.clone().freeze();
-        if let Some(model) = &mut net.encoder.net2d {
-            model.classifier = model.classifier.clone().unfreeze();
-            model.size = model.size.clone().unfreeze();
+pub(super) fn tune(net: &mut AudioNet, id: ModelId, mode: BackboneTuning) -> Result<()> {
+    match mode {
+        BackboneTuning::All => {}
+        BackboneTuning::Last(n) => net.encoder.freeze_before_last(id, n)?,
+        BackboneTuning::Frozen => {
+            net.encoder = net.encoder.clone().freeze();
+            if let Some(model) = &mut net.encoder.net2d {
+                model.classifier = model.classifier.clone().unfreeze();
+                model.size = model.size.clone().unfreeze();
+            }
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
