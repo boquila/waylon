@@ -15,6 +15,8 @@ use waylon::{
 
 mod progress;
 
+const TRANSFER: &str = "Transfer and pretraining";
+
 #[derive(Debug, Args)]
 #[command(group(ArgGroup::new("initialization").required(true).multiple(false)
     .args(["architecture","model","pretrained","resume","config"])))]
@@ -119,54 +121,30 @@ struct Settings {
     #[arg(long, value_name = "all|frozen|N")]
     train_backbone: Option<BackboneTuning>,
     /// Spatial prototypes per class for EfficientNet. Zero selects a linear head.
-    #[arg(
-        long,
-        hide_short_help = true,
-        help_heading = "Transfer and pretraining"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = TRANSFER)]
     prototypes: Option<usize>,
     /// Unlabeled embedding objective. Defaults to simclr.
-    #[arg(
-        long,
-        value_enum,
-        hide_short_help = true,
-        help_heading = "Transfer and pretraining"
-    )]
+    #[arg(long, value_enum, hide_short_help = true, help_heading = TRANSFER)]
     objective: Option<PretrainObjective>,
     /// Temperature of the SimCLR objective.
-    #[arg(
-        long,
-        hide_short_help = true,
-        help_heading = "Transfer and pretraining"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = TRANSFER)]
     temperature: Option<f32>,
     /// Distill class scores or embedding similarities from this frozen Burnpack.
-    #[arg(
-        long,
-        hide_short_help = true,
-        help_heading = "Transfer and pretraining"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = TRANSFER)]
     teacher: Option<PathBuf>,
     /// Fraction of loss assigned to the teacher, default 0.5.
-    #[arg(
-        long,
-        hide_short_help = true,
-        help_heading = "Transfer and pretraining"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = TRANSFER)]
     teacher_weight: Option<f32>,
     /// Teacher softening temperature for classification and tagging, default 2.
-    #[arg(
-        long,
-        hide_short_help = true,
-        help_heading = "Transfer and pretraining"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = TRANSFER)]
     teacher_temperature: Option<f32>,
     /// Supervised EfficientNet pretraining. Switch from source prediction
     /// to prototype self-distillation after N epochs (default four prototypes).
-    #[arg(long,conflicts_with_all=["teacher","cosine","mixup"], hide_short_help = true, help_heading = "Transfer and pretraining")]
+    #[arg(long, conflicts_with_all = ["teacher", "cosine", "mixup"], hide_short_help = true, help_heading = TRANSFER)]
     self_distill_after: Option<usize>,
     /// Disable random waveform and spectrogram changes.
-    #[arg(long,conflicts_with_all=["augment","background"], hide_short_help = true, help_heading = "Augmentation")]
+    #[arg(long, hide_short_help = true, help_heading = "Augmentation",
+        conflicts_with_all = ["augment", "background", "mixup", "overlay", "speed", "gain_db"])]
     no_augment: bool,
     /// YAML/JSON file with AugmentConfig overrides.
     #[arg(long, hide_short_help = true, help_heading = "Augmentation")]
@@ -175,36 +153,16 @@ struct Settings {
     #[arg(long, hide_short_help = true, help_heading = "Augmentation")]
     background: Option<PathBuf>,
     /// Probability of paired feature and soft-label mixup.
-    #[arg(
-        long,
-        conflicts_with = "no_augment",
-        hide_short_help = true,
-        help_heading = "Augmentation"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = "Augmentation")]
     mixup: Option<f32>,
     /// Probability of mixing another recording and keeping both sets of tags or events.
-    #[arg(
-        long,
-        conflicts_with = "no_augment",
-        hide_short_help = true,
-        help_heading = "Augmentation"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = "Augmentation")]
     overlay: Option<f32>,
     /// Random speed and pitch change. Use 0.1 for 90–110% playback speed.
-    #[arg(
-        long,
-        conflicts_with = "no_augment",
-        hide_short_help = true,
-        help_heading = "Augmentation"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = "Augmentation")]
     speed: Option<f32>,
     /// Maximum random gain change in dB. Default 4.
-    #[arg(
-        long,
-        conflicts_with = "no_augment",
-        hide_short_help = true,
-        help_heading = "Augmentation"
-    )]
+    #[arg(long, hide_short_help = true, help_heading = "Augmentation")]
     gain_db: Option<f32>,
     /// Stop after N epochs without a better validation score (or lower loss with --no-val). Zero disables.
     #[arg(long, hide_short_help = true, help_heading = "Validation")]
@@ -259,18 +217,6 @@ impl Settings {
             options.augment = serde_yaml::from_value(merged)
                 .with_context(|| format!("invalid augmentation settings in {}", path.display()))?;
         }
-        if let Some(prob) = self.mixup {
-            options.augment.mixup = prob;
-        }
-        if let Some(prob) = self.overlay {
-            options.augment.overlay = prob;
-        }
-        if let Some(fraction) = self.speed {
-            options.augment.speed = fraction;
-        }
-        if let Some(db) = self.gain_db {
-            options.augment.gain_db = db;
-        }
         if self.self_distill_after.is_some() && options.self_distill_after.is_none() {
             options.learning_rate = 6.41e-4;
             options.weight_decay = 0.;
@@ -290,16 +236,13 @@ impl Settings {
         options.asymmetric |= self.asymmetric;
         options.ema |= self.ema;
         options.cosine |= self.cosine;
-        if let Some(batch) = self.batch
-            && batch != -1
-        {
-            ensure!(batch > 0, "batch must be a positive integer or -1");
-            options.batch_size = usize::try_from(batch)?;
-        }
         macro_rules! assign {
-            ($($field:ident),*)=>{$(if let Some(v)=self.$field {options.$field=v;})*}
+            ($target:expr; $($field:ident),*) => {
+                $(if let Some(value) = self.$field { $target.$field = value; })*
+            };
         }
-        assign!(
+        assign!(options.augment; mixup, overlay, speed, gain_db);
+        assign!(options;
             bag_size,
             balance,
             accumulation,
@@ -335,43 +278,44 @@ impl TrainArgs {
             request.resume_in_place = self.project.is_none() && self.name.is_none();
             request.resume_epochs = self.epochs;
             request.resume_overrides = self.runtime;
-            request.options.pretrain = pretrain;
+            request
+        } else if let Some(config) = self.config {
+            let mut request = TrainingRequest::from_config(config)?;
+            request.data = self.data.or(request.data);
             request
         } else {
-            let mut request = if let Some(config) = self.config {
-                let mut request = TrainingRequest::from_config(config)?;
-                if let Some(data) = self.data {
-                    request.data = Some(data);
-                }
-                request
+            let init = if let Some(id) = self.architecture {
+                TrainingInitialization::Scratch(id)
+            } else if let Some(id) = self.pretrained {
+                ensure!(
+                    id.has_pretrained_weights(),
+                    "no download for {id}. Run 'waylon models --pretrained' for downloads"
+                );
+                TrainingInitialization::Preset(id)
             } else {
-                let init = if let Some(id) = self.architecture {
-                    TrainingInitialization::Scratch(id)
-                } else if let Some(id) = self.pretrained {
-                    ensure!(
-                        id.has_pretrained_weights(),
-                        "no download for {id}. Run 'waylon models --pretrained' for downloads"
-                    );
-                    TrainingInitialization::Preset(id)
-                } else {
-                    TrainingInitialization::Pretrained(self.model.context("missing --model")?)
-                };
-                TrainingRequest::new(init, self.data.context("missing --data")?)
+                TrainingInitialization::Pretrained(self.model.context("missing --model")?)
             };
-            let auto = self.settings.batch == Some(-1);
-            request.options.pretrain |= pretrain;
+            TrainingRequest::new(init, self.data.context("missing --data")?)
+        };
+        request.options.pretrain |= pretrain;
+        if !matches!(request.initialization, TrainingInitialization::Resume(_)) {
+            let batch = self.settings.batch;
             request.options.audio.update(self.audio);
             self.settings.apply(&mut request.options)?;
             self.runtime.apply(&mut request.options);
             if let Some(epochs) = self.epochs {
                 request.options.epochs = epochs;
             }
-            if auto {
-                request.options.batch_size =
-                    crate::autobatch::select(&request, self.device, !self.quiet && !self.json)?;
+            if let Some(batch) = batch {
+                request.options.batch_size = match batch {
+                    -1 => {
+                        crate::autobatch::select(&request, self.device, !self.quiet && !self.json)?
+                    }
+                    1.. => usize::try_from(batch)?,
+                    _ => anyhow::bail!("batch must be a positive integer or -1"),
+                };
             }
-            request
-        };
+        }
         request.dry_run = self.dry_run;
         if let Some(project) = self.project {
             request.run_root = project;
@@ -381,8 +325,11 @@ impl TrainArgs {
         }
         let selected = self.device.selected();
         let device = selected.resolve()?;
-        let mut output = progress::Output::new(self.json, self.quiet, selected);
-        runtime::train_with(request, device, |event| output.update(event))?;
+        runtime::train_with(
+            request,
+            device,
+            progress::reporter(self.json, self.quiet, selected),
+        )?;
         Ok(())
     }
 }
@@ -473,11 +420,10 @@ impl ValArgs {
             task == ModelTask::Detect || (self.iou.is_none() && self.max_detections.is_none()),
             "--iou and --max-detections require a detector"
         );
-        if auto_threads {
-            crate::set_threads(crate::inference_threads(id, self.compute.selected()))?;
-        }
-        let (model, dataset) = source.load_on_device(self.compute.prepare()?)?;
-        let predictor = self.compute.configure(model)?;
+        let runtime = self.compute.selected();
+        let device = runtime.prepare(auto_threads.then_some(id))?;
+        let (model, dataset) = source.load_on_device(device)?;
+        let predictor = runtime.configure(model)?;
         let result = waylon::training::evaluate(
             &predictor,
             &dataset,
@@ -494,11 +440,6 @@ impl ValArgs {
                 split: self.split,
             },
         )?;
-        if self.json {
-            crate::print_pretty_json(&result)?;
-        } else {
-            crate::stdout(|out| writeln!(out, "{result}"))?;
-        }
-        Ok(())
+        crate::print_report(self.json, &result, |out| writeln!(out, "{result}"))
     }
 }

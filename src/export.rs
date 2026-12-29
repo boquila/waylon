@@ -11,16 +11,16 @@ use std::{
 };
 
 use anyhow::{Context, ensure};
-use burn::tensor::{
-    Tensor, TensorData,
-    activation::{sigmoid, softmax},
-};
+use burn::tensor::Tensor;
 use burn_store::{ModuleSnapshot, SafetensorsStore};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use serde::Serialize;
 
-use crate::{ModelId, ModelTask, Predictor, Result, models::Output, predictor::values};
+use crate::{
+    ModelId, ModelTask, Predictor, Result, features::FeatureBatch, models::Output,
+    predictor::values,
+};
 
 mod detection;
 mod format;
@@ -136,7 +136,7 @@ fn snapshot(
 ) -> Result<Option<detection::Verifier>> {
     let cfg = predictor.audio_config();
     let batch = options.batch;
-    let [bins, frames] = predictor.input_size();
+    let frames = cfg.frames();
     let samples = cfg.window_samples();
     let mut rng = ChaCha8Rng::seed_from_u64(42);
     let mut wave = Vec::new();
@@ -145,22 +145,14 @@ fn snapshot(
             .checked_mul(batch)
             .context("waveform batch too large")?,
     )?;
-    let mut features = Vec::new();
-    features.try_reserve_exact(
-        (bins * frames)
-            .checked_mul(batch)
-            .context("feature batch too large")?,
-    )?;
+    let mut features = FeatureBatch::new(&predictor.frontend, batch);
     for _ in 0..batch {
         let start = wave.len();
         wave.extend((0..samples).map(|_| rng.random_range(-0.15f32..0.15)));
-        features.extend(predictor.frontend.extract(&wave[start..])?);
+        features.push(&wave[start..])?;
     }
     write_floats(&dir.join("waveform.f32"), &wave)?;
-    let x = Tensor::from_data(
-        TensorData::new(features, [batch, 1, bins, frames]),
-        &predictor.device,
-    );
+    let x = Tensor::from_data(features.take()?, &predictor.device);
     let mut shapes = Shapes::new();
     let mut detector = None;
     record(dir, &mut shapes, "spectrogram", x.clone())?;
@@ -172,18 +164,19 @@ fn snapshot(
         match output {
             Output::Logits(logits) => {
                 record(dir, &mut shapes, "label", logits.clone())?;
-                let scores = if predictor.task() == ModelTask::Classify {
-                    softmax(logits, 1)
-                } else {
-                    sigmoid(logits)
-                };
+                let scores = predictor.task().probabilities(logits);
                 record(dir, &mut shapes, "scores", scores)?;
             }
             Output::Frames(logits) => {
                 // Preserve every time step. Interval stitching spans windows
                 // and belongs to the caller of the waveform graph.
                 record(dir, &mut shapes, "label", logits.clone())?;
-                record(dir, &mut shapes, "scores", sigmoid(logits))?;
+                record(
+                    dir,
+                    &mut shapes,
+                    "scores",
+                    predictor.task().probabilities(logits),
+                )?;
             }
             Output::Dense(raw) => {
                 let [_, c, h, w] = raw.dims();
@@ -225,47 +218,30 @@ fn snapshot(
 }
 
 fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
-    for (name, script) in [
-        ("convert.py", include_str!("../tools/onnx/convert.py")),
-        ("deployment.py", include_str!("../tools/onnx/deployment.py")),
-        ("frontend.py", include_str!("../tools/onnx/frontend.py")),
-        (
-            "frontend_floor.py",
-            include_str!("../tools/onnx/frontend_floor.py"),
-        ),
-        (
-            "frontend_ast.py",
-            include_str!("../tools/onnx/frontend_ast.py"),
-        ),
-        (
-            "frontend_v2.py",
-            include_str!("../tools/onnx/frontend_v2.py"),
-        ),
-        ("compact.py", include_str!("../tools/onnx/compact.py")),
-        ("mobilenet.py", include_str!("../tools/onnx/mobilenet.py")),
-        ("fmn.py", include_str!("../tools/onnx/fmn.py")),
-        (
-            "transformer.py",
-            include_str!("../tools/onnx/transformer.py"),
-        ),
-        (
-            "efficientnet_dual.py",
-            include_str!("../tools/onnx/efficientnet_dual.py"),
-        ),
-        (
-            "efficientnet.py",
-            include_str!("../tools/onnx/efficientnet.py"),
-        ),
-        ("net2d.py", include_str!("../tools/onnx/net2d.py")),
-        ("yolo11.py", include_str!("../tools/onnx/yolo11.py")),
-        (
-            "efficientnet_v2.py",
-            include_str!("../tools/onnx/efficientnet_v2.py"),
-        ),
-        ("detection.py", include_str!("../tools/onnx/detection.py")),
-    ] {
-        fs::write(dir.join(name), script)?;
+    // The embedded source and its filename in the staged package must agree.
+    macro_rules! scripts {
+        ($($name:literal),+ $(,)?) => {
+            $(fs::write(dir.join($name), include_str!(concat!("../tools/onnx/", $name)))?;)+
+        };
     }
+    scripts![
+        "convert.py",
+        "deployment.py",
+        "frontend.py",
+        "frontend_floor.py",
+        "frontend_ast.py",
+        "frontend_v2.py",
+        "compact.py",
+        "mobilenet.py",
+        "fmn.py",
+        "transformer.py",
+        "efficientnet_dual.py",
+        "efficientnet.py",
+        "net2d.py",
+        "yolo11.py",
+        "efficientnet_v2.py",
+        "detection.py",
+    ];
     let script = crate::python::script(python, &dir.join("convert.py"))?;
     crate::python::run(script, "ONNX conversion or verification")
 }

@@ -39,17 +39,7 @@ fn last_stage_updates_its_weights_and_statistics_after_resume() -> Result<()> {
     let p = Project::demo("classify");
     let data = "demo/data.yaml";
     let initial = "runs/base/exports/last.bpk";
-    p.run(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        data,
-        "--name",
-        "base",
-        "--epochs",
-        "1",
-    ]);
+    p.train("tiny-cnn", data, &["--name", "base", "--epochs", "1"]);
     let tune = |name, stages, epochs| {
         [
             "train",
@@ -66,9 +56,7 @@ fn last_stage_updates_its_weights_and_statistics_after_resume() -> Result<()> {
             "--ema",
         ]
     };
-    let bad = p.invoke(&tune("bad", "4", "1"));
-    assert!(!bad.status.success());
-    assert!(String::from_utf8_lossy(&bad.stderr).contains("1 to 3"));
+    p.reject(&tune("bad", "4", "1"), "1 to 3");
     assert!(!p.path().join("runs/bad").exists());
     p.run(&tune("tuned", "1", "1"));
     p.run(&[

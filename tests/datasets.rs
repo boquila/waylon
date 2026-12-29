@@ -411,9 +411,18 @@ fn inspect_infers_clip_tasks_and_accepts_explicit_tags() -> Result<()> {
         ..Default::default()
     };
     assert!(inspect_with_options(&csv, options).is_err());
-    fs::write(&csv, "path,labels\na.wav,click\n")?;
-    assert_eq!(inspect(&csv, false, 1)?.task, ModelTask::Tag);
-    assert_eq!(Dataset::load(&csv)?.task, ModelTask::Tag);
+    for (column, task) in [
+        ("labels", ModelTask::Tag),
+        ("tag", ModelTask::Tag),
+        ("class", ModelTask::Classify),
+        ("event_label", ModelTask::Classify),
+    ] {
+        fs::write(&csv, format!("file,{column}\na.wav,click\n"))?;
+        assert_eq!(inspect(&csv, false, 1)?.task, task);
+        assert_eq!(Dataset::load(&csv)?.task, task);
+    }
+    fs::write(&csv, "path,label,tag\na.wav,click,click\n")?;
+    assert!(Dataset::load(&csv).is_err());
     fs::write(&csv, "path,class_id\na.wav,0\n")?;
     assert!(format!("{:#}", Dataset::load(&csv).unwrap_err()).contains("names table in data.yaml"));
     Ok(())

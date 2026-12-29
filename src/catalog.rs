@@ -1,6 +1,13 @@
 //! Public names are shared by the CLI, dataset manifests and saved models.
 
-use crate::models::{Family, ast};
+use crate::{
+    AudioConfig,
+    models::{
+        Family,
+        ast::Variant::{Base, Tiny},
+        efficientnet::Variant::{B0, B3},
+    },
+};
 use clap::ValueEnum;
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -72,48 +79,6 @@ impl ModelTask {
     }
 }
 
-catalog_enum! {
-    /// A reusable audio backbone. The task is selected by the dataset or the artifact.
-    pub enum ModelId {
-        /// Three small convolutional stages for fast experiments.
-        TinyCnn = "tiny-cnn",
-        /// Depthwise separable convolutions with pointwise channel mixing.
-        DsCnn = "ds-cnn",
-        /// A small residual network.
-        ResNet = "resnet",
-        /// Audio Spectrogram Transformer with three attention heads per block.
-        AstTiny = "ast-tiny",
-        /// Audio Spectrogram Transformer with twelve attention heads per block.
-        AstBase = "ast-base",
-        /// Four 5×5 convolution blocks, temporal max + mean and a dense embedding.
-        Cnn6 = "cnn6",
-        /// Depthwise MobileNet V1 audio encoder with global average pooling.
-        MobileNetV1 = "mobilenet-v1",
-        /// EfficientAT MobileNetV3 at 0.4 width for compact audio tagging.
-        Mn04 = "mn04",
-        /// Full-width EfficientAT MobileNetV3 with a 1,280-unit hidden layer.
-        Mn10 = "mn10",
-        /// Frame-wise MobileNetV3 at 0.4 width with a 40 ms output step.
-        Fmn04 = "fmn04",
-        /// Frame-wise MobileNetV3 at full width with a 40 ms output step.
-        Fmn10 = "fmn10",
-        /// Coordinate convolutions, temporal self-attention and a skip decoder.
-        Net2d = "net2d",
-        /// Nano three-scale detector on log-floor mel spectrograms.
-        Yolo11n = "yolo11n",
-        /// Small three-scale detector on log-floor mel spectrograms.
-        Yolo11s = "yolo11s",
-        /// EfficientNet-B0 with a single input channel.
-        EfficientNetB0 = "efficientnet-b0",
-        /// EfficientNet-B3 with a single input channel.
-        EfficientNetB3 = "efficientnet-b3",
-        /// EfficientNetV2-S with generalized mean pooling and two attention heads.
-        EfficientNetV2S = "efficientnet-v2-s",
-        /// Two-resolution mel input, inverted bottlenecks and a pooled 1024-D vector.
-        EfficientNetDual = "efficientnet-dual",
-    }
-}
-
 // A checkpoint's source and available heads are one decision.
 enum Download {
     Unavailable,
@@ -121,29 +86,76 @@ enum Download {
     Converted(&'static [ModelTask]),
 }
 
-impl ModelId {
-    const fn download(self) -> Download {
-        use ModelTask::{Classify, Detect, Embeddings, Segment, Tag};
-        match self {
-            Self::Cnn6 => Download::Official(&[Tag]),
-            Self::Fmn04 | Self::Fmn10 => Download::Official(&[Segment, Embeddings]),
-            Self::Mn04
-            | Self::Mn10
-            | Self::MobileNetV1
-            | Self::AstBase
-            | Self::EfficientNetV2S
-            | Self::EfficientNetDual => Download::Official(&[Tag, Classify, Embeddings]),
-            Self::EfficientNetB3 => Download::Converted(&[Classify, Tag, Embeddings]),
-            Self::Net2d | Self::Yolo11s => Download::Converted(&[Detect]),
-            Self::TinyCnn
-            | Self::DsCnn
-            | Self::ResNet
-            | Self::AstTiny
-            | Self::Yolo11n
-            | Self::EfficientNetB0 => Download::Unavailable,
+macro_rules! model_catalog {
+    ($($(#[$help:meta])* $id:ident = $name:literal => $family:expr, $preset:ident, $download:expr;)+) => {
+        catalog_enum! {
+            /// A reusable audio backbone. The task is selected by the dataset or the artifact.
+            pub enum ModelId { $($(#[$help])* $id = $name,)+ }
         }
-    }
 
+        impl ModelId {
+            pub(crate) const fn family(self) -> Family {
+                match self { $(Self::$id => $family,)+ }
+            }
+
+            /// Architecture defaults for training and packing a checkpoint.
+            pub fn audio_config(self) -> AudioConfig {
+                match self { $(Self::$id => AudioConfig::$preset(),)+ }
+            }
+
+            const fn download(self) -> Download {
+                match self { $(Self::$id => $download,)+ }
+            }
+        }
+    };
+}
+
+use Download::{Converted, Official, Unavailable};
+use ModelTask::{Classify, Detect, Embeddings, Segment, Tag};
+const CLIP: Download = Official(&[Tag, Classify, Embeddings]);
+const FRAME: Download = Official(&[Segment, Embeddings]);
+const CLASSIFIER: Download = Converted(&[Classify, Tag, Embeddings]);
+
+model_catalog! {
+    /// Three small convolutional stages for fast experiments.
+    TinyCnn = "tiny-cnn" => Family::Compact, default, Unavailable;
+    /// Depthwise separable convolutions with pointwise channel mixing.
+    DsCnn = "ds-cnn" => Family::Compact, default, Unavailable;
+    /// A small residual network.
+    ResNet = "resnet" => Family::Compact, default, Unavailable;
+    /// Audio Spectrogram Transformer with three attention heads per block.
+    AstTiny = "ast-tiny" => Family::Ast(Tiny), ast_tiny, Unavailable;
+    /// Audio Spectrogram Transformer with twelve attention heads per block.
+    AstBase = "ast-base" => Family::Ast(Base), ast, CLIP;
+    /// Four 5×5 convolution blocks, temporal max + mean and a dense embedding.
+    Cnn6 = "cnn6" => Family::Cnn6, cnn6, Official(&[Tag]);
+    /// Depthwise MobileNet V1 audio encoder with global average pooling.
+    MobileNetV1 = "mobilenet-v1" => Family::MobileNetV1, mobilenet_v1, CLIP;
+    /// EfficientAT MobileNetV3 at 0.4 width for compact audio tagging.
+    Mn04 = "mn04" => Family::MobileNetV3, efficient_mel, CLIP;
+    /// Full-width EfficientAT MobileNetV3 with a 1,280-unit hidden layer.
+    Mn10 = "mn10" => Family::MobileNetV3, efficient_mel, CLIP;
+    /// Frame-wise MobileNetV3 at 0.4 width with a 40 ms output step.
+    Fmn04 = "fmn04" => Family::MobileNetV3, frame_mel, FRAME;
+    /// Frame-wise MobileNetV3 at full width with a 40 ms output step.
+    Fmn10 = "fmn10" => Family::MobileNetV3, frame_mel, FRAME;
+    /// Coordinate convolutions, temporal self-attention and a skip decoder.
+    Net2d = "net2d" => Family::Net2d, net2d, Converted(&[Detect]);
+    /// Nano three-scale detector on log-floor mel spectrograms.
+    Yolo11n = "yolo11n" => Family::Yolo11, yolo11, Unavailable;
+    /// Small three-scale detector on log-floor mel spectrograms.
+    Yolo11s = "yolo11s" => Family::Yolo11, yolo11, Converted(&[Detect]);
+    /// EfficientNet-B0 with a single input channel.
+    EfficientNetB0 = "efficientnet-b0" => Family::EfficientNet(B0), efficientnet_b3, Unavailable;
+    /// EfficientNet-B3 with a single input channel.
+    EfficientNetB3 = "efficientnet-b3" => Family::EfficientNet(B3), efficientnet_b3, CLASSIFIER;
+    /// EfficientNetV2-S with generalized mean pooling and two attention heads.
+    EfficientNetV2S = "efficientnet-v2-s" => Family::EfficientNetV2S, efficientnet_v2_s, CLIP;
+    /// Two-resolution mel input, inverted bottlenecks and a pooled 1024-D vector.
+    EfficientNetDual = "efficientnet-dual" => Family::EfficientNetDual, efficientnet_dual, CLIP;
+}
+
+impl ModelId {
     /// The authors' checkpoint and class table are available for download.
     pub const fn has_official_weights(self) -> bool {
         matches!(self.download(), Download::Official(_))
@@ -180,7 +192,7 @@ impl ModelId {
     pub const fn supports_fp16(self) -> bool {
         matches!(
             self.family(),
-            Family::Ast(ast::Variant::Base) | Family::EfficientNet(_) | Family::EfficientNetV2S
+            Family::Ast(Base) | Family::EfficientNet(_) | Family::EfficientNetV2S
         )
     }
 

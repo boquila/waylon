@@ -1,4 +1,4 @@
-use super::{Job, JsonOutput, persist, save, show_embeddings, stage, visit_predictions};
+use super::{Job, Output, persist, save, show_embeddings, stage, visit_predictions};
 use serde::Serialize;
 use std::io::{self, BufWriter, Read, Seek, Write};
 use tempfile::NamedTempFile;
@@ -17,10 +17,10 @@ pub(super) fn scores(
     windows: WindowOptions,
     jobs: &[Job],
     skip_errors: bool,
-    json: &mut JsonOutput,
+    output: &mut Output<'_>,
 ) -> Result<()> {
     let names = predictor.class_names();
-    let capture = json.requested();
+    let capture = output.needs_json();
     visit_predictions(
         jobs,
         windows.batch,
@@ -49,7 +49,7 @@ pub(super) fn scores(
         },
         |job, row| {
             let count = row.count;
-            row.finish(job, json, None, |out| {
+            row.finish(job, output, None, |out| {
                 writeln!(
                     out,
                     "{}  {count} rows × {} classes",
@@ -66,10 +66,10 @@ pub(super) fn embeddings(
     mut windows: WindowOptions,
     jobs: &[Job],
     skip_errors: bool,
-    json: &mut JsonOutput,
+    output: &mut Output<'_>,
 ) -> Result<()> {
     // Text and SVG only display a dimension and window count.
-    let capture = json.requested();
+    let capture = output.needs_json();
     windows.patch_embeddings &= capture || jobs.iter().any(|job| job.output.is_some());
     visit_predictions(
         jobs,
@@ -112,7 +112,7 @@ pub(super) fn embeddings(
             for value in &mut sum {
                 *value /= count as f32;
             }
-            row.finish(job, json, Some(&sum), |out| {
+            row.finish(job, output, Some(&sum), |out| {
                 writeln!(out, "{}", job.path.display())?;
                 show_embeddings(out, count, sum.len())
             })
@@ -165,7 +165,7 @@ impl Windows {
     fn finish(
         self,
         job: &Job,
-        json: &mut JsonOutput,
+        output: &mut Output<'_>,
         embedding: Option<&[f32]>,
         summary: impl FnOnce(&mut dyn Write) -> io::Result<()>,
     ) -> Result<bool> {
@@ -181,10 +181,10 @@ impl Windows {
                 Some(path) => persist(temp, path)?,
                 None => temp.into_file(),
             };
-            if json.requested() {
+            if output.needs_json() {
                 // Each destination supplies its own newline.
                 let bytes = file.stream_position()? - 1;
-                return json.write(
+                return output.write(
                     &job.path,
                     |out| {
                         file.rewind()?;
@@ -195,6 +195,6 @@ impl Windows {
                 );
             }
         }
-        json.summary(summary)
+        output.summary(summary)
     }
 }

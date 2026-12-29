@@ -1,5 +1,5 @@
 use super::{Dataset, Event, Interval, Issue, Recording};
-use crate::{ModelTask, Result, audio::is_audio_path, features::AudioConfig, validation::Split};
+use crate::{AudioConfig, ModelTask, Result, artifact, audio::is_audio_path, validation::Split};
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -433,33 +433,25 @@ fn index(root: PathBuf, manifest: Manifest, mode: Mode) -> Result<Index> {
         audio.validate()?;
     }
     let names = manifest.names.map(parse_names).transpose()?;
-    let read_split = |sources| RawSplit::read(&root, sources, task, names.as_deref());
-    let mut train = if let Some(source) = manifest.train {
-        let split = read_split(source).context("invalid train split")?;
-        ensure!(
-            !split.records.is_empty(),
-            "training split contains no supported audio"
-        );
-        split
-    } else {
-        ensure!(
-            matches!(mode, Mode::Validate(_) | Mode::Inspect(_)),
-            "dataset needs a train split"
-        );
-        RawSplit::default()
+    let read_split = |name, sources: Option<Sources>| {
+        sources
+            .map(|source| RawSplit::read(&root, source, task, names.as_deref()))
+            .transpose()
+            .with_context(|| format!("invalid {name} split"))
+            .map(Option::unwrap_or_default)
     };
-    let mut val = manifest
-        .val
-        .map(read_split)
-        .transpose()
-        .context("invalid val split")?
-        .unwrap_or_default();
-    let mut test = manifest
-        .test
-        .map(read_split)
-        .transpose()
-        .context("invalid test split")?
-        .unwrap_or_default();
+    let has_train = manifest.train.is_some();
+    ensure!(
+        has_train || !matches!(mode, Mode::Train { .. }),
+        "dataset needs a train split"
+    );
+    let mut train = read_split("train", manifest.train)?;
+    ensure!(
+        !has_train || !train.records.is_empty(),
+        "training split contains no supported audio"
+    );
+    let mut val = read_split("val", manifest.val)?;
+    let mut test = read_split("test", manifest.test)?;
     ensure!(
         !train.records.is_empty() || !val.records.is_empty() || !test.records.is_empty(),
         "dataset needs a nonempty train, val or test split"
@@ -485,11 +477,7 @@ fn index(root: PathBuf, manifest: Manifest, mode: Mode) -> Result<Index> {
             "nc differs from the number of class names"
         );
     }
-    let ids = class_names
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (n.as_str(), i))
-        .collect();
+    let ids = artifact::class_indices(&class_names);
     let overlaps = find_overlaps([("train", &train), ("val", &val), ("test", &test)])?;
     let mut directories = Vec::new();
     let mut groups = BTreeMap::new();
@@ -541,52 +529,43 @@ struct RawEvent {
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Row {
-    #[serde(alias = "file", alias = "filename")]
     path: PathBuf,
-    #[serde(
-        alias = "class",
-        alias = "class_name",
-        alias = "event_label",
-        alias = "tag"
-    )]
     label: Option<String>,
     labels: Option<String>,
     class_id: Option<usize>,
     confidence: Option<f32>,
-    #[serde(alias = "group_id")]
     group: Option<String>,
-    #[serde(alias = "start", alias = "onset")]
     start_time: Option<f32>,
-    #[serde(alias = "end", alias = "offset")]
     end_time: Option<f32>,
-    #[serde(alias = "low_hz")]
     low_freq: Option<f32>,
-    #[serde(alias = "high_hz")]
     high_freq: Option<f32>,
 }
 
-const LABELS: [&str; 7] = [
-    "label",
-    "tag",
-    "class",
-    "class_name",
-    "event_label",
-    "labels",
-    "class_id",
-];
-const TIMES: [[&str; 3]; 2] = [
-    ["start_time", "start", "onset"],
-    ["end_time", "end", "offset"],
-];
-const BANDS: [[&str; 2]; 2] = [["low_freq", "low_hz"], ["high_freq", "high_hz"]];
+// Resolve aliases before both task inference and row deserialization.
+fn column(header: &str) -> &str {
+    match header {
+        "filename" | "file" => "path",
+        "class" | "class_name" | "event_label" | "tag" => "label",
+        "group_id" => "group",
+        "start" | "onset" => "start_time",
+        "end" | "offset" => "end_time",
+        "low_hz" => "low_freq",
+        "high_hz" => "high_freq",
+        other => other,
+    }
+}
+
+const LABELS: [&str; 3] = ["label", "labels", "class_id"];
+const TIMES: [&str; 2] = ["start_time", "end_time"];
+const BANDS: [&str; 2] = ["low_freq", "high_freq"];
 
 fn infer_task(headers: &csv::StringRecord) -> Option<ModelTask> {
-    let has = |names: &[&str]| headers.iter().any(|name| names.contains(&name));
-    if BANDS.iter().any(|names| has(names)) {
+    let has = |names: &[&str]| headers.iter().any(|name| names.contains(&column(name)));
+    if has(&BANDS) {
         Some(ModelTask::Detect)
-    } else if TIMES.iter().any(|names| has(names)) {
+    } else if has(&TIMES) {
         Some(ModelTask::Segment)
-    } else if has(&["tag", "labels"]) {
+    } else if headers.iter().any(|name| matches!(name, "tag" | "labels")) {
         Some(ModelTask::Tag)
     } else if has(&LABELS) {
         None
@@ -613,7 +592,7 @@ fn table_rows(
     let mut columns = headers
         .iter()
         .enumerate()
-        .filter(|(_, h)| matches!(*h, "filename" | "file" | "path"));
+        .filter(|(_, h)| column(h) == "path");
     let (Some((column, _)), None) = (columns.next(), columns.next()) else {
         bail!(
             "{} needs exactly one path, file or filename column",
@@ -824,7 +803,7 @@ impl RawSplit {
 
     fn csv(&mut self, file: &Path, task: ModelTask, names: Option<&[String]>) -> Result<()> {
         let mut reader = table_reader(file, task == ModelTask::Segment)?;
-        let headers = reader.headers()?.clone();
+        let headers: csv::StringRecord = reader.headers()?.iter().map(column).collect();
         let labels = headers.iter().filter(|h| LABELS.contains(h)).count();
         ensure!(
             labels == usize::from(task != ModelTask::Embeddings),
@@ -840,18 +819,10 @@ impl RawSplit {
             );
         }
         if matches!(task, ModelTask::Segment | ModelTask::Detect) {
-            for aliases in TIMES {
+            for field in TIMES.into_iter().chain(BANDS) {
+                let present = headers.iter().any(|h| h == field);
                 ensure!(
-                    headers.iter().any(|h| aliases.contains(&h)),
-                    "missing {} column in {}",
-                    aliases[0],
-                    file.display()
-                );
-            }
-            for [field, alias] in BANDS {
-                let present = headers.iter().any(|h| h == field || h == alias);
-                ensure!(
-                    present == (task == ModelTask::Detect),
+                    present == task.label_columns().contains(&field),
                     "{} {field} column in {}",
                     if present { "unexpected" } else { "missing" },
                     file.display()

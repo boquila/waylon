@@ -4,11 +4,7 @@
 use crate::DeviceSelection;
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
-use std::{
-    io::Write,
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::{io::Write, path::PathBuf};
 use waylon::{
     ModelId, ModelSpec, ModelTask, Result,
     dataset::Dataset,
@@ -39,27 +35,11 @@ pub fn run_probe() -> Result<()> {
 }
 
 fn measure(probe: &Probe) -> Result<Option<usize>> {
-    let mut child = Command::new(std::env::current_exe()?)
-        .arg("__batch-probe")
-        .env(
-            "RAYON_NUM_THREADS",
-            rayon::current_num_threads().to_string(),
-        )
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+    let output = crate::run_worker(&["__batch-probe"], rayon::current_num_threads(), probe)
         .context("starting a batch size probe")?;
-    let write = child
-        .stdin
-        .take()
-        .context("missing probe stdin")?
-        .write_all(&serde_json::to_vec(probe)?);
-    let output = child.wait_with_output()?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
-        write?;
         let actual = stdout
             .lines()
             .rev()

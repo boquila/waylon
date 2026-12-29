@@ -267,6 +267,10 @@ impl Ast {
         Self::pool(self.tokens(x, true).0)
     }
 
+    pub(super) fn spatial(&self, x: Tensor<4>) -> Tensor<4> {
+        self.encode(x).0
+    }
+
     /// Map `[batch, 1, frequency, time]` to normalized spatial tokens and the
     /// mean of the two special tokens, with shapes `[B, C, F, T]` and `[B, C]`.
     pub fn encode(&self, x: Tensor<4>) -> (Tensor<4>, Tensor<2>) {
@@ -332,7 +336,10 @@ mod tests {
         spec.audio.stride = 0.32;
         let cpu = Device::flex();
         let mut net = spec.init(&cpu)?;
-        net.encoder.ast.as_mut().unwrap().blocks.truncate(1);
+        let crate::models::Encoder::ast(encoder) = &mut net.encoder else {
+            panic!("expected AST");
+        };
+        encoder.blocks.truncate(1);
         let full = Predictor::from_parts(spec.clone(), net.clone(), Default::default(), cpu)?;
         let graph = full.with_thresholds(full.options())?.with_gpu_graph(true)?;
         let eager =

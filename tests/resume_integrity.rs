@@ -13,16 +13,6 @@ use waylon::{
 const LAST: &str = "runs/train/checkpoints/last";
 const TRAIN: &[&str] = &["train", "--architecture", "tiny-cnn", "--data", "demo"];
 
-fn reject(p: &Project, args: &[&str], expected: &str) {
-    let output = p.invoke(args);
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "waylon {args:?} should fail");
-    assert!(
-        error.contains(expected) && !error.contains("panicked"),
-        "{error}"
-    );
-}
-
 #[test]
 fn resume_finishes_an_interrupted_promotion_and_repairs_stale_exports() -> Result<()> {
     let p = Project::demo("classify");
@@ -88,7 +78,7 @@ fn missing_historical_winner_resets_the_baseline_even_if_export_fails() -> Resul
     fs::remove_file(&export)?;
     fs::create_dir(&export)?;
     let args = ["train", "--resume", LAST, "--epochs", "3"];
-    reject(&p, &args, "saving ");
+    p.reject(&args, "saving ");
     let fallback: Value = serde_json::from_slice(&fs::read(&last)?)?;
     assert_eq!(fallback["state"]["best_epoch"], 2);
     assert_eq!(
@@ -116,7 +106,7 @@ fn resume_and_validation_reject_reordered_checkpoint_labels() -> Result<()> {
         &["train", "--resume", LAST, "--epochs", "2", "--dry-run"][..],
         &["val", "--checkpoint", LAST],
     ] {
-        reject(&p, args, "class names or order");
+        p.reject(args, "class names or order");
     }
     Ok(())
 }
@@ -126,8 +116,7 @@ fn training_and_distillation_require_a_positive_finite_float32_rate() -> Result<
     let p = Project::demo("classify");
     for rate in ["1e40", "1e-50"] {
         let expected = "learning rate must be finite and positive in float32";
-        reject(
-            &p,
+        p.reject(
             &[TRAIN, &["--learning-rate", rate, "--dry-run"]].concat(),
             expected,
         );
@@ -152,8 +141,7 @@ fn a_nonfinite_final_optimizer_step_cannot_publish_a_checkpoint() {
     let p = Project::demo("classify");
     // Both arguments fit f32 individually. Their product in AdamW overflows
     // after the only loss has already been checked.
-    reject(
-        &p,
+    p.reject(
         &[
             TRAIN,
             &[

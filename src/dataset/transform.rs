@@ -1,4 +1,4 @@
-use super::{Dataset, Event, Interval, Recording, manifest};
+use super::{Dataset, Event, Interval, Recording, ResampleReport, manifest};
 use crate::{
     ModelId, ModelTask, Result,
     audio::{Audio, AudioSource, MAX_WAV_SAMPLES},
@@ -195,16 +195,16 @@ pub fn convert_with_options(
     }
     if !dry_run {
         write_output(out_dir, |stage| {
-            let clips = match window_size {
-                Some(seconds) => Clips::Tags {
+            let output = match (to, window_size) {
+                (ModelTask::Tag, Some(seconds)) => AudioOutput::TagWindows {
                     seconds,
                     report: &mut report,
                 },
-                None if to == ModelTask::Classify => Clips::Events(padding),
-                None => Clips::Whole,
+                (ModelTask::Classify, _) => AudioOutput::Crops(padding),
+                (ModelTask::Detect | ModelTask::Segment, _) => AudioOutput::Reference,
+                _ => AudioOutput::Copy,
             };
-            let copy = !matches!(to, ModelTask::Detect | ModelTask::Segment);
-            write_dataset(stage, &index, to, copy, clips)
+            write_dataset(stage, &index, to, output)
         })?;
     }
     Ok(report)
@@ -215,10 +215,13 @@ fn check_source(record: &Recording, frontend: Option<&AudioConfig>) -> Result<()
     record.check_bounds(info.source_samples, info.source_rate, frontend)
 }
 
-pub(super) enum Clips<'a> {
-    Whole,
-    Events(f32),
-    Tags {
+/// One policy determines file creation, grouping and provenance for every split.
+pub(super) enum AudioOutput<'a> {
+    Reference,
+    Copy,
+    Resample(&'a mut ResampleReport),
+    Crops(f32),
+    TagWindows {
         seconds: f32,
         report: &'a mut TransformReport,
     },
@@ -379,18 +382,6 @@ fn relative_path(directory: &Path, file: &Path) -> Result<String> {
     })
 }
 
-/// All conversions and new splits use the same CSV and file mapping. Keeping
-/// split manifests beside the staged directory preserves relative references.
-pub(super) fn write_dataset(
-    stage: &Path,
-    index: &manifest::Index,
-    to: ModelTask,
-    copy: bool,
-    clips: Clips<'_>,
-) -> Result<()> {
-    write_mapped(stage, index, to, clips, copy.then_some(copy_audio))
-}
-
 fn copy_audio(record: &Recording, stage: &Path, id: &str) -> Result<String> {
     let ext = record
         .path
@@ -402,34 +393,34 @@ fn copy_audio(record: &Recording, stage: &Path, id: &str) -> Result<String> {
     Ok(file)
 }
 
-/// Keep annotations, groups and provenance identical for copied and rewritten audio.
-pub(super) fn write_mapped(
+/// Split manifests beside the staged directory preserve relative references.
+pub(super) fn write_dataset(
     stage: &Path,
     index: &manifest::Index,
     to: ModelTask,
-    mut clips: Clips<'_>,
-    mut write_audio: Option<impl FnMut(&Recording, &Path, &str) -> Result<String>>,
+    mut output: AudioOutput<'_>,
 ) -> Result<()> {
     let dataset = &index.dataset;
     let stage = &fs::canonicalize(stage)?;
-    let root = fs::canonicalize(&index.root)?;
-    let crop = matches!(clips, Clips::Events(_));
+    let crop = matches!(output, AudioOutput::Crops(_));
+    let clips = crop || matches!(output, AudioOutput::TagWindows { .. });
     let mut groups = BTreeSet::new();
-    if !matches!(clips, Clips::Whole) {
+    if clips {
         groups.extend(index.groups.values());
     }
-    let mut provenance = if write_audio.is_some() {
-        Some(BufWriter::new(fs::File::create(
-            stage.join("sources.jsonl"),
-        )?))
-    } else {
-        None
+    let names = match to {
+        ModelTask::Embeddings => &[][..],
+        _ => dataset.class_names.as_slice(),
     };
+    let mut provenance = (!matches!(output, AudioOutput::Reference))
+        .then(|| fs::File::create(stage.join("sources.jsonl")))
+        .transpose()?
+        .map(BufWriter::new);
     for (split, records) in dataset.splits() {
         if records.is_empty() || (crop && output_count(records, to) == 0) {
             continue;
         }
-        if write_audio.is_some() {
+        if provenance.is_some() {
             fs::create_dir(stage.join(split))?;
         }
         let mut csv = csv::Writer::from_path(stage.join(format!("{split}.csv")))?;
@@ -437,22 +428,28 @@ pub(super) fn write_mapped(
         for (i, record) in records.iter().enumerate() {
             let id = format!("{split}/{i:06}");
             // Generated recording groups must not alias an explicit group in any split.
-            let mut fallback = String::new();
-            if !matches!(clips, Clips::Whole) && !index.groups.contains_key(&record.path) {
-                fallback.clone_from(&id);
-                while groups.contains(&fallback) {
-                    fallback.push('_');
+            let mut generated;
+            let group = match index.groups.get(&record.path) {
+                Some(group) => group.as_str(),
+                None if clips => {
+                    generated = id.clone();
+                    while groups.contains(&generated) {
+                        generated.push('_');
+                    }
+                    &generated
                 }
-            }
-            let group = index.groups.get(&record.path).unwrap_or(&fallback).as_str();
+                None => "",
+            };
             // Referenced split CSVs can point outside the manifest directory.
-            let original = relative_path(&root, &record.path).unwrap_or_else(|_| {
-                record
-                    .path
-                    .file_name()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
+            let original = provenance.as_ref().map(|_| {
+                relative_path(&index.root, &record.path).unwrap_or_else(|_| {
+                    record
+                        .path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
             });
             let mut source = |file: &str, samples: Option<[usize; 2]>| -> Result<()> {
                 let Some(provenance) = &mut provenance else {
@@ -467,102 +464,107 @@ pub(super) fn write_mapped(
                 writeln!(provenance)?;
                 Ok(())
             };
-            if let Clips::Tags { seconds, report } = &mut clips {
-                report.tag_windows(
-                    record,
-                    dataset.audio.as_ref(),
-                    *seconds,
-                    |audio, samples, labels| {
-                        let file = format!("{id}-{:010}.wav", samples[0]);
-                        audio.write_wav(stage.join(&file))?;
-                        write_tags(&mut csv, &file, group, &dataset.class_names, labels.keys())?;
-                        source(&file, Some(samples))
-                    },
-                )?;
-            } else if let Clips::Events(padding) = clips {
-                crops::extract(
-                    record,
-                    dataset.audio.as_ref(),
-                    padding,
-                    Some((stage, &id)),
-                    |file, class_id, samples| {
-                        csv.write_record([file, group, &dataset.class_names[class_id]])?;
-                        source(file, Some(samples))
-                    },
-                )?;
-            } else {
-                let file = if let Some(write) = &mut write_audio {
-                    write(record, stage, &id)?
-                } else {
-                    relative_path(stage, &record.path)?
-                };
-                if to == ModelTask::Embeddings {
-                    csv.write_record([file.as_str(), group])?;
-                } else if to == ModelTask::Segment {
-                    if record.intervals.is_empty() {
-                        csv.write_record([file.as_str(), group, "", "", ""])?;
-                    }
-                    for interval in &record.intervals {
-                        csv.serialize((
-                            &file,
-                            group,
-                            &dataset.class_names[interval.class_id],
-                            interval.start_time,
-                            interval.end_time,
-                        ))?;
-                    }
-                } else if to == ModelTask::Detect {
-                    if record.events.is_empty() {
-                        csv.write_record([file.as_str(), group, "", "", "", "", ""])?;
-                    }
-                    for event in &record.events {
-                        csv.serialize((
-                            &file,
-                            group,
-                            &dataset.class_names[event.class_id],
-                            event.start_time,
-                            event.end_time,
-                            event.low_freq,
-                            event.high_freq,
-                        ))?;
-                    }
-                } else {
-                    write_tags(
-                        &mut csv,
-                        &file,
-                        group,
-                        &dataset.class_names,
-                        record.labels.iter(),
-                    )?;
+            let file = match &mut output {
+                AudioOutput::Reference => relative_path(stage, &record.path)?,
+                AudioOutput::Copy => copy_audio(record, stage, &id)?,
+                AudioOutput::Resample(report) => {
+                    let file = format!("{id}.wav");
+                    report.process(record, dataset.audio.as_ref(), Some(&stage.join(&file)))?;
+                    file
                 }
-                source(&file, None)?;
-            }
+                AudioOutput::TagWindows { seconds, report } => {
+                    report.tag_windows(
+                        record,
+                        dataset.audio.as_ref(),
+                        *seconds,
+                        |audio, samples, labels| {
+                            let file = format!("{id}-{:010}.wav", samples[0]);
+                            audio.write_wav(stage.join(&file))?;
+                            write_tags(&mut csv, &[&file, group], names, labels.keys())?;
+                            source(&file, Some(samples))
+                        },
+                    )?;
+                    continue;
+                }
+                AudioOutput::Crops(padding) => {
+                    crops::extract(
+                        record,
+                        dataset.audio.as_ref(),
+                        *padding,
+                        Some((stage, &id)),
+                        |file, class_id, samples| {
+                            csv.write_record([file, group, &names[class_id]])?;
+                            source(file, Some(samples))
+                        },
+                    )?;
+                    continue;
+                }
+            };
+            record.write_labels(&mut csv, &[&file, group], to, names)?;
+            source(&file, None)?;
         }
         csv.flush()?;
     }
     if let Some(writer) = &mut provenance {
         writer.flush()?;
     }
-    let names = if to == ModelTask::Embeddings {
-        &[][..]
-    } else {
-        &dataset.class_names
-    };
     manifest::write(stage, to, names, dataset.audio.clone(), true)
+}
+
+impl Recording {
+    /// Demo tables start with the path. Transformed splits also include a group.
+    pub(super) fn write_labels(
+        &self,
+        csv: &mut csv::Writer<fs::File>,
+        key: &[&str],
+        task: ModelTask,
+        names: &[String],
+    ) -> Result<()> {
+        match task {
+            ModelTask::Classify | ModelTask::Tag => {
+                write_tags(csv, key, names, self.labels.iter())?
+            }
+            ModelTask::Embeddings => csv.write_record(key)?,
+            _ if self.labels.is_empty() => {
+                csv.write_record(
+                    key.iter()
+                        .copied()
+                        .chain(std::iter::repeat_n("", task.label_columns().len())),
+                )?;
+            }
+            ModelTask::Segment => {
+                for e in &self.intervals {
+                    csv.serialize((key, &names[e.class_id], e.start_time, e.end_time))?;
+                }
+            }
+            ModelTask::Detect => {
+                for e in &self.events {
+                    csv.serialize((
+                        key,
+                        &names[e.class_id],
+                        e.start_time,
+                        e.end_time,
+                        e.low_freq,
+                        e.high_freq,
+                    ))?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 fn write_tags<'a>(
     csv: &mut csv::Writer<fs::File>,
-    file: &str,
-    group: &str,
+    key: &[&str],
     names: &[String],
     labels: impl ExactSizeIterator<Item = &'a usize>,
 ) -> Result<()> {
     if labels.len() == 0 {
-        csv.write_record([file, group, ""])?;
+        csv.serialize((key, ""))?;
     }
     for &id in labels {
-        csv.write_record([file, group, &names[id]])?;
+        csv.serialize((key, &names[id]))?;
     }
     Ok(())
 }

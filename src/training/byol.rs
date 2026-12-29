@@ -2,7 +2,7 @@
 //! Use a compact head and the fixed target decay from
 //! [BYOL-A](https://github.com/nttcslab/byol-a/blob/master/config.yaml).
 
-use super::ema;
+use super::{ema, normalize};
 use crate::{Device, Result, models::AudioNet};
 use anyhow::{Context, ensure};
 use burn::{
@@ -105,7 +105,6 @@ impl Target {
 fn symmetric_loss((p1, z1): (Tensor<2>, Tensor<2>), (p2, z2): (Tensor<2>, Tensor<2>)) -> Tensor<1> {
     // Sum both directions per pair. The squared distance also handles zero
     // vectors, for which the unit-vector cosine identity does not hold.
-    let normalize = |x: Tensor<2>| x.clone() / x.square().sum_dim(1).clamp_min(1e-12).sqrt();
     let distance = |p, z: Tensor<2>| {
         (normalize(p) - normalize(z.set_require_grad(false)))
             .square()

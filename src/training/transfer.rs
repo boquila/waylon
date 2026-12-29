@@ -1,5 +1,8 @@
 use super::BackboneTuning;
-use crate::{ModelId, ModelSpec, Result, models::AudioNet};
+use crate::{
+    ModelId, ModelSpec, Result, artifact,
+    models::{AudioNet, Encoder},
+};
 use anyhow::ensure;
 use burn::{
     module::{Module, ModuleVisitor, Param},
@@ -9,7 +12,6 @@ use burn::{
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
 
 /// New class initialization is invariant to class order and to adding labels.
 pub(super) fn seed_classifier(net: &mut AudioNet, spec: &ModelSpec, seed: u64) {
@@ -105,16 +107,11 @@ pub(super) fn transfer(
     source: AudioNet,
     old: &ModelSpec,
 ) -> Result<()> {
-    let old_ids: HashMap<_, _> = old
-        .class_names
-        .iter()
-        .enumerate()
-        .map(|(i, name)| (name, i))
-        .collect();
+    let old_ids = artifact::class_indices(&old.class_names);
     let mut ids: Vec<_> = spec
         .class_names
         .iter()
-        .map(|name| old_ids.get(name).copied())
+        .map(|name| old_ids.get(name.as_str()).copied())
         .collect();
     // A temporal head takes channel vectors directly. It shares no dense
     // weights with an EfficientAT clip head, even when class names overlap.
@@ -147,16 +144,16 @@ pub(super) fn transfer(
         std::mem::swap(&mut new.heat, &mut prev.heat);
         *new = prev;
     }
-    let mut encoder = source.encoder;
-    if let (Some(new), Some(previous)) = (&mut net.encoder.yolo11, encoder.yolo11.take()) {
-        return new.transfer_from(*previous, &ids);
+    match (&mut net.encoder, source.encoder) {
+        (Encoder::yolo11(new), Encoder::yolo11(prev)) => new.transfer_from(*prev, &ids)?,
+        (Encoder::net2d(new), Encoder::net2d(mut prev)) => {
+            ids.push(Some(old.class_names.len())); // background
+            conv(&mut new.classifier, &prev.classifier, &ids)?;
+            std::mem::swap(&mut new.classifier, &mut prev.classifier);
+            *new = prev;
+        }
+        (new, prev) => *new = prev,
     }
-    if let (Some(new), Some(prev)) = (&mut net.encoder.net2d, &mut encoder.net2d) {
-        ids.push(Some(old.class_names.len())); // background
-        conv(&mut new.classifier, &prev.classifier, &ids)?;
-        std::mem::swap(&mut new.classifier, &mut prev.classifier);
-    }
-    net.encoder = encoder;
     Ok(())
 }
 
@@ -179,12 +176,12 @@ pub(super) fn tune(net: &mut AudioNet, id: ModelId, mode: BackboneTuning) -> Res
             net.classifier_hidden.visit(&mut Initialize);
             net.prototypes.visit(&mut Initialize);
             net.multihead.visit(&mut Initialize);
-            if let Some(model) = &mut net.encoder.yolo11 {
+            if let Encoder::yolo11(model) = &mut net.encoder {
                 model.freeze_first(id.backbone_stages());
                 return Ok(());
             }
             net.encoder = net.encoder.clone().freeze();
-            if let Some(model) = &mut net.encoder.net2d {
+            if let Encoder::net2d(model) = &mut net.encoder {
                 model.classifier = model.classifier.clone().unfreeze();
                 model.size = model.size.clone().unfreeze();
             }
@@ -239,8 +236,10 @@ mod tests {
         let d = Device::flex().autodiff();
         let old_spec = ModelSpec::new(ModelId::Net2d, ModelTask::Detect, vec!["old".into()]);
         let mut old = old_spec.init(&d)?;
-        let classifier = &mut old.encoder.net2d.as_mut().unwrap().classifier;
-        classifier.bias = Some(Param::from_data([-3., 5.], &d));
+        let Encoder::net2d(source) = &mut old.encoder else {
+            panic!("expected Net2d");
+        };
+        source.classifier.bias = Some(Param::from_data([-3., 5.], &d));
         let new_spec = ModelSpec::new(
             ModelId::Net2d,
             ModelTask::Detect,
@@ -248,9 +247,11 @@ mod tests {
         );
         let mut new = new_spec.init(&d)?;
         transfer(&mut new, &new_spec, old, &old_spec)?;
-        let classifier = &new.encoder.net2d.unwrap().classifier;
+        let Encoder::net2d(target) = new.encoder else {
+            panic!("expected Net2d");
+        };
         assert_eq!(
-            values(classifier.bias.as_ref().unwrap().val())?,
+            values(target.classifier.bias.as_ref().unwrap().val())?,
             [0., 0., 5.]
         );
         Ok(())

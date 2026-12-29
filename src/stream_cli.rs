@@ -1,11 +1,11 @@
-use crate::{InferenceDevice, Weights};
+use crate::{InferenceDevice, Weights, print_json_line};
 use anyhow::{Context, ensure};
 use clap::{Args, ValueEnum};
 use std::{
     io::{self, IsTerminal, Read},
     num::{NonZeroU32, NonZeroUsize},
 };
-use waylon::{LiveStream, ModelTask, Result, WindowOptions, WindowPrediction};
+use waylon::{LiveStream, ModelTask, Result, WindowOptions};
 
 #[derive(Clone, Copy, Debug, ValueEnum)]
 enum Format {
@@ -130,13 +130,6 @@ impl StreamArgs {
     }
 }
 
-fn emit(row: &WindowPrediction) -> Result<bool> {
-    crate::stdout(|out| {
-        serde_json::to_writer(&mut *out, row)?;
-        writeln!(out)
-    })
-}
-
 impl Format {
     fn read(self, mut input: impl Read, mut stream: LiveStream<'_>, block: usize) -> Result<()> {
         let width = match self {
@@ -179,7 +172,7 @@ impl Format {
             carry = count % width;
             bytes.copy_within(count - carry..count, 0);
             for row in stream.push(&pcm)? {
-                if !emit(&row)? {
+                if !print_json_line(&row)? {
                     return Ok(());
                 }
             }
@@ -190,7 +183,7 @@ impl Format {
         );
         ensure!(!empty, "no PCM samples on stdin");
         if let Some(row) = stream.finish()? {
-            emit(&row)?;
+            print_json_line(&row)?;
         }
         Ok(())
     }

@@ -1,7 +1,7 @@
-//! Choose file and folder destinations before loading a model. Combined JSON
+//! Choose file and folder destinations before loading a model. Combined
 //! reports are staged in the destination directory and committed only on success.
 
-use super::{FileArgs, Format, Job, persist, stage};
+use super::{FileArgs, FileOptions, Format, Job, Payload, persist, show, stage};
 use anyhow::{Context, ensure};
 use std::{
     collections::HashSet,
@@ -9,7 +9,12 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use tempfile::NamedTempFile;
-use waylon::{Result, audio::is_audio_path, dataset::is_recording_table, tables::RAVEN_SUFFIX};
+use waylon::{
+    AudioInfo, Prediction, Result,
+    audio::is_audio_path,
+    dataset::is_recording_table,
+    tables::{PredictionCsv, RAVEN_SUFFIX},
+};
 
 fn suffix(path: &Path) -> String {
     path.file_name()
@@ -289,49 +294,87 @@ pub(super) enum Console {
     Quiet,
 }
 
-struct Report {
-    file: BufWriter<NamedTempFile>,
-    path: PathBuf,
-    array: bool,
-    first: bool,
+enum Report {
+    Csv(Box<PredictionCsv<NamedTempFile>>),
+    Json {
+        file: BufWriter<NamedTempFile>,
+        array: bool,
+        first: bool,
+    },
 }
 
-pub(super) struct JsonOutput {
-    report: Option<Report>,
+pub(super) struct Output<'a> {
+    report: Option<(&'a Path, Report)>,
     collection: bool,
     console: Console,
+    files: FileOptions,
 }
 
-impl JsonOutput {
+impl<'a> Output<'a> {
     pub(super) fn new(
         collection: bool,
         console: Console,
-        destination: Destination<'_>,
+        destination: Destination<'a>,
+        files: FileOptions,
     ) -> Result<Self> {
-        let report = if let Destination::JsonReport(path) = destination {
-            let mut file = BufWriter::new(stage(path)?);
-            let array = suffix(path).ends_with(".json");
-            if array {
-                file.write_all(b"[")?;
+        let report = match destination {
+            Destination::CsvReport(path) => {
+                let table = files.csv(stage(path)?);
+                Some((path, Report::Csv(Box::new(table))))
             }
-            Some(Report {
-                file,
-                path: path.to_owned(),
-                array,
-                first: true,
-            })
-        } else {
-            None
+            Destination::JsonReport(path) => {
+                let mut file = BufWriter::new(stage(path)?);
+                let array = suffix(path).ends_with(".json");
+                if array {
+                    file.write_all(b"[")?;
+                }
+                Some((
+                    path,
+                    Report::Json {
+                        file,
+                        array,
+                        first: true,
+                    },
+                ))
+            }
+            _ => None,
         };
         Ok(Self {
             report,
             collection,
             console,
+            files,
         })
     }
 
-    pub(super) fn requested(&self) -> bool {
-        self.console == Console::Json || self.report.is_some()
+    pub(super) fn needs_json(&self) -> bool {
+        self.console == Console::Json || matches!(self.report, Some((_, Report::Json { .. })))
+    }
+
+    pub(super) fn prediction(
+        &mut self,
+        job: &Job,
+        prediction: &Prediction,
+        info: AudioInfo,
+    ) -> Result<bool> {
+        if let Some((_, Report::Csv(table))) = &mut self.report {
+            table.write(std::path::absolute(&job.path)?, prediction)?;
+        }
+        job.save_files(prediction, info, self.files)?;
+        let payload = Payload(prediction);
+        let collection = self.collection;
+        self.write(
+            &job.path,
+            |out| {
+                if collection {
+                    serde_json::to_writer(out, &payload)?;
+                } else {
+                    serde_json::to_writer_pretty(out, &payload)?;
+                }
+                Ok(())
+            },
+            |out| show(out, &job.path, prediction),
+        )
     }
 
     pub(super) fn write(
@@ -352,12 +395,12 @@ impl JsonOutput {
             }
             writeln!(out)
         };
-        if let Some(report) = &mut self.report {
-            if report.array && !report.first {
-                report.file.write_all(b",")?;
+        if let Some((_, Report::Json { file, array, first })) = &mut self.report {
+            if *array && !*first {
+                file.write_all(b",")?;
             }
-            write(&mut report.file)?;
-            report.first = false;
+            write(file)?;
+            *first = false;
         }
         if self.console == Console::Json {
             Ok(crate::stdout(write)? || self.report.is_some())
@@ -374,12 +417,19 @@ impl JsonOutput {
     }
 
     pub(super) fn finish(self) -> Result<()> {
-        if let Some(mut report) = self.report {
-            if report.array {
-                report.file.write_all(b"]\n")?;
-            }
-            let file = report.file.into_inner().map_err(|e| e.into_error())?;
-            persist(file, &report.path)?;
+        if let Some((path, report)) = self.report {
+            let file = match report {
+                Report::Csv(table) => table.finish()?,
+                Report::Json {
+                    mut file, array, ..
+                } => {
+                    if array {
+                        file.write_all(b"]\n")?;
+                    }
+                    file.into_inner().map_err(|e| e.into_error())?
+                }
+            };
+            persist(file, path)?;
         }
         Ok(())
     }

@@ -1,4 +1,4 @@
-use super::{Event, manifest, transform::write_output};
+use super::{Event, Recording, manifest, transform::write_output};
 use crate::{ModelTask, Result, audio::Audio, features::AudioConfig};
 use rand::{Rng, SeedableRng};
 use rand_chacha::ChaCha8Rng;
@@ -61,37 +61,24 @@ pub fn demo(out_dir: impl AsRef<Path>, task: ModelTask) -> Result<PathBuf> {
                     2 => &[0, 1],
                     _ => &[],
                 };
+                let mut record = Recording {
+                    path: dir.join(&file),
+                    labels: ids.to_vec(),
+                    intervals: Vec::new(),
+                    events: Vec::new(),
+                };
                 for &id in ids {
                     let event = sweep(&mut samples, config.sample_rate, id, &mut rng);
-                    if let Some(csv) = &mut annotations {
-                        if task == ModelTask::Detect {
-                            csv.serialize((
-                                &file,
-                                &names[id],
-                                event.start_time,
-                                event.end_time,
-                                event.low_freq,
-                                event.high_freq,
-                            ))?;
-                        } else if task == ModelTask::Segment {
-                            csv.serialize((&file, &names[id], event.start_time, event.end_time))?;
-                        } else {
-                            csv.write_record([&file, &names[id]])?;
-                        }
+                    match task {
+                        ModelTask::Detect => record.events.push(event),
+                        ModelTask::Segment => record.intervals.push(event.into()),
+                        _ => {}
                     }
                 }
-                if let Some(csv) = &mut annotations
-                    && ids.is_empty()
-                {
-                    if task == ModelTask::Detect {
-                        csv.write_record([file.as_str(), "", "", "", "", ""])?;
-                    } else if task == ModelTask::Segment {
-                        csv.write_record([file.as_str(), "", "", ""])?;
-                    } else {
-                        csv.write_record([file.as_str(), ""])?;
-                    }
+                if let Some(csv) = &mut annotations {
+                    record.write_labels(csv, &[&file], task, &names)?;
                 }
-                Audio::new(samples, config.sample_rate)?.write_wav(dir.join(file))?;
+                Audio::new(samples, config.sample_rate)?.write_wav(record.path)?;
             }
             if let Some(mut writer) = annotations {
                 writer.flush()?;

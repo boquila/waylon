@@ -82,13 +82,7 @@ fn ema_resumes_per_optimizer_step_and_drives_validation_and_export() -> Result<(
         val,
         p.run(&["val", "--model", MODEL, "--data", DATA, "--json"])
     );
-    p.run(&[
-        "export-checkpoint",
-        "--checkpoint",
-        LAST,
-        "--output",
-        "ema.bpk",
-    ]);
+    p.export_checkpoint(LAST, "ema.bpk");
     let predict = |model: &str| Model::new(p.path().join(model))?.inference(p.path().join(CLIP));
     let expected = predict("runs/full/exports/last.bpk")?;
     assert_eq!(predict(MODEL)?, expected);
@@ -118,9 +112,7 @@ fn ema_resumes_per_optimizer_step_and_drives_validation_and_export() -> Result<(
             "bad.bpk",
         ],
     ] {
-        let output = p.invoke(&args);
-        assert!(!output.status.success());
-        assert!(String::from_utf8_lossy(&output.stderr).contains("EMA checksum"));
+        p.reject(&args, "EMA checksum");
     }
     assert!(!p.path().join("bad.bpk").exists());
     Ok(())
@@ -129,26 +121,12 @@ fn ema_resumes_per_optimizer_step_and_drives_validation_and_export() -> Result<(
 #[test]
 fn ema_omits_the_contrastive_projector_and_preserves_a_frozen_encoder() -> Result<()> {
     let p = Project::demo("classify");
-    p.run(&[
-        "pretrain",
-        "--architecture",
+    p.pretrain(
         "tiny-cnn",
-        "--data",
         DATA,
-        "--epochs",
-        "1",
-        "--batch",
-        "8",
-        "--ema",
-        "--no-export",
-    ]);
-    p.run(&[
-        "export-checkpoint",
-        "--checkpoint",
-        LAST,
-        "--output",
-        "encoder.bpk",
-    ]);
+        &["--epochs", "1", "--batch", "8", "--ema", "--no-export"],
+    );
+    p.export_checkpoint(LAST, "encoder.bpk");
     let encoder = Model::new(p.path().join("encoder.bpk"))?;
     assert_eq!(encoder.task(), ModelTask::Embeddings);
     p.run(&[

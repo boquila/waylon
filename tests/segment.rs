@@ -1,37 +1,13 @@
-#[cfg(feature = "training")]
 mod common;
 
-use burn_store::{ModuleSnapshot, SafetensorsStore};
 #[cfg(feature = "training")]
 use common::Project;
+#[cfg(feature = "training")]
 use std::fs;
-use waylon::{
-    Audio, Device, ModelId, ModelSpec, ModelTask, PredictOptions, Predictor, Result, WindowOptions,
-    pack_weights_to,
-};
+use waylon::{Audio, ModelTask, Predictor, Result, WindowOptions};
 
 fn predictor(task: ModelTask) -> Result<Predictor> {
-    let dir = tempfile::tempdir()?;
-    let weights = dir.path().join("model.safetensors");
-    let manifest = weights.with_extension("json");
-    let model = weights.with_extension("bpk");
-    let mut spec = ModelSpec::new(ModelId::TinyCnn, task, vec!["a".into(), "b".into()]);
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.16;
-    spec.audio.n_bins = 32;
-    let device = Device::flex();
-    spec.init(&device)?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    pack_weights_to(spec.architecture, weights, manifest, &model)?;
-    Predictor::with_options_on_device(
-        model,
-        device,
-        PredictOptions {
-            confidence: 0.,
-            ..Default::default()
-        },
-    )
+    common::overlapping_predictor(task, &["a", "b"])
 }
 
 #[test]
@@ -95,35 +71,34 @@ fn typed_segments_require_a_segmentation_model() -> Result<()> {
 fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()> {
     let p = Project::demo("segment");
     let train = |name, cache, epochs| {
-        p.run(&[
-            "train",
-            "--architecture",
+        p.train(
             "tiny-cnn",
-            "--data",
             "demo",
-            "--name",
-            name,
-            "--epochs",
-            epochs,
-            "--batch",
-            "7",
-            "--window-size",
-            "0.16",
-            "--stride",
-            "0.087",
-            "--seed",
-            "7",
-            "--speed",
-            "0.1",
-            "--overlay",
-            "0.4",
-            "--median-frames",
-            "3",
-            "--hysteresis",
-            "0.75",
-            "--cache-mb",
-            cache,
-        ])
+            &[
+                "--name",
+                name,
+                "--epochs",
+                epochs,
+                "--batch",
+                "7",
+                "--window-size",
+                "0.16",
+                "--stride",
+                "0.087",
+                "--seed",
+                "7",
+                "--speed",
+                "0.1",
+                "--overlay",
+                "0.4",
+                "--median-frames",
+                "3",
+                "--hysteresis",
+                "0.75",
+                "--cache-mb",
+                cache,
+            ],
+        )
     };
     train("full", "8", "2");
     train("resume", "0", "1");
@@ -132,43 +107,26 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
     let saved = waylon::training::checkpoint_validation_options(p.path().join(last))?;
     assert_eq!(saved.median_frames, 3);
     assert_eq!(saved.hysteresis, 0.75);
-    for ratio in ["0", "1.1", "NaN"] {
-        let out = p.invoke(&["val", "--checkpoint", last, "--hysteresis", ratio]);
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("hysteresis"));
+    for (setting, invalid) in [("hysteresis", "1.1"), ("stride", "0.17")] {
+        for value in ["0", invalid, "NaN"] {
+            p.reject(
+                &["val", "--checkpoint", last, &format!("--{setting}"), value],
+                setting,
+            );
+        }
     }
-    assert_eq!(
-        p.run(&["val", "--checkpoint", last, "--json"]),
-        p.run(&[
-            "val",
-            "--model",
-            "runs/resume/exports/last.bpk",
-            "--data",
-            "demo",
-            "--median-frames",
-            "3",
-            "--hysteresis",
-            "0.75",
-            "--batch",
-            "7",
-            "--json",
-        ])
-    );
     assert_eq!(
         fs::read(p.path().join("runs/full/results.csv"))?,
         fs::read(p.path().join("runs/resume/results.csv"))?,
     );
-    let spaced = p.run(&["val", "--checkpoint", last, "--stride", "0.16", "--json"]);
-    assert_eq!(
-        spaced,
-        p.run(&[
+    let validate = |options: &[&str]| {
+        let checkpoint = ["val", "--checkpoint", last, "--json"];
+        let model = [
             "val",
             "--model",
             "runs/resume/exports/last.bpk",
             "--data",
             "demo",
-            "--stride",
-            "0.16",
             "--median-frames",
             "3",
             "--hysteresis",
@@ -176,14 +134,12 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
             "--batch",
             "7",
             "--json",
-        ])
-    );
-    assert_ne!(spaced, p.run(&["val", "--checkpoint", last, "--json"]));
-    for stride in ["0", "0.17", "NaN"] {
-        let out = p.invoke(&["val", "--checkpoint", last, "--stride", stride]);
-        assert!(!out.status.success());
-        assert!(String::from_utf8_lossy(&out.stderr).contains("stride"));
-    }
+        ];
+        let saved = p.run(&[&checkpoint[..], options].concat());
+        assert_eq!(saved, p.run(&[&model[..], options].concat()));
+        saved
+    };
+    assert_ne!(validate(&[]), validate(&["--stride", "0.16"]));
     for (name, budget) in [("cached", "8"), ("online", "0")] {
         let output = p.invoke(&[
             "train",
@@ -234,10 +190,10 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
         &annotations,
         original.replacen(first, &format!("{path_label},low,0,0.12"), 1),
     )?;
-    let changed = p.invoke(&["train", "--resume", last, "--epochs", "3"]);
-    assert!(!changed.status.success());
-    let error = String::from_utf8_lossy(&changed.stderr);
-    assert!(error.contains("training dataset has changed"), "{error}");
+    p.reject(
+        &["train", "--resume", last, "--epochs", "3"],
+        "training dataset has changed",
+    );
     Ok(())
 }
 
@@ -245,18 +201,19 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
 #[test]
 fn detector_options_fail_before_segmentation_starts() {
     let p = Project::demo("segment");
-    let output = p.invoke(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--epochs",
-        "1",
-        "--max-detections",
-        "5",
-    ]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("max-detections requires"));
+    p.reject(
+        &[
+            "train",
+            "--architecture",
+            "tiny-cnn",
+            "--data",
+            "demo",
+            "--epochs",
+            "1",
+            "--max-detections",
+            "5",
+        ],
+        "max-detections requires",
+    );
     assert!(!p.path().join("runs").exists());
 }

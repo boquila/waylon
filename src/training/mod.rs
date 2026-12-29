@@ -31,8 +31,19 @@ pub(crate) use transfer::linear as transfer_linear;
 
 use crate::{ModelId, ModelTask, Result, augmentation::AugmentConfig};
 use anyhow::ensure;
+use burn::tensor::Tensor;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+
+// Training and retrieval use the same zero-safe cosine convention.
+fn normalize(x: Tensor<2>) -> Tensor<2> {
+    x.clone() / x.square().sum_dim(1).clamp_min(1e-12).sqrt()
+}
+
+fn cosine_similarities(x: Tensor<2>) -> Tensor<2> {
+    let rows = normalize(x);
+    rows.clone().matmul(rows.transpose())
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -449,28 +460,22 @@ pub struct TrainingRequest {
 
 impl TrainingRequest {
     pub fn new(initialization: TrainingInitialization, data: impl Into<PathBuf>) -> Self {
-        Self {
-            initialization,
-            data: Some(data.into()),
-            options: TrainOptions::default(),
-            run_root: "runs".into(),
-            name: "train".into(),
-            dry_run: false,
-            resume_in_place: false,
-            resume_epochs: None,
-            resume_overrides: RuntimeOverrides::default(),
-        }
+        Self::with_data(initialization, Some(data.into()))
     }
 
     pub fn resume(checkpoint: impl Into<PathBuf>) -> Self {
+        Self::with_data(TrainingInitialization::Resume(checkpoint.into()), None)
+    }
+
+    fn with_data(initialization: TrainingInitialization, data: Option<PathBuf>) -> Self {
         Self {
-            initialization: TrainingInitialization::Resume(checkpoint.into()),
-            data: None,
+            resume_in_place: data.is_none(),
+            initialization,
+            data,
             options: TrainOptions::default(),
             run_root: "runs".into(),
             name: "train".into(),
             dry_run: false,
-            resume_in_place: true,
             resume_epochs: None,
             resume_overrides: RuntimeOverrides::default(),
         }

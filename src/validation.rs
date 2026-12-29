@@ -195,32 +195,13 @@ pub(crate) fn validate_by(
         ..options.postprocessing()
     };
 
-    // AP and the suggested operating point need the complete ranking. Only
-    // reported precision, recall and F1 use the caller's confidence cutoff.
-    let mut dataset_ids = Vec::new();
-    let detector;
-    let predictor = if task == ModelTask::Detect {
-        dataset_ids.resize(predictor.class_names().len(), None);
-        for (dataset_id, &model_id) in model_ids.iter().enumerate() {
-            dataset_ids[model_id] = Some(dataset_id);
-        }
-        // Only annotated classes may consume window or recording detection slots.
-        detector = predictor
-            .with_thresholds(PredictOptions {
-                confidence: 0.0,
-                iou: options.iou,
-            })?
-            .with_class_ids(&model_ids);
-        &detector
-    } else {
-        predictor
-    };
-    // Keep at most one group of summaries or unsuppressed event lists in
-    // memory. The predictor streams PCM and fills batches across file boundaries.
-    for group in recordings.chunks(options.batch) {
-        match task {
-            ModelTask::Classify | ModelTask::Tag => {
-                let subset = (task == ModelTask::Tag).then_some(model_ids.as_slice());
+    // Bound summaries and unsuppressed detections to one group. Inference
+    // can still fill batches across file boundaries within the group.
+    let groups = recordings.chunks(options.batch);
+    match task {
+        ModelTask::Classify | ModelTask::Tag => {
+            let subset = (task == ModelTask::Tag).then_some(model_ids.as_slice());
+            for group in groups {
                 let mut pooled = vec![RecordingScores::new(task)?; group.len()];
                 scores(group, windows, &mut |i, start, end, row| {
                     pooled[i].add(start, end, row, subset);
@@ -241,7 +222,9 @@ pub(crate) fn validate_by(
                     metrics.update_scores(&[id], &row)?;
                 }
             }
-            ModelTask::Segment => {
+        }
+        ModelTask::Segment => {
+            for group in groups {
                 let mut tracks = Vec::new();
                 tracks.resize_with(group.len(), || {
                     (
@@ -265,9 +248,23 @@ pub(crate) fn validate_by(
                     metrics.update_segments(&recording.intervals, &track.finish(), &frames)?;
                 }
             }
-            ModelTask::Detect => {
+        }
+        ModelTask::Detect => {
+            let mut dataset_ids = vec![None; predictor.class_names().len()];
+            for (dataset_id, &model_id) in model_ids.iter().enumerate() {
+                dataset_ids[model_id] = Some(dataset_id);
+            }
+            // AP and threshold tuning need the complete ranking, but only
+            // annotated classes may consume detection slots.
+            let detector = predictor
+                .with_thresholds(PredictOptions {
+                    confidence: 0.0,
+                    iou: options.iou,
+                })?
+                .with_class_ids(&model_ids);
+            for group in groups {
                 let paths = group.iter().map(|recording| &recording.path);
-                let results = predictor.inference_batch_with_info(paths, windows)?;
+                let results = detector.inference_batch_with_info(paths, windows)?;
                 for (recording, (prediction, info)) in group.iter().zip(results) {
                     recording.validate_info(info, predictor.audio_config())?;
                     let Prediction::Detections(mut predictions) = prediction else {
@@ -280,8 +277,8 @@ pub(crate) fn validate_by(
                     metrics.update_detections(&recording.events, &predictions)?;
                 }
             }
-            ModelTask::Embeddings => unreachable!(),
         }
+        ModelTask::Embeddings => unreachable!(),
     }
     match options.split {
         Split::Val => metrics.finish_validation(),

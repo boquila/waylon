@@ -1,7 +1,7 @@
 //! Replayable benchmark workloads. A sweep isolates each case in a fresh process.
 
 use crate::predict_cli::save_json;
-use crate::{DeviceSelection, InferenceDevice};
+use crate::{DeviceSelection, InferenceDevice, InferenceRuntime};
 use anyhow::{Context, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,6 @@ use std::{
     fs, io,
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    process::{Command, Stdio},
     time::Instant,
 };
 use waylon::{
@@ -115,11 +114,8 @@ struct Case {
     weights: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<PathBuf>,
-    device: DeviceSelection,
-    #[serde(default)]
-    fp16: bool,
-    #[serde(default)]
-    graph: bool,
+    #[serde(flatten)]
+    runtime: InferenceRuntime,
     #[serde(default)]
     threads: Option<NonZeroUsize>,
     batch: usize,
@@ -134,26 +130,34 @@ struct Case {
     prefetch: usize,
 }
 
+// Keep the flat report schema at the boundary. Only a validated input can run.
+enum Workload<'a> {
+    Predict(&'a Path),
+    #[cfg(feature = "training")]
+    Train(&'a Path),
+    #[cfg(feature = "training")]
+    TrainGenerated(ModelTask),
+}
+
 impl Case {
     fn thread_count(&self) -> usize {
         self.threads
             .map_or_else(rayon::current_num_threads, NonZeroUsize::get)
     }
 
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<Workload<'_>> {
+        let device = self.runtime.device;
+        let gpu_predict = self.mode == Mode::Predict && device.is_gpu();
         ensure!(
-            !self.graph || (self.mode == Mode::Predict && self.device.is_gpu()),
+            !self.runtime.graph || gpu_predict,
             "--graph requires GPU prediction"
         );
         ensure!(
-            !self.fp16
-                || (self.mode == Mode::Predict
-                    && self.device.is_gpu()
-                    && self.model.supports_fp16()),
+            !self.runtime.fp16 || (gpu_predict && self.model.supports_fp16()),
             "--fp16 requires GPU prediction with a supported model"
         );
         ensure!(
-            self.device != DeviceSelection::Auto,
+            device != DeviceSelection::Auto,
             "a saved benchmark must specify the measured CPU or GPU device"
         );
         ensure!(
@@ -164,36 +168,35 @@ impl Case {
                 && self.warmup.checked_add(self.runs).is_some(),
             "batch, runs, steps and workers must be positive and the run count must fit"
         );
-        self.device.check_build()?;
-        match self.mode {
-            Mode::Predict => ensure!(
-                self.weights.is_some() && self.data.is_none() && self.generated_task.is_none(),
-                "prediction needs --model"
-            ),
-            Mode::Train => {
-                ensure!(self.source.is_none(), "--source is for prediction only");
-                ensure!(
-                    cfg!(feature = "training"),
-                    "training benchmarks require --features training"
-                );
-                ensure!(
-                    self.generated_task.is_some() != self.data.is_some(),
-                    "choose a dataset or generated task"
-                );
-                if let Some(task) = self.generated_task {
-                    ensure!(
-                        self.model.supports(task),
-                        "{} does not support {task}",
-                        self.model
-                    );
-                    ensure!(
-                        task != ModelTask::Embeddings || self.batch >= 2,
-                        "contrastive learning requires batch >= 2"
-                    );
-                }
-            }
+        device.check_build()?;
+        if self.mode == Mode::Predict {
+            return self
+                .weights
+                .as_deref()
+                .filter(|_| self.data.is_none() && self.generated_task.is_none())
+                .map(Workload::Predict)
+                .context("prediction needs --model");
         }
-        Ok(())
+        ensure!(self.source.is_none(), "--source is for prediction only");
+        #[cfg(not(feature = "training"))]
+        anyhow::bail!("training benchmarks require --features training");
+        #[cfg(feature = "training")]
+        match (self.data.as_deref(), self.generated_task) {
+            (Some(path), None) => Ok(Workload::Train(path)),
+            (None, Some(task)) => {
+                ensure!(
+                    self.model.supports(task),
+                    "{} does not support {task}",
+                    self.model
+                );
+                ensure!(
+                    task != ModelTask::Embeddings || self.batch >= 2,
+                    "contrastive learning requires batch >= 2"
+                );
+                Ok(Workload::TrainGenerated(task))
+            }
+            _ => anyhow::bail!("choose a dataset or generated task"),
+        }
     }
 }
 
@@ -217,7 +220,7 @@ fn model_files(path: &Path) -> Result<Vec<PathBuf>> {
 }
 
 impl BenchArgs {
-    fn cases(&self, mut threads: Vec<NonZeroUsize>) -> Result<Vec<Case>> {
+    fn cases(&self, threads: &[NonZeroUsize]) -> Result<Vec<Case>> {
         let mode = self.mode.unwrap_or(Mode::Predict);
         let training = mode == Mode::Train;
         ensure!(
@@ -284,38 +287,38 @@ impl BenchArgs {
                 self.task.unwrap_or(ModelTask::Classify),
             ));
         }
-        let default = [if training { 4 } else { 1 }];
-        let batches = if self.batch.is_empty() {
-            default.as_slice()
-        } else {
-            &self.batch
+        let batches = match self.batch.as_slice() {
+            [] if training => &[4],
+            [] => &[1],
+            sizes => sizes,
         };
-        if threads.is_empty() && (training || !crate::auto_threads(&threads)) {
-            threads.push(NonZeroUsize::new(rayon::current_num_threads()).unwrap());
-        }
-        let device = self.compute.selected();
+        let defaults = BenchmarkOptions::default();
+        let warmup = self
+            .warmup
+            .unwrap_or(if training { 2 } else { defaults.warmup_runs });
+        let runs = self
+            .runs
+            .unwrap_or(if training { 5 } else { defaults.timed_runs });
+        let auto_threads = !training && crate::auto_threads(threads);
+        let runtime = self.compute.selected();
         let mut cases = Vec::new();
         for (model, weights, task) in models {
-            let automatic;
-            let threads = if threads.is_empty() {
-                automatic = [crate::inference_threads(model, device)];
-                automatic.as_slice()
-            } else {
-                &threads
+            let counts = match threads {
+                [] if auto_threads => &[crate::inference_threads(model, runtime.device)],
+                [] => &[NonZeroUsize::new(rayon::current_num_threads()).unwrap()],
+                counts => counts,
             };
             for &batch in batches {
-                cases.extend(threads.iter().map(|&count| Case {
+                cases.extend(counts.iter().map(|&count| Case {
                     mode,
                     model,
                     weights: weights.clone(),
                     source: self.source.clone(),
-                    device,
-                    fp16: self.compute.fp16,
-                    graph: self.compute.graph,
+                    runtime,
                     threads: Some(count),
                     batch,
-                    warmup: self.warmup.unwrap_or(if training { 2 } else { 3 }),
-                    runs: self.runs.unwrap_or(if training { 5 } else { 20 }),
+                    warmup,
+                    runs,
                     data: self.data.clone(),
                     generated_task: (training && self.data.is_none()).then_some(task),
                     steps: self.steps.unwrap_or(16),
@@ -339,11 +342,8 @@ enum PredictionInput {
 struct PredictionTiming {
     model: ModelId,
     task: ModelTask,
-    device: DeviceSelection,
-    #[serde(default)]
-    fp16: bool,
-    #[serde(default)]
-    graph: bool,
+    #[serde(flatten)]
+    runtime: InferenceRuntime,
     #[serde(default)]
     threads: usize,
     #[serde(default)]
@@ -383,18 +383,14 @@ fn source_audio(path: &Path, rate: u32, limit: usize) -> Result<(Audio, Predicti
     Ok((Audio::new(samples, rate)?, input))
 }
 
-fn predict(case: &Case) -> Result<PredictionTiming> {
-    let path = case.weights.as_ref().context("missing model")?;
+fn predict(case: &Case, path: &Path) -> Result<PredictionTiming> {
     let started = Instant::now();
-    let compute = InferenceDevice {
-        device: Some(case.device),
-        fp16: case.fp16,
-        graph: case.graph,
-    };
-    let device = compute.prepare()?;
+    let device = case.runtime.prepare(None)?;
     let device_setup_ms = started.elapsed().as_secs_f64() * 1000.;
     let load = Instant::now();
-    let predictor = compute.load_prepared(path.clone(), device, Default::default(), false)?;
+    let predictor =
+        case.runtime
+            .load_prepared(path.to_owned(), device, Default::default(), false)?;
     let model_load_host_ms = load.elapsed().as_secs_f64() * 1000.;
     ensure!(
         predictor.model_id() == case.model,
@@ -424,9 +420,7 @@ fn predict(case: &Case) -> Result<PredictionTiming> {
     Ok(PredictionTiming {
         model: case.model,
         task: predictor.task(),
-        device: case.device,
-        fp16: case.fp16,
-        graph: case.graph,
+        runtime: case.runtime,
         graph_replays: predictor.graph_replays(),
         threads: rayon::current_num_threads(),
         batch: case.batch,
@@ -517,28 +511,19 @@ fn generated(root: &Path, case: &Case, task: ModelTask) -> Result<PathBuf> {
 }
 
 #[cfg(feature = "training")]
-fn train(case: &Case) -> Result<Measurement> {
-    let workspace = tempfile::tempdir()?;
-    let data = match &case.data {
-        Some(path) => path.clone(),
-        None => generated(
-            workspace.path(),
-            case,
-            case.generated_task.context("missing generated task")?,
-        )?,
-    };
+fn train(case: &Case, data: &Path) -> Result<Measurement> {
     let init = match case.weights.clone() {
         Some(weights) => TrainingInitialization::Pretrained(weights),
         None => TrainingInitialization::Scratch(case.model),
     };
-    let dataset_fingerprint = benchmark_fingerprint(&data)?;
+    let dataset_fingerprint = benchmark_fingerprint(data)?;
     let mut request = TrainingRequest::new(init, data);
     request.options.batch_size = case.batch;
     request.options.epochs = case.warmup + case.runs;
     request.options.workers = case.workers;
     request.options.prefetch = case.prefetch;
     request.options.validation_enabled = false;
-    let stats = benchmark_training(request, case.device.resolve()?, case.steps)?;
+    let stats = benchmark_training(request, case.runtime.device.resolve()?, case.steps)?;
     ensure!(
         stats.model == case.model
             && stats.epoch_ms.len() == case.warmup + case.runs
@@ -595,6 +580,35 @@ struct Report {
 }
 
 impl Report {
+    fn baseline(&self, path: &Path) -> Result<Vec<Row>> {
+        let mut old: Self =
+            serde_json::from_slice(&fs::read(path)?).context("reading a saved Waylon benchmark")?;
+        ensure!(
+            old.failures.is_empty(),
+            "baseline has failed cases. Save a complete run before comparing"
+        );
+        ensure!(
+            old.schema == self.schema && old.release == self.release && !old.rows.is_empty(),
+            "comparison requires a nonempty report of the same format and build profile"
+        );
+        ensure!(
+            !old.rows.iter().any(|row| matches!(
+                &row.measurement,
+                Measurement::Predict(p) if p.input.is_none()
+            )),
+            "legacy prediction baseline has no audio fingerprint. Save a new baseline with --save"
+        );
+        if old.paths_relative_to_report {
+            let directory = path
+                .parent()
+                .context("missing benchmark report directory")?;
+            for input in old.inputs() {
+                *input = directory.join(&*input);
+            }
+        }
+        Ok(old.rows)
+    }
+
     fn inputs(&mut self) -> impl Iterator<Item = &mut PathBuf> {
         self.rows
             .iter_mut()
@@ -641,13 +655,15 @@ fn median_ms(times: &[f64]) -> f64 {
 }
 
 fn measure(case: Case, fingerprint: bool) -> Result<Row> {
-    case.validate()?;
-    let measurement = match case.mode {
-        Mode::Predict => Measurement::Predict(predict(&case)?),
+    let measurement = match case.validate()? {
+        Workload::Predict(weights) => Measurement::Predict(predict(&case, weights)?),
         #[cfg(feature = "training")]
-        Mode::Train => train(&case)?,
-        #[cfg(not(feature = "training"))]
-        Mode::Train => anyhow::bail!("training benchmarks require --features training"),
+        Workload::Train(data) => train(&case, data)?,
+        #[cfg(feature = "training")]
+        Workload::TrainGenerated(task) => {
+            let workspace = tempfile::tempdir()?;
+            train(&case, &generated(workspace.path(), &case, task)?)?
+        }
     };
     ensure!(
         case.thread_count() == rayon::current_num_threads(),
@@ -688,16 +704,8 @@ fn measure(case: Case, fingerprint: bool) -> Result<Row> {
     })
 }
 
-fn isolated(case: &Case) -> Result<Row> {
-    let mut child = Command::new(std::env::current_exe()?)
-        .args(["bench", "--worker"])
-        .env("RAYON_NUM_THREADS", case.thread_count().to_string())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    serde_json::to_writer(child.stdin.take().context("missing worker input")?, case)?;
-    let output = child.wait_with_output()?;
+fn isolated(case: &Case, baseline: Option<&Row>) -> Result<Row> {
+    let output = crate::run_worker(&["bench", "--worker"], case.thread_count(), case)?;
     let diagnostics = String::from_utf8_lossy(&output.stderr);
     ensure!(
         output.status.success(),
@@ -708,7 +716,11 @@ fn isolated(case: &Case) -> Result<Row> {
         output.status,
         diagnostics.trim()
     );
-    Ok(serde_json::from_slice(&output.stdout)?)
+    let mut row: Row = serde_json::from_slice(&output.stdout)?;
+    if let Some(old) = baseline {
+        row.compare(old)?;
+    }
+    Ok(row)
 }
 
 impl Row {
@@ -729,9 +741,7 @@ impl Row {
                     && p.inference.timed_runs == b.inference.timed_runs
                     && p.batch == b.batch
                     && (b.threads == 0 || p.threads == b.threads)
-                    && p.device == b.device
-                    && p.fp16 == b.fp16
-                    && p.graph == b.graph
+                    && p.runtime == b.runtime
                     && p.graph_replays == b.graph_replays
             }
             #[cfg(feature = "training")]
@@ -775,8 +785,8 @@ impl Row {
             Measurement::Predict(p) => format!(
                 "{}{}{}  cold {:.2} ms  first {:.2} ms  mean {:.2} ms  p50 {:.2} ms  p95 {:.2} ms",
                 p.task,
-                if p.fp16 { " FP16" } else { "" },
-                if p.graph {
+                if p.runtime.fp16 { " FP16" } else { "" },
+                if p.runtime.graph {
                     format!("  {} graph replays", p.graph_replays)
                 } else {
                     String::new()
@@ -805,7 +815,7 @@ impl Row {
                 out,
                 "{}  {}  batch {}  threads {}  {detail}\n  {:.1} windows/s  {:.1}× real time{delta}",
                 self.case.model,
-                self.case.device.label(),
+                self.case.runtime.device.label(),
                 self.case.batch,
                 self.case.thread_count(),
                 self.windows_per_second,
@@ -816,7 +826,7 @@ impl Row {
 }
 
 impl BenchArgs {
-    pub fn run(self, threads: Vec<NonZeroUsize>) -> Result<()> {
+    pub fn run(self, threads: &[NonZeroUsize]) -> Result<()> {
         ensure!(
             self.compare.is_none() || threads.is_empty(),
             "--compare uses saved thread counts. Omit --threads"
@@ -849,75 +859,41 @@ impl BenchArgs {
             rows: Vec::new(),
             failures: Vec::new(),
         };
-        let baseline = if let Some(path) = &self.compare {
-            let mut old: Report = serde_json::from_slice(&fs::read(path)?)
-                .context("reading a saved Waylon benchmark")?;
-            ensure!(
-                old.failures.is_empty(),
-                "baseline has failed cases. Save a complete run before comparing"
-            );
-            ensure!(
-                old.schema == report.schema
-                    && old.release == report.release
-                    && !old.rows.is_empty(),
-                "comparison requires a nonempty report of the same format and build profile"
-            );
-            ensure!(
-                !old.rows.iter().any(|row| matches!(
-                    &row.measurement,
-                    Measurement::Predict(p) if p.input.is_none()
-                )),
-                "legacy prediction baseline has no audio fingerprint. Save a new baseline with --save"
-            );
-            if old.paths_relative_to_report {
-                let directory = path
-                    .parent()
-                    .context("missing benchmark report directory")?;
-                for input in old.inputs() {
-                    *input = directory.join(&*input);
-                }
-            }
-            Some(old)
+        // Keep each replay paired with its own baseline, even when other rows fail.
+        let (baseline, fresh);
+        let cases: Vec<_> = if let Some(path) = &self.compare {
+            baseline = report.baseline(path)?;
+            baseline.iter().map(|row| (&row.case, Some(row))).collect()
         } else {
-            None
+            fresh = self.cases(threads)?;
+            fresh.iter().map(|case| (case, None)).collect()
         };
-        let auto_threads = crate::auto_threads(&threads);
-        let cases = match &baseline {
-            Some(old) => old.rows.iter().map(|r| r.case.clone()).collect(),
-            None => self.cases(threads)?,
-        };
-        for case in &cases {
+        for (case, _) in &cases {
             case.validate()?;
         }
         if !report.release {
             eprintln!("Debug build. Use --release for performance measurements.");
         }
-        if baseline.is_none()
-            && self.save.is_none()
-            && let [case] = cases.as_slice()
+        if self.save.is_none()
+            && let &[(case, None)] = cases.as_slice()
             && case.mode == Mode::Predict
         {
-            if auto_threads {
+            if crate::auto_threads(threads) {
                 crate::set_threads(case.threads.context("missing inference thread count")?)?;
             }
-            if self.json {
-                crate::print_pretty_json(&predict(case)?)?;
-            } else {
-                measure(case.clone(), false)?.display()?;
+            let row = measure(case.clone(), false)?;
+            match &row.measurement {
+                Measurement::Predict(timing) if self.json => crate::print_pretty_json(timing)?,
+                _ => {
+                    row.display()?;
+                }
             }
             return Ok(());
         }
         let mut regression = false;
         let mut print_rows = !self.json;
-        for (i, c) in cases.iter().enumerate() {
-            let old = baseline.as_ref().map(|b| &b.rows[i]);
-            let result = isolated(c).and_then(|mut row| {
-                if let Some(old) = old {
-                    row.compare(old)?;
-                }
-                Ok(row)
-            });
-            match result {
+        for (c, old) in cases {
+            match isolated(c, old) {
                 Ok(row) => {
                     if print_rows {
                         print_rows = row.display()?;

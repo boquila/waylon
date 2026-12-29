@@ -191,6 +191,9 @@ pub(super) fn stochastic_depth(x: Tensor<4>, drop_path: &Dropout) -> Tensor<4> {
 /// EfficientNet-B0 or B3 with a single-channel stem and no classifier.
 #[derive(Module, Debug)]
 pub struct EfficientNet {
+    #[cfg(feature = "training")]
+    #[module(skip)]
+    variant: Variant,
     stem: ConvNorm,
     blocks: Vec<MbConv>,
     top: ConvNorm,
@@ -198,8 +201,8 @@ pub struct EfficientNet {
 
 impl EfficientNet {
     #[cfg(feature = "training")]
-    pub(super) fn freeze_first(&mut self, variant: Variant, count: usize) {
-        let (_, stages) = variant.stages();
+    pub(super) fn freeze_first(&mut self, count: usize) {
+        let (_, stages) = self.variant.stages();
         let blocks = stages[..count].iter().map(|stage| stage.1).sum();
         super::tuning::freeze(&mut self.stem);
         super::tuning::freeze_first(&mut self.blocks, blocks);
@@ -230,6 +233,8 @@ impl EfficientNet {
             }
         }
         Self {
+            #[cfg(feature = "training")]
+            variant,
             stem,
             blocks,
             top: ConvNorm::pointwise(channels, variant.channels(), device),
@@ -353,7 +358,10 @@ mod tests {
         let mut spec = ModelSpec::new(ModelId::EfficientNetB0, ModelTask::Embeddings, vec![]);
         spec.folded_batch_norm = true;
         let model = spec.init(&d)?;
-        let mut stem = model.encoder.efficientnet.unwrap().stem;
+        let crate::models::Encoder::efficientnet(encoder) = model.encoder else {
+            panic!("expected EfficientNet");
+        };
+        let mut stem = encoder.stem;
         stem.conv.weight = Param::from_tensor(Tensor::ones(stem.conv.weight.dims(), &d));
         let input = Tensor::ones([2, 1, 5, 5], &d);
         let reference = stem.valid().forward(input.clone().without_autodiff());

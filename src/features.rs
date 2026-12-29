@@ -360,42 +360,42 @@ impl AudioConfig {
         (2.0 / (1.0 + (1.0 + 4.0 * time * time).sqrt())) as f32
     }
 
+    // Check geometry tied to upstream weights. Inference stride is always
+    // independent of the per-window transform.
+    fn validate_geometry(&self) -> Result<()> {
+        let (mut required, message) = match self.compression {
+            _ if self.framing == Framing::Clip => (
+                Self::yolo11(),
+                "clip framing requires the YOLO11 log-floor preset (3 s at 32 kHz, 2048 FFT, 375 hop, 256 mel bins from 50 to 15000 Hz)",
+            ),
+            Compression::Kaldi => return ast::validate(self),
+            Compression::DbImage => return v2::validate(self),
+            Compression::FrameMel => (
+                Self::frame_mel(),
+                "frame-mel requires its MobileNetV3 frontend geometry",
+            ),
+            Compression::EfficientMel => (
+                Self::efficient_mel(),
+                "efficient-mel requires its MobileNetV3 frontend geometry",
+            ),
+            Compression::DualPower => (
+                Self::efficientnet_dual(),
+                "dual-power needs two 96-band mel grids at 48 kHz",
+            ),
+            Compression::PcenDenoise => (
+                Self::net2d(),
+                "pcen-denoise requires the Net2d frontend geometry",
+            ),
+            _ => return Ok(()),
+        };
+        required.stride = self.stride;
+        ensure!(*self == required, "{message}");
+        Ok(())
+    }
+
     /// Validate dimensions and frequency limits before building a transform.
     pub fn validate(&self) -> Result<()> {
-        if self.framing == Framing::Clip {
-            floor::validate(self)?;
-        }
-        if self.compression == Compression::Kaldi {
-            ast::validate(self)?;
-        }
-        if self.compression.full_preemphasis() {
-            let (mut reference, name) = if self.compression == Compression::EfficientMel {
-                (Self::efficient_mel(), "efficient-mel")
-            } else {
-                (Self::frame_mel(), "frame-mel")
-            };
-            reference.stride = self.stride;
-            ensure!(
-                *self == reference,
-                "{name} requires its MobileNetV3 frontend geometry"
-            );
-        }
-        if self.compression == Compression::DualPower {
-            dual::validate(self)?;
-        }
-        if self.compression == Compression::DbImage {
-            v2::validate(self)?;
-        }
-        if self.compression == Compression::PcenDenoise {
-            let expected = Self {
-                stride: self.stride,
-                ..Self::net2d()
-            };
-            ensure!(
-                *self == expected,
-                "pcen-denoise requires the Net2d frontend geometry"
-            );
-        }
+        self.validate_geometry()?;
         ensure!(self.sample_rate > 0, "sample_rate must be positive");
         ensure!(
             self.window_size.is_finite() && self.window_samples() > 0,
@@ -661,12 +661,25 @@ impl Frontend {
     /// Extract frequency-major `[n_bins, frames]` features from one mono model
     /// window at `config.sample_rate`. Short inputs are right-padded with silence.
     pub fn extract(&self, window: &[f32]) -> Result<Vec<f32>> {
+        let padded = self.checked_pad(window)?;
+        let mut result = vec![0.; self.config.n_bins * self.config.frames()];
+        self.transform_window_into(padded, &mut result)?;
+        Ok(result)
+    }
+
+    /// Training workers write directly to their row in a preallocated batch.
+    #[cfg(feature = "training")]
+    pub(crate) fn extract_into(&self, window: &[f32], output: &mut [f32]) -> Result<()> {
+        self.transform_window_into(self.checked_pad(window)?, output)
+    }
+
+    fn checked_pad(&self, window: &[f32]) -> Result<Vec<f32>> {
         ensure!(
             window.len() <= self.config.window_samples(),
             "audio exceeds one model window"
         );
         ensure!(all_finite(window), "non-finite sample in model input");
-        self.transform_window(self.pad(window))
+        Ok(self.pad(window))
     }
 
     fn pad(&self, window: &[f32]) -> Vec<f32> {
@@ -684,12 +697,6 @@ impl Frontend {
             padded.copy_within(16_000..16_000 + left, 0);
         }
         padded
-    }
-
-    fn transform_window(&self, padded: Vec<f32>) -> Result<Vec<f32>> {
-        let mut result = vec![0.; self.config.n_bins * self.config.frames()];
-        self.transform_window_into(padded, &mut result)?;
-        Ok(result)
     }
 
     fn transform_window_into(&self, mut padded: Vec<f32>, result: &mut [f32]) -> Result<()> {

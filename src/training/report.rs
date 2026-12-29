@@ -3,7 +3,7 @@ use super::{
     checkpoint::{self, Epoch, State},
     evaluate::ValidationSummary,
 };
-use crate::{Device, ModelId, ModelSpec, ModelTask, Result};
+use crate::{Device, ModelTask, Result};
 use anyhow::{Context, ensure};
 use serde_json::{Value, json};
 use std::{
@@ -33,34 +33,7 @@ pub(super) fn begin(
     state: &State,
     device: &Device,
 ) -> Result<Report> {
-    // Serialize the original f32 fields directly, keeping short user-entered
-    // decimals. A one-key map for {last: N} works in JSON as well as YAML.
-    #[derive(serde::Serialize)]
-    struct Settings<'a> {
-        #[serde(skip_serializing_if = "Option::is_none")]
-        architecture: Option<ModelId>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        model: Option<&'a Path>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        pretrained: Option<ModelId>,
-        data: &'a Path,
-        #[serde(serialize_with = "serde_yaml::with::singleton_map_recursive::serialize")]
-        training: &'a super::TrainOptions,
-        spec: &'a ModelSpec,
-    }
-    let config = Settings {
-        architecture: (state.pretrained.is_none() && state.preset.is_none())
-            .then_some(state.spec.architecture),
-        model: state.pretrained.as_deref(),
-        pretrained: state.preset,
-        data: &state.data,
-        training: &state.options,
-        spec: &state.spec,
-    };
-    replace(&root.join("args.yaml"), |file| {
-        serde_yaml::to_writer(file, &config)?;
-        Ok(())
-    })?;
+    replace(&root.join("args.yaml"), |file| state.write_config(file))?;
     let environment = json!({
         "format": "waylon-training-run-v1",
         "crate_version": env!("CARGO_PKG_VERSION"),

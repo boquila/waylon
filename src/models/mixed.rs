@@ -1,9 +1,9 @@
 //! Mixed-precision inference. Only learned projections and selected encoder
 //! blocks change dtype. Keep normalization, public features and scores in FP32.
 
-use super::AudioNet;
+use super::{AudioNet, Encoder};
 use crate::Result;
-use anyhow::ensure;
+use anyhow::{bail, ensure};
 use burn::{
     module::{Module, ModuleMapper, Param},
     tensor::{DType, Device, Tensor},
@@ -29,19 +29,12 @@ impl AudioNet {
             device.supports_dtype(DType::F16),
             "this GPU does not support FP16 arithmetic"
         );
-        if let Some(ast) = &mut self.encoder.ast {
-            return ast.prepare_fp16();
-        }
-        ensure!(
-            self.prototypes.is_some() || self.multihead.is_some(),
-            "FP16 EfficientNet inference requires a prototype or multi-head classifier"
-        );
-        if let Some(head) = &mut self.prototypes {
+        match (&mut self.encoder, &mut self.prototypes, &mut self.multihead) {
+            (Encoder::ast(model), _, _) => model.prepare_fp16()?,
             // Directions were normalized in FP32 when preparing inference.
-            half(&mut head.weight);
-        }
-        if let Some(head) = &mut self.multihead {
-            head.prepare_fp16();
+            (_, Some(head), _) => half(&mut head.weight),
+            (_, _, Some(head)) => head.prepare_fp16(),
+            _ => bail!("FP16 EfficientNet inference requires a prototype or multi-head classifier"),
         }
         Ok(())
     }

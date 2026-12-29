@@ -1,6 +1,7 @@
 use super::Frontend;
 use crate::Result;
 use anyhow::Context;
+use burn::tensor::TensorData;
 use rayon::prelude::*;
 
 /// Bound simultaneous FFT work independently of the model batch size.
@@ -56,15 +57,8 @@ impl<'a> FeatureBatch<'a> {
     }
 
     fn flush(&mut self) -> Result<()> {
-        match self.pending.len() {
-            0 => return Ok(()),
-            1 if self.output.is_empty() => {
-                let values = self
-                    .frontend
-                    .transform_window(self.pending.pop().unwrap())?;
-                return self.push_features(values);
-            }
-            _ => {}
+        if self.pending.is_empty() {
+            return Ok(());
         }
         let cfg = self.frontend.config();
         let width = cfg.n_bins * cfg.frames();
@@ -85,9 +79,13 @@ impl<'a> FeatureBatch<'a> {
             .try_for_each(|(dst, pcm)| self.frontend.transform_window_into(pcm, dst))
     }
 
-    pub fn take(&mut self) -> Result<Vec<f32>> {
+    pub fn take(&mut self) -> Result<TensorData> {
         self.flush()?;
-        Ok(std::mem::take(&mut self.output))
+        let cfg = self.frontend.config();
+        let data = std::mem::take(&mut self.output);
+        let frames = cfg.frames();
+        let count = data.len() / (cfg.n_bins * frames);
+        Ok(TensorData::new(data, [count, 1, cfg.n_bins, frames]))
     }
 }
 
@@ -118,11 +116,13 @@ mod tests {
                 expected.extend(frontend.extract(&pcm)?);
             }
             let actual = pool.install(|| batch.take())?;
+            assert_eq!(actual.shape().as_slice(), [3, 1, cfg.n_bins, cfg.frames()]);
+            let actual = actual.as_slice::<f32>().unwrap();
             assert_eq!(expected.len(), actual.len(), "{id}");
             for (a, b) in actual.iter().zip(expected) {
                 assert_eq!(a.to_bits(), b.to_bits(), "{id}");
             }
-            assert!(batch.take()?.is_empty());
+            assert_eq!(batch.take()?.shape()[0], 0);
         }
         Ok(())
     }

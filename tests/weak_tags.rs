@@ -11,35 +11,34 @@ use waylon::{Predictor, Result, training::TrainingRequest};
 fn pooled_tag_training_preserves_recordings_on_disk_in_cache_and_on_resume() -> Result<()> {
     let p = Project::demo("tag");
     let run = |name, cache, epochs| {
-        p.run(&[
-            "train",
-            "--architecture",
+        p.train(
             "tiny-cnn",
-            "--data",
             "demo",
-            "--epochs",
-            epochs,
-            "--name",
-            name,
-            "--window-size",
-            "0.08",
-            "--batch",
-            "5",
-            "--bag-size",
-            "3",
-            "--balance",
-            "0.5",
-            "--cache-mb",
-            cache,
-            "--seed",
-            "7",
-            "--mixup",
-            "0.3",
-            "--asymmetric",
-            "--overlay",
-            "0.6",
-            "--json",
-        ])
+            &[
+                "--epochs",
+                epochs,
+                "--name",
+                name,
+                "--window-size",
+                "0.08",
+                "--batch",
+                "5",
+                "--bag-size",
+                "3",
+                "--balance",
+                "0.5",
+                "--cache-mb",
+                cache,
+                "--seed",
+                "7",
+                "--mixup",
+                "0.3",
+                "--asymmetric",
+                "--overlay",
+                "0.6",
+                "--json",
+            ],
+        )
     };
     run("direct", "1", "2");
     let output = run("spool", "0", "1");
@@ -120,9 +119,7 @@ fn bag_size_reaches_autobatch_and_is_exclusive_to_tags() {
     tags.run(&command);
     assert!(!tags.path().join("runs").exists());
     let other = Project::demo("classify");
-    let output = other.invoke(&command);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("bag-size requires a tag dataset"));
+    other.reject(&command, "bag-size requires a tag dataset");
 }
 
 #[test]
@@ -190,9 +187,7 @@ fn asymmetric_loss_is_reserved_for_multi_label_tasks() {
     let segments = Project::demo("segment");
     segments.run(&args);
     let other = Project::demo("classify");
-    let output = other.invoke(&args);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("asymmetric loss requires"));
+    other.reject(&args, "asymmetric loss requires");
     assert!(!other.path().join("runs").exists());
 }
 

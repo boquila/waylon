@@ -32,35 +32,10 @@ impl Encoder {
             (1..=total).contains(&n),
             "{id} supports 1 to {total} trailing stages"
         );
-        let count = total - n;
-        if count == 0 {
-            return Ok(());
-        }
         // Freeze the prefix only. Unfreezing the tail would enable intentionally
         // fixed parameters such as MobileNet's batch normalization scale.
-        if let Some(model) = &mut self.ast {
-            model.freeze_first(count);
-        } else if let Some(model) = &mut self.compact {
-            model.freeze_first(count);
-        } else if let Some(model) = &mut self.cnn6 {
-            model.freeze_first(count);
-        } else if let Some(model) = &mut self.fmn {
-            model.freeze_first(count);
-        } else if let Some(model) = &mut self.mobilenet {
-            model.freeze_first(count);
-        } else if let Some(model) = &mut self.efficientnet {
-            let Family::EfficientNet(variant) = id.family() else {
-                unreachable!("mismatched encoder family")
-            };
-            model.freeze_first(variant, count);
-        } else if let Some(model) = &mut self.efficientnet_v2 {
-            model.freeze_first(count);
-        } else if let Some(model) = &mut self.efficientnet_dual {
-            model.freeze_first(count);
-        } else if let Some(model) = &mut self.net2d {
-            model.freeze_first(count);
-        } else if let Some(model) = &mut self.yolo11 {
-            model.freeze_first(count);
+        if n < total {
+            self.freeze_first(total - n);
         }
         Ok(())
     }

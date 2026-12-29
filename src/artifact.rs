@@ -1,7 +1,7 @@
 //! Versioned, self-describing native Burnpack artifacts.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -9,7 +9,7 @@ use std::{
 use crate::{
     AudioConfig, Device, ModelId, ModelTask, Result,
     features::{Compression, Framing},
-    models::{AudioNet, Family, ast},
+    models::AudioNet,
     validation::{Split, ValidationOptions},
 };
 use anyhow::{Context, ensure};
@@ -115,24 +115,6 @@ pub struct ModelSpec {
 }
 
 impl ModelId {
-    /// Architecture defaults for training and packing a checkpoint.
-    pub fn audio_config(self) -> AudioConfig {
-        match self.family() {
-            Family::Compact => AudioConfig::default(),
-            Family::Ast(ast::Variant::Tiny) => AudioConfig::ast_tiny(),
-            Family::Ast(ast::Variant::Base) => AudioConfig::ast(),
-            Family::Cnn6 => AudioConfig::cnn6(),
-            Family::MobileNetV1 => AudioConfig::mobilenet_v1(),
-            Family::MobileNetV3 if self.is_efficient_at() => AudioConfig::efficient_mel(),
-            Family::MobileNetV3 => AudioConfig::frame_mel(),
-            Family::Net2d => AudioConfig::net2d(),
-            Family::Yolo11 => AudioConfig::yolo11(),
-            Family::EfficientNetV2S => AudioConfig::efficientnet_v2_s(),
-            Family::EfficientNetDual => AudioConfig::efficientnet_dual(),
-            Family::EfficientNet(_) => AudioConfig::efficientnet_b3(),
-        }
-    }
-
     pub fn from_burnpack(path: impl AsRef<Path>) -> Result<Self> {
         Ok(ModelSpec::from_burnpack(path)?.architecture)
     }
@@ -167,6 +149,15 @@ impl ModelId {
             .cloned()
             .unwrap_or_else(|| self.audio_config())
     }
+}
+
+/// Resolve exact label names in the supplied class order.
+pub(crate) fn class_indices(names: &[String]) -> HashMap<&str, usize> {
+    names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (name.as_str(), i))
+        .collect()
 }
 
 impl ModelSpec {

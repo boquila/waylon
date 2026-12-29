@@ -1,23 +1,16 @@
 #![cfg(feature = "training")]
 
-use burn_store::{ModuleSnapshot, SafetensorsStore};
-use std::{fs, path::Path, process::Command};
+mod common;
+
+use std::{fs, path::Path};
 use waylon::{
-    Audio, Device, Model, ModelId, ModelSpec, ModelTask, Result, WindowOptions, pack_weights_to,
+    Audio, Device, Model, ModelId, ModelSpec, ModelTask, Result, WindowOptions,
     training::{DistillMethod, DistillOptions, distill},
 };
 
 fn teacher(path: &Path, task: ModelTask) -> Result<ModelSpec> {
-    let mut spec = ModelSpec::new(ModelId::TinyCnn, task, vec!["z".into(), "a".into()]);
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.16;
-    spec.audio.n_bins = 32;
-    let weights = path.with_extension("safetensors");
-    let metadata = path.with_extension("json");
-    fs::write(&metadata, serde_json::to_vec(&spec)?)?;
-    spec.init(&Device::flex())?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    pack_weights_to(spec.architecture, weights, metadata, path)?;
+    let spec = common::tiny_spec(task, &["z", "a"], 0.16);
+    common::pack_model(path, &spec)?;
     Ok(spec)
 }
 
@@ -28,9 +21,7 @@ fn cli_trains_from_a_burnpack_alone_and_preserves_the_teacher() -> Result<()> {
     let spec = teacher(&source, ModelTask::Classify)?;
     let before = fs::read(&source)?;
     let invoke = |extra: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(dir.path())
-            .env("RAYON_NUM_THREADS", "2")
+        common::command(dir.path())
             .args([
                 "distill",
                 "--teacher",

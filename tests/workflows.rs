@@ -16,43 +16,32 @@ fn json(text: String) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|e| panic!("invalid JSON {text:?}: {e}"))
 }
 
-fn reject(p: &Project, args: &[&str], expected: &str) {
-    let output = p.invoke(args);
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(!output.status.success(), "waylon {args:?} should fail");
-    assert!(
-        error.contains(expected) && !error.contains("panicked"),
-        "{args:?} expected {expected:?}, got {error}"
-    );
-}
-
 #[test]
 fn classification_resume_matches_uninterrupted_training() -> Result<()> {
     let p = Project::demo("classify");
     let run = |name, epochs| {
-        p.run(&[
-            "train",
-            "--architecture",
+        p.train(
             "tiny-cnn",
-            "--data",
             DATA,
-            "--epochs",
-            epochs,
-            "--name",
-            name,
-            "--seed",
-            "12",
-            "--prefetch",
-            if name == "reference" { "0" } else { "2" },
-            "--batch",
-            "8",
-            "--accumulation",
-            "2",
-            "--workers",
-            "2",
-            "--mixup",
-            "0.5",
-        ])
+            &[
+                "--epochs",
+                epochs,
+                "--name",
+                name,
+                "--seed",
+                "12",
+                "--prefetch",
+                if name == "reference" { "0" } else { "2" },
+                "--batch",
+                "8",
+                "--accumulation",
+                "2",
+                "--workers",
+                "2",
+                "--mixup",
+                "0.5",
+            ],
+        )
     };
     run("train", "1");
     p.run(&[
@@ -82,16 +71,11 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
         ("tiny-cnn", "--architecture tiny-cnn"),
         ("mobilenet-v1", "--pretrained mobilenet-v1"),
     ] {
-        reject(&p, &["info", "--model", model], hint);
+        p.reject(&["info", "--model", model], hint);
     }
     fs::write(p.path().join("foreign.onnx"), b"foreign format")?;
-    reject(
-        &p,
-        &["info", "--model", "foreign.onnx"],
-        "waylon pack-weights",
-    );
-    reject(
-        &p,
+    p.reject(&["info", "--model", "foreign.onnx"], "waylon pack-weights");
+    p.reject(
         &["train", "--model", "tiny-cnn", "--data", DATA, "--dry-run"],
         "--architecture tiny-cnn",
     );
@@ -125,13 +109,11 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
         assert!(p.path().join("runs/train").join(filename).is_file());
     }
     for flag in ["--fp16", "--graph"] {
-        reject(
-            &p,
+        p.reject(
             &["val", "--checkpoint", CHECKPOINT, "--device", "cpu", flag],
             flag,
         );
-        reject(
-            &p,
+        p.reject(
             &[
                 "val", "--model", MODEL, "--data", DATA, "--device", "cpu", flag,
             ],
@@ -145,13 +127,7 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
         val,
         json(p.run(&["val", "--model", MODEL, "--data", DATA, "--json"]))
     );
-    p.run(&[
-        "export-checkpoint",
-        "--checkpoint",
-        CHECKPOINT,
-        "--output",
-        "new.bpk",
-    ]);
+    p.export_checkpoint(CHECKPOINT, "new.bpk");
     let reference = Model::new(p.path().join("runs/reference/exports/last.bpk"))?;
     let clip = Audio::from_file(p.path().join(CLASS))?;
     let expected = reference.predict_scores(&clip, WindowOptions::default())?;
@@ -174,8 +150,7 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
             expected
         );
     }
-    reject(
-        &p,
+    p.reject(
         &[
             "pretrain",
             "--resume",
@@ -191,22 +166,16 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
     let mut changed = bytes.clone();
     *changed.last_mut().unwrap() ^= 1;
     fs::write(&source, changed)?;
-    reject(
-        &p,
-        &["val", "--checkpoint", CHECKPOINT],
-        "dataset has changed",
-    );
+    p.reject(&["val", "--checkpoint", CHECKPOINT], "dataset has changed");
     fs::write(&source, bytes)?;
     let opt = p.path().join(CHECKPOINT).join("optimizer.bpk");
     fs::write(opt, b"truncated")?;
-    reject(
-        &p,
+    p.reject(
         &["train", "--resume", CHECKPOINT, "--epochs", "3"],
         "optimizer checksum",
     );
     fs::write(p.path().join(CHECKPOINT).join("model.bpk"), b"truncated")?;
-    reject(
-        &p,
+    p.reject(
         &[
             "export-checkpoint",
             "--checkpoint",
@@ -223,19 +192,11 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
 #[test]
 fn inference_from_files_bytes_pcm_and_folders() -> Result<()> {
     let p = Project::demo("classify");
-    p.run(&[
-        "train",
-        "--architecture",
+    p.train(
         "tiny-cnn",
-        "--data",
         DATA,
-        "--epochs",
-        "1",
-        "--workers",
-        "1",
-        "--cache-mb",
-        "0",
-    ]);
+        &["--epochs", "1", "--workers", "1", "--cache-mb", "0"],
+    );
     let bytes = fs::read(p.path().join(MODEL))?;
     let model = Model::new_from_bytes(&bytes)?;
     assert_eq!(model.model_id(), ModelId::TinyCnn);
@@ -311,8 +272,7 @@ fn inference_from_files_bytes_pcm_and_folders() -> Result<()> {
     assert_eq!(rows[0]["prediction"].as_array().unwrap().len(), 1);
     let saved = p.path().join("out/low/000.wav.json");
     let first = fs::read(&saved)?;
-    reject(
-        &p,
+    p.reject(
         &[
             "predict",
             "--model",
@@ -328,16 +288,14 @@ fn inference_from_files_bytes_pcm_and_folders() -> Result<()> {
     let plot = "out/low/000.wav.svg";
     let svg = fs::read_to_string(p.path().join(plot))?;
     assert!(svg.contains("<svg") && svg.contains("data:image/png;base64,"));
-    reject(
-        &p,
+    p.reject(
         &[
             "predict", "--model", MODEL, "--source", CLASS, "--plot", plot,
         ],
         "creating new file",
     );
     assert_eq!(fs::read_to_string(p.path().join(plot))?, svg);
-    reject(
-        &p,
+    p.reject(
         &[
             "predict", "--model", MODEL, "--source", CLASS, "--plot", "same", "--output", "same",
         ],
@@ -432,19 +390,12 @@ fn byol_resumes_both_networks_and_exports_only_the_encoder() -> Result<()> {
     let probe = Model::new(p.path().join("runs/probe/exports/last.bpk"))?;
     assert_eq!(features, probe.predict_embeddings(&clip, true)?);
     fs::write(last.join("target.bpk"), b"broken")?;
-    reject(
-        &p,
+    p.reject(
         &["pretrain", "--resume", CHECKPOINT, "--epochs", "3"],
         "BYOL target checksum",
     );
     // Inference needs no training-only networks or optimizer slots.
-    p.run(&[
-        "export-checkpoint",
-        "--checkpoint",
-        CHECKPOINT,
-        "--output",
-        "encoder.bpk",
-    ]);
+    p.export_checkpoint(CHECKPOINT, "encoder.bpk");
     assert_eq!(
         features,
         Model::new(p.path().join("encoder.bpk"))?.predict_embeddings(&clip, true)?
@@ -497,19 +448,11 @@ fn embedding_objectives_validate_their_inputs_before_training() -> Result<()> {
 #[test]
 fn contrastive_pretraining_frozen_probe_and_distillation() -> Result<()> {
     let p = Project::demo("classify");
-    p.run(&[
-        "pretrain",
-        "--architecture",
+    p.pretrain(
         "tiny-cnn",
-        "--data",
         DATA,
-        "--epochs",
-        "1",
-        "--workers",
-        "1",
-        "--batch",
-        "4",
-    ]);
+        &["--epochs", "1", "--workers", "1", "--batch", "4"],
+    );
     let encoder = Model::new(p.path().join(MODEL))?;
     assert_eq!(encoder.task(), ModelTask::Embeddings);
     assert!(encoder.class_names().is_empty());
@@ -521,7 +464,7 @@ fn contrastive_pretraining_frozen_probe_and_distillation() -> Result<()> {
         &["--model", MODEL, "--data", DATA],
     ] {
         for flag in ["--confidence", "--iou", "--max-detections"] {
-            reject(&p, &[&["val"][..], source, &[flag, "1"]].concat(), flag);
+            p.reject(&[&["val"][..], source, &[flag, "1"]].concat(), flag);
         }
     }
     let clip = p.path().join(CLASS);
@@ -543,8 +486,7 @@ fn contrastive_pretraining_frozen_probe_and_distillation() -> Result<()> {
     let probe_path = "runs/probe/exports/last.bpk";
     let probe = Model::new(p.path().join(probe_path))?;
     assert_eq!(probe.task(), ModelTask::Classify);
-    reject(
-        &p,
+    p.reject(
         &["val", "--model", probe_path, "--data", DATA, "--iou", "0.5"],
         "--iou",
     );
@@ -578,8 +520,7 @@ fn contrastive_pretraining_frozen_probe_and_distillation() -> Result<()> {
     ]);
     drop(probe);
     fs::write(p.path().join(probe_path), b"changed")?;
-    reject(
-        &p,
+    p.reject(
         &[
             "train",
             "--resume",
@@ -595,23 +536,22 @@ fn contrastive_pretraining_frozen_probe_and_distillation() -> Result<()> {
 #[test]
 fn independent_tags_and_checkpoint_operating_point() -> Result<()> {
     let p = Project::demo("tag");
-    p.run(&[
-        "train",
-        "--architecture",
+    p.train(
         "tiny-cnn",
-        "--data",
         DATA,
-        "--epochs",
-        "1",
-        "--val-confidence",
-        "0.99",
-        "--mixup",
-        "1",
-        "--workers",
-        "1",
-        "--background",
-        "demo/train/000.wav",
-    ]);
+        &[
+            "--epochs",
+            "1",
+            "--val-confidence",
+            "0.99",
+            "--mixup",
+            "1",
+            "--workers",
+            "1",
+            "--background",
+            "demo/train/000.wav",
+        ],
+    );
     let v = json(p.run(&["val", "--checkpoint", CHECKPOINT, "--json"]));
     assert_eq!(v["confidence"], 0.99);
     let cutoff = v["best_confidence"].as_f64().unwrap() as f32;
@@ -726,8 +666,7 @@ fn independent_tags_and_checkpoint_operating_point() -> Result<()> {
         ..Default::default()
     })?;
     assert!(none.inference(&source)?.is_empty());
-    reject(
-        &p,
+    p.reject(
         &[
             "train",
             "--architecture",
@@ -746,24 +685,14 @@ fn independent_tags_and_checkpoint_operating_point() -> Result<()> {
 #[test]
 fn resuming_without_validation_starts_a_loss_baseline() -> Result<()> {
     let p = Project::demo("classify");
-    p.run(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        DATA,
-        "--epochs",
-        "1",
-    ]);
+    p.train("tiny-cnn", DATA, &["--epochs", "1"]);
     let previous = fs::read(p.path().join(MODEL))?;
-    reject(
-        &p,
+    p.reject(
         &["predict", "--model", MODEL, "--source", CLASS, "--best-f1"],
         "no validation cutoff",
     );
     let validation = fs::read(p.path().join("runs/train/validation.jsonl"))?;
-    reject(
-        &p,
+    p.reject(
         &[
             "train",
             "--resume",
@@ -819,10 +748,9 @@ fn waveform_overlay_rejects_ambiguous_targets_or_settings_before_training() {
             "--dry-run",
             "--overlay",
         ];
-        reject(&p, &[&args[..], &["0.5"]].concat(), "overlay requires");
-        reject(&p, &[&args[..], &["1.2"]].concat(), "overlay probability");
-        reject(
-            &p,
+        p.reject(&[&args[..], &["0.5"]].concat(), "overlay requires");
+        p.reject(&[&args[..], &["1.2"]].concat(), "overlay probability");
+        p.reject(
             &[&args[..], &["0.5", "--no-augment"]].concat(),
             "--no-augment",
         );
@@ -833,8 +761,7 @@ fn waveform_overlay_rejects_ambiguous_targets_or_settings_before_training() {
 #[test]
 fn detection_bounds_dry_run_and_export_only_from_checkpoint() -> Result<()> {
     let p = Project::demo("detect");
-    reject(
-        &p,
+    p.reject(
         &[
             "train",
             "--architecture",
@@ -847,52 +774,35 @@ fn detection_bounds_dry_run_and_export_only_from_checkpoint() -> Result<()> {
         ],
         "mixup",
     );
-    p.run(&[
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        DATA,
-        "--batch",
-        "2",
-        "--dry-run",
-    ]);
+    p.train("tiny-cnn", DATA, &["--batch", "2", "--dry-run"]);
     assert!(!p.path().join("runs").exists());
-    p.run(&[
-        "train",
-        "--architecture",
+    p.train(
         "tiny-cnn",
-        "--data",
         DATA,
-        "--epochs",
-        "1",
-        "--batch",
-        "8",
-        "--no-export",
-        "--cache-mb",
-        "0",
-        "--overlay",
-        "0.6",
-        "--speed",
-        "0.05",
-        "--max-detections",
-        "2",
-    ]);
+        &[
+            "--epochs",
+            "1",
+            "--batch",
+            "8",
+            "--no-export",
+            "--cache-mb",
+            "0",
+            "--overlay",
+            "0.6",
+            "--speed",
+            "0.05",
+            "--max-detections",
+            "2",
+        ],
+    );
     assert!(!p.path().join(MODEL).exists());
     assert_eq!(
         waylon::training::runtime::checkpoint_validation_options(p.path().join(CHECKPOINT))?
             .max_detections,
         Some(2)
     );
-    p.run(&[
-        "export-checkpoint",
-        "--checkpoint",
-        CHECKPOINT,
-        "--output",
-        "events.bpk",
-    ]);
-    reject(
-        &p,
+    p.export_checkpoint(CHECKPOINT, "events.bpk");
+    p.reject(
         &[
             "predict",
             "--model",
@@ -993,8 +903,7 @@ fn disk_spooling_and_uncached_crops_match_in_memory_training() -> Result<()> {
 fn unlabeled_folder_needs_no_yaml_for_pretraining_or_resume() -> Result<()> {
     let p = Project::demo("classify");
     fs::copy(p.path().join(CLASS), p.path().join("demo/train/stray.wav"))?;
-    reject(
-        &p,
+    p.reject(
         &[
             "train",
             "--architecture",
@@ -1005,19 +914,11 @@ fn unlabeled_folder_needs_no_yaml_for_pretraining_or_resume() -> Result<()> {
         ],
         "audio outside class folders",
     );
-    p.run(&[
-        "pretrain",
-        "--architecture",
+    p.pretrain(
         "tiny-cnn",
-        "--data",
         "demo/train/low",
-        "--epochs",
-        "1",
-        "--batch",
-        "4",
-        "--name",
-        "train",
-    ]);
+        &["--epochs", "1", "--batch", "4", "--name", "train"],
+    );
     let model = Model::new(p.path().join(MODEL))?;
     assert_eq!(model.task(), ModelTask::Embeddings);
     assert!(model.class_names().is_empty());
@@ -1072,8 +973,7 @@ fn evaluation_needs_only_an_explicit_held_out_split() -> Result<()> {
         // The same declared split can be inspected without training data.
         let report = json(p.run(&["data", "inspect", "--path", yaml, "--json"]));
         assert_eq!(report["recordings"], 8);
-        reject(
-            &p,
+        p.reject(
             &[
                 train,
                 "--architecture",
@@ -1084,8 +984,7 @@ fn evaluation_needs_only_an_explicit_held_out_split() -> Result<()> {
             ],
             "needs a train split",
         );
-        reject(
-            &p,
+        p.reject(
             &["val", "--model", MODEL, "--data", &path, "--split", "test"],
             "test split contains no recordings",
         );
@@ -1102,14 +1001,9 @@ fn evaluation_needs_only_an_explicit_held_out_split() -> Result<()> {
             p.path().join(yaml),
             format!("task: {task}\nval: {val}\ntest: {val}\n"),
         )?;
-        reject(
-            &p,
-            &["val", "--model", MODEL, "--data", yaml],
-            "split leakage",
-        );
+        p.reject(&["val", "--model", MODEL, "--data", yaml], "split leakage");
         if task == "classify" {
-            reject(
-                &p,
+            p.reject(
                 &["val", "--model", MODEL, "--data", "demo/train"],
                 "val split contains no recordings",
             );
@@ -1137,17 +1031,7 @@ fn pretraining_allows_distinct_site_folders_in_each_split() -> Result<()> {
     let manifest = sites.join("explicit.yaml");
     fs::write(&manifest, "train: train\nval: val\n")?;
     assert!(waylon::dataset::Dataset::for_training(&manifest, true).is_err());
-    p.run(&[
-        "pretrain",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "sites",
-        "--epochs",
-        "1",
-        "--batch",
-        "-1",
-    ]);
+    p.pretrain("tiny-cnn", "sites", &["--epochs", "1", "--batch", "-1"]);
     p.run(&["train", "--resume", CHECKPOINT, "--epochs", "2"]);
     for source in [
         &["--checkpoint", CHECKPOINT][..],
@@ -1157,11 +1041,7 @@ fn pretraining_allows_distinct_site_folders_in_each_split() -> Result<()> {
         assert_eq!(report["pairs"], 2);
     }
     fs::copy(p.path().join(CLASS), sites.join("train/a/1.wav"))?;
-    reject(
-        &p,
-        &["val", "--checkpoint", CHECKPOINT],
-        "dataset has changed",
-    );
+    p.reject(&["val", "--checkpoint", CHECKPOINT], "dataset has changed");
     Ok(())
 }
 
@@ -1170,15 +1050,7 @@ fn pretraining_can_restore_a_legacy_class_folder_fingerprint() -> Result<()> {
     let p = Project::demo("classify");
     // Reproduce the class table that older implicit-folder loaders hashed.
     fs::write(p.path().join(DATA), "train: train\nval: val\n")?;
-    p.run(&[
-        "pretrain",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--epochs",
-        "1",
-    ]);
+    p.pretrain("tiny-cnn", "demo", &["--epochs", "1"]);
     fs::rename(p.path().join(DATA), p.path().join("demo/old.yaml"))?;
     p.run(&["pretrain", "--resume", CHECKPOINT, "--epochs", "2"]);
     p.run(&["val", "--checkpoint", CHECKPOINT]);
@@ -1212,8 +1084,7 @@ fn pretraining_counts_held_out_windows_after_resampling() -> Result<()> {
     assert_eq!(settings["training"]["validation_enabled"], false);
     assert!(!run.join("validation.jsonl").exists());
     p.run(&["pretrain", "--resume", CHECKPOINT, "--epochs", "2"]);
-    reject(
-        &p,
+    p.reject(
         &["val", "--checkpoint", CHECKPOINT],
         "val split needs at least two held-out windows",
     );
@@ -1244,8 +1115,7 @@ fn pretraining_counts_held_out_windows_after_resampling() -> Result<()> {
         root.join("single.yaml"),
         "task: embeddings\ntrain: train/000.wav\n",
     )?;
-    reject(
-        &p,
+    p.reject(
         &[&train[..], &["--dry-run"]].concat(),
         "two training windows",
     );
@@ -1309,13 +1179,7 @@ fn two_phase_pretraining_resumes_with_auxiliary_heads() -> Result<()> {
     let model = Model::new(p.path().join(MODEL))?;
     assert_eq!(model.spec().prototypes, 4);
     let expected = model.inference(p.path().join(CLASS))?;
-    p.run(&[
-        "export-checkpoint",
-        "--checkpoint",
-        CHECKPOINT,
-        "--output",
-        "classifier.bpk",
-    ]);
+    p.export_checkpoint(CHECKPOINT, "classifier.bpk");
     let exported = Model::new(p.path().join("classifier.bpk"))?;
     assert_eq!(expected, exported.inference(p.path().join(CLASS))?);
 

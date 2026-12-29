@@ -284,10 +284,8 @@ struct PairScores {
 
 impl PairScores {
     fn add(&mut self, z: Tensor<2>) -> Result<()> {
-        let norm = z.clone().square().sum_dim(1).clamp_min(1e-12).sqrt();
-        let emb = z / norm;
-        let n = emb.dims()[0];
-        let similarities = values(emb.clone().matmul(emb.transpose()))?;
+        let n = z.dims()[0];
+        let similarities = values(super::cosine_similarities(z))?;
         for (i, row) in similarities.chunks_exact(n).enumerate() {
             let pair = i ^ 1;
             let value = row[pair];

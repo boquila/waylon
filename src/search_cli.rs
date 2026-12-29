@@ -75,22 +75,18 @@ impl IndexArgs {
             options,
             skip.then_some(&mut warn),
         )?;
+        if self.json {
+            let result = serde_json::json!({"output": self.output, "windows": windows});
+            return crate::print_json_line(&result).map(drop);
+        }
         crate::stdout(|out| {
-            if self.json {
-                writeln!(
-                    out,
-                    "{}",
-                    serde_json::json!({"output": self.output, "windows": windows})
-                )
-            } else {
-                writeln!(
-                    out,
-                    "Indexed {windows} windows in {}",
-                    self.output.display()
-                )
-            }
-        })?;
-        Ok(())
+            writeln!(
+                out,
+                "Indexed {windows} windows in {}",
+                self.output.display()
+            )
+        })
+        .map(drop)
     }
 }
 
@@ -151,11 +147,10 @@ impl SearchArgs {
                 model.search_with_errors(query, self.source, options, skip.then_some(&mut warn))?
             }
         };
+        if self.json {
+            return crate::print_json_line(&matches).map(drop);
+        }
         crate::stdout(|out| {
-            if self.json {
-                serde_json::to_writer(&mut *out, &matches)?;
-                return writeln!(out);
-            }
             writeln!(out, "cosine\tstart_s\tend_s\tfile")?;
             for hit in matches {
                 writeln!(
@@ -168,7 +163,7 @@ impl SearchArgs {
                 )?;
             }
             Ok(())
-        })?;
-        Ok(())
+        })
+        .map(drop)
     }
 }

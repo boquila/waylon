@@ -1,35 +1,18 @@
 mod common;
 
-use burn_store::{ModuleSnapshot, SafetensorsStore};
 use std::{fs, path::Path};
 use waylon::{
-    Audio, AudioSource, Detection, Device, ModelId, ModelSpec, ModelTask, PredictOptions,
-    Prediction, Predictor, Result, WindowOptions, WindowPrediction, pack_weights_to,
+    Audio, AudioSource, Detection, Device, ModelTask, PredictOptions, Prediction, Predictor,
+    Result, WindowOptions, WindowPrediction,
 };
 
 fn artifact(dir: &Path, task: ModelTask, names: &[&str]) -> Result<()> {
-    let weights = dir.join("model.safetensors");
-    let manifest = weights.with_extension("json");
-    let pack = weights.with_extension("bpk");
-    let id = ModelId::TinyCnn;
-    let mut spec = ModelSpec::new(id, task, names.iter().map(|s| s.to_string()).collect());
-    if task == ModelTask::Embeddings {
-        spec.class_names.clear();
-    }
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.32;
-    spec.audio.n_bins = 32;
-    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    let device = Device::flex();
-    device.seed(42);
-    let mut store = SafetensorsStore::from_file(&weights);
-    if task == ModelTask::Embeddings {
-        // The training-only projection is absent from inference artifacts.
-        store = store.with_regex(r"^encoder\.");
-    }
-    spec.init(&device)?.save_into(&mut store)?;
-    pack_weights_to(id, weights, manifest, &pack)?;
-    Ok(())
+    Device::flex().seed(42);
+    common::pack_model(
+        &dir.join("model.bpk"),
+        &common::tiny_spec(task, names, 0.32),
+    )
+    .map(drop)
 }
 
 fn predictor(task: ModelTask) -> Result<Predictor> {
@@ -105,12 +88,7 @@ fn cli_finds_and_reuses_literal_names() -> Result<()> {
             "cannot be used with",
         ),
     ] {
-        let output = p.invoke(&[&predict[..], flags].concat());
-        assert!(!output.status.success());
-        assert!(
-            String::from_utf8_lossy(&output.stderr).contains(reason),
-            "{flags:?}"
-        );
+        p.reject(&[&predict[..], flags].concat(), reason);
     }
     Ok(())
 }

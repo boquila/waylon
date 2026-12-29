@@ -62,20 +62,15 @@ impl PackArgs {
             eprintln!("Converting {id} weights…");
             import_weights(id, source, output, self.conversion)?
         };
-        if self.json {
-            crate::print_pretty_json(&result)?;
-        } else {
-            crate::stdout(|out| {
-                writeln!(
-                    out,
-                    "Packed {} {id} tensors into {} ({} bytes, SHA-256 {})",
-                    result.tensors,
-                    result.output.display(),
-                    result.bytes,
-                    result.sha256
-                )
-            })?;
-        }
-        Ok(())
+        crate::print_report(self.json, &result, |out| {
+            writeln!(
+                out,
+                "Packed {} {id} tensors into {} ({} bytes, SHA-256 {})",
+                result.tensors,
+                result.output.display(),
+                result.bytes,
+                result.sha256
+            )
+        })
     }
 }

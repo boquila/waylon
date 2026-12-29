@@ -1,28 +1,33 @@
 mod common;
 
-use burn_store::{ModuleSnapshot, SafetensorsStore};
 use common::Project;
 use serde_json::Value;
 use std::fs;
+use waylon::{Audio, BenchmarkOptions, Device, ModelTask, Predictor, Result};
+#[cfg(feature = "training")]
 use waylon::{
-    Audio, BenchmarkOptions, Device, ModelId, ModelSpec, ModelTask, Predictor, Result,
-    pack_weights_to,
+    ModelId,
+    training::runtime::{TrainingInitialization, TrainingRequest, benchmark_training},
 };
 
 fn with_weights() -> Result<Project> {
     let p = Project::demo("classify");
-    let id = ModelId::TinyCnn;
-    let mut spec = ModelSpec::new(id, ModelTask::Classify, vec!["a".into(), "b".into()]);
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.32;
-    spec.audio.n_bins = 32;
-    let weights = p.path().join("model.safetensors");
-    let manifest = weights.with_extension("json");
-    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    spec.init(&Device::flex())?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    pack_weights_to(id, &weights, &manifest, weights.with_extension("bpk"))?;
+    let spec = common::tiny_spec(ModelTask::Classify, &["a", "b"], 0.32);
+    common::pack_model(&p.path().join("model.bpk"), &spec)?;
     Ok(p)
+}
+
+fn prediction<'a>(extra: &[&'a str]) -> Vec<&'a str> {
+    let base = [
+        "bench",
+        "--model",
+        "model.bpk",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+    ];
+    [&base[..], extra].concat()
 }
 
 fn report(p: &Project, name: &str) -> Value {
@@ -43,7 +48,7 @@ fn repacking_identical_tensors_preserves_the_benchmark_fingerprint() -> Result<(
         "again.bpk",
     ]);
     assert!(original == fs::read(p.path().join("again.bpk"))?);
-    let predictor = waylon::Predictor::new_from_bytes(&original)?;
+    let predictor = Predictor::new_from_bytes(&original)?;
     assert_eq!(predictor.graph_replays(), 0);
     #[cfg(not(feature = "gpu"))]
     assert!(
@@ -59,21 +64,11 @@ fn repacking_identical_tensors_preserves_the_benchmark_fingerprint() -> Result<(
 #[test]
 fn automatic_threads_match_single_and_isolated_prediction() -> Result<()> {
     let p = with_weights()?;
-    let args = [
-        "bench",
-        "--model",
-        "model.bpk",
-        "--runs",
-        "1",
-        "--warmup",
-        "0",
-        "--json",
-    ];
+    let args = prediction(&["--json"]);
     let run = |extra: &[&str]| -> Result<Value> {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
-            .current_dir(p.path())
+        let output = p
+            .command(&args)
             .env_remove("RAYON_NUM_THREADS")
-            .args(args)
             .args(extra)
             .output()?;
         assert!(
@@ -156,10 +151,9 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
         assert!(row["audio_seconds_per_second"].as_f64().unwrap() > 0.);
         assert_eq!(row["weights_sha256"].as_str().unwrap().len(), 64);
     }
-    assert!(
-        !p.invoke(&["bench", "--compare", "base.json", "--save", "base.json"])
-            .status
-            .success()
+    p.reject(
+        &["bench", "--compare", "base.json", "--save", "base.json"],
+        "already exists",
     );
     assert_eq!(report(&p, "base.json"), base);
 
@@ -195,21 +189,8 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
 #[test]
 fn thread_sweeps_pair_each_batch_with_each_count_and_replay_them() -> Result<()> {
     let p = with_weights()?;
-    let output = p.run(&[
-        "--threads",
-        "1,3",
-        "bench",
-        "--model",
-        "model.bpk",
-        "--batch",
-        "1,2",
-        "--warmup",
-        "0",
-        "--runs",
-        "1",
-        "--save",
-        "threads.json",
-    ]);
+    let args = prediction(&["--batch", "1,2", "--save", "threads.json"]);
+    let output = p.run(&[&["--threads", "1,3"][..], &args].concat());
     assert_eq!(output.matches("threads 1").count(), 2);
     assert_eq!(output.matches("threads 3").count(), 2);
 
@@ -232,9 +213,7 @@ fn thread_sweeps_pair_each_batch_with_each_count_and_replay_them() -> Result<()>
         &["models", "--threads", "1,3"],
         &["bench", "--model", "model.bpk", "--threads", "1,0"],
     ] {
-        let result = p.invoke(args);
-        assert!(!result.status.success(), "{args:?}");
-        assert!(String::from_utf8_lossy(&result.stderr).contains("--threads"));
+        p.reject(args, "--threads");
     }
     Ok(())
 }
@@ -255,21 +234,14 @@ fn recording_benchmarks_resample_once_and_reject_changed_pcm() -> Result<()> {
     let timing = model.benchmark_audio(&audio, options, 2)?;
     assert!((timing.mean_ms * timing.inferences_per_second - 2_000.).abs() < 1e-8);
 
-    p.run(&[
-        "bench",
-        "--model",
-        "model.bpk",
+    p.run(&prediction(&[
         "--source",
         "example.wav",
         "--batch",
         "2",
-        "--warmup",
-        "0",
-        "--runs",
-        "1",
         "--save",
         "audio.json",
-    ]);
+    ]));
     let saved = report(&p, "audio.json");
     let row = &saved["rows"][0];
     assert_eq!(row["case"]["source"], "example.wav");
@@ -294,34 +266,27 @@ fn recording_benchmarks_resample_once_and_reject_changed_pcm() -> Result<()> {
 #[test]
 fn report_inputs_follow_the_report_across_working_directories() -> Result<()> {
     let p = with_weights()?;
-    p.run(&[
-        "bench",
-        "--model",
-        "model.bpk",
+    p.run(&prediction(&[
         "--source",
         "demo/val/low/000.wav",
-        "--warmup",
-        "0",
-        "--runs",
-        "1",
         "--save",
         "reports/base.json",
-    ]);
+    ]));
     let base = report(&p, "reports/base.json");
     let case = &base["rows"][0]["case"];
     assert_eq!(case["weights"], "../model.bpk");
     assert_eq!(case["source"], "../demo/val/low/000.wav");
 
     // Both the invoking directory and the destination change.
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
-        .current_dir(p.path().join("demo"))
-        .args([
+    let result = p
+        .command(&[
             "bench",
             "--compare",
             "../reports/base.json",
             "--save",
             "../reports/replayed/after.json",
         ])
+        .current_dir(p.path().join("demo"))
         .output()?;
     assert!(result.status.success(), "{result:?}");
     let after = report(&p, "reports/replayed/after.json");
@@ -340,44 +305,41 @@ fn report_inputs_follow_the_report_across_working_directories() -> Result<()> {
         .remove("paths_relative_to_report");
     legacy["rows"][0]["case"]["weights"] = "model.bpk".into();
     legacy["rows"][0]["case"]["source"] = "demo/val/low/000.wav".into();
-    fs::write(
-        p.path().join("reports/legacy.json"),
-        serde_json::to_vec(&legacy)?,
-    )?;
-    p.run(&["bench", "--compare", "reports/legacy.json"]);
+    for key in ["fp16", "graph"] {
+        let row = &mut legacy["rows"][0];
+        row["case"].as_object_mut().unwrap().remove(key);
+        row["measurement"]["predict"]
+            .as_object_mut()
+            .unwrap()
+            .remove(key);
+    }
+    let path = p.path().join("reports/legacy.json");
+    let replay = ["bench", "--compare", "reports/legacy.json"];
+    fs::write(&path, serde_json::to_vec(&legacy)?)?;
+    p.run(&replay);
+    legacy["rows"][0]["case"]["unexpected"] = true.into();
+    fs::write(path, serde_json::to_vec(&legacy)?)?;
+    p.reject(&replay, "unknown field");
     Ok(())
 }
 
 #[test]
 fn replay_rejects_legacy_silence_and_changed_fixture_versions() -> Result<()> {
     let p = with_weights()?;
-    p.run(&[
-        "bench",
-        "--model",
-        "model.bpk",
-        "--warmup",
-        "0",
-        "--runs",
-        "1",
-        "--save",
-        "base.json",
-    ]);
+    p.run(&prediction(&["--save", "base.json"]));
     let mut base = report(&p, "base.json");
     base["rows"][0]["measurement"]["predict"]["input"]["fixture"] = "old-fixture".into();
     let path = p.path().join("old.json");
     fs::write(&path, serde_json::to_vec(&base)?)?;
-    let output = p.invoke(&["bench", "--compare", "old.json"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("fixture version"));
+    let compare = ["bench", "--compare", "old.json"];
+    p.reject(&compare, "fixture version");
 
     base["rows"][0]["measurement"]["predict"]
         .as_object_mut()
         .unwrap()
         .remove("input");
     fs::write(path, serde_json::to_vec(&base)?)?;
-    let output = p.invoke(&["bench", "--compare", "old.json"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("no audio fingerprint"));
+    p.reject(&compare, "no audio fingerprint");
     Ok(())
 }
 
@@ -506,40 +468,27 @@ fn probes_decode_only_the_windows_they_use() -> Result<()> {
     // Both classes have more than two recordings. Only a full epoch needs
     // to open the last file. The dataset reader still indexes its label.
     fs::write(p.path().join("demo/train/low/011.wav"), b"bad audio")?;
-    let args = [
-        "train",
-        "--architecture",
-        "tiny-cnn",
-        "--data",
-        "demo",
-        "--batch",
-        "2",
-    ];
-    p.run(&[&args[..], &["--dry-run"]].concat());
+    p.train("tiny-cnn", "demo", &["--batch", "2", "--dry-run"]);
     assert!(!p.path().join("runs").exists());
-    let mut request = waylon::training::TrainingRequest::new(
-        waylon::training::TrainingInitialization::Scratch(ModelId::TinyCnn),
+    let mut request = TrainingRequest::new(
+        TrainingInitialization::Scratch(ModelId::TinyCnn),
         p.path().join("demo"),
     );
     request.options.batch_size = 2;
     request.options.epochs = 1;
     request.options.accumulation = 2;
-    let probe = waylon::training::runtime::benchmark_training(request, Device::flex(), 1)?;
+    let probe = benchmark_training(request, Device::flex(), 1)?;
     assert_eq!(probe.windows_per_epoch, 4);
     assert_eq!(probe.optimizer_steps_per_epoch, 1);
-    assert!(
-        !p.invoke(&[&args[..], &["--epochs", "1"]].concat())
-            .status
-            .success()
-    );
+    let args = ["train", "--architecture", "tiny-cnn", "--data", "demo"];
+    let failed = p.invoke(&[&args[..], &["--batch", "2", "--epochs", "1"]].concat());
+    assert!(!failed.status.success());
     Ok(())
 }
 
 #[cfg(feature = "training")]
 #[test]
 fn training_probe_counts_actual_batches_without_writing_a_run() -> Result<()> {
-    use waylon::training::runtime::{TrainingInitialization, TrainingRequest, benchmark_training};
-
     let p = Project::demo("classify");
     let mut request = TrainingRequest::new(
         TrainingInitialization::Scratch(ModelId::TinyCnn),
@@ -562,7 +511,5 @@ fn training_probe_counts_actual_batches_without_writing_a_run() -> Result<()> {
 #[cfg(not(feature = "training"))]
 #[test]
 fn inference_build_explains_how_to_enable_training_benchmarks() {
-    let output = Project::demo("classify").invoke(&["bench", "train"]);
-    assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--features training"));
+    Project::demo("classify").reject(&["bench", "train"], "--features training");
 }

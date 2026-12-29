@@ -1,12 +1,52 @@
 use crate::{AudioConfig, Detection, ModelSpec, StreamWindow, event_iou};
-use std::{cmp::Ordering, collections::HashMap};
+use std::{cmp::Ordering, collections::HashMap, ops::Range};
 
 pub(crate) mod yolo11;
 
 pub(crate) const WINDOW_LIMIT: usize = 300;
 
-/// Position of a model window, including the part assigned to this window
-/// when overlapping detectors split at the midpoint between their centers.
+/// How to assign the samples shared by two adjacent windows.
+#[derive(Clone, Copy)]
+pub(crate) enum Overlap {
+    Keep,
+    Frames(usize),
+    Centers(usize),
+}
+
+impl Overlap {
+    fn bounds(self, window: Range<usize>, last: bool, rate: u32) -> Option<[f32; 2]> {
+        let shared = match self {
+            Self::Keep => return None,
+            Self::Frames(n) | Self::Centers(n) => n,
+        };
+        let start = window.start;
+        if shared == 0 || (start == 0 && last) {
+            return None;
+        }
+        // Both neighbors derive their cut from the same absolute sample.
+        // Adding rounded timestamps can create a spurious short frame.
+        let cut = |next: usize| {
+            let t = ((next as f64 + 0.5 * shared as f64) / f64::from(rate)) as f32;
+            // Keep frames inside the earlier window even if its f32 end
+            // rounds down on a long recording.
+            if matches!(self, Self::Frames(_)) {
+                t.min((next + shared) as f32 / rate as f32)
+            } else {
+                t
+            }
+        };
+        let left = if start == 0 { 0. } else { cut(start) };
+        let right = if last {
+            f32::INFINITY
+        } else {
+            cut(window.end - shared)
+        };
+        Some([left, right])
+    }
+}
+
+/// Position of a model window and its share of any overlap. Frame scores
+/// and detection centers use the same cuts in the original sample grid.
 #[derive(Clone, Copy)]
 pub(crate) struct Span {
     pub recording: usize,
@@ -14,44 +54,38 @@ pub(crate) struct Span {
     pub start: f32,
     pub end: f32,
     max_hz: f32,
-    centers: Option<[f32; 2]>,
+    overlap_bounds: Option<[f32; 2]>,
     restricted: bool,
 }
 
 impl Span {
-    pub fn new(recording: usize, window: StreamWindow<'_>, cfg: &AudioConfig, trim: usize) -> Self {
-        let last = window.is_last;
-        let first = window.start_sample == 0;
-        let size = window.samples.len();
-        let rate = f64::from(cfg.sample_rate);
-        let centers = (trim > 0 && !(first && last)).then(|| {
-            let split = |start: usize| ((start as f64 + 0.5 * trim as f64) / rate) as f32;
-            [
-                if first {
-                    0.
-                } else {
-                    split(window.start_sample)
-                },
-                if last {
-                    f32::INFINITY
-                } else {
-                    split(window.start_sample + (size - trim))
-                },
-            ]
-        });
+    pub fn new(
+        recording: usize,
+        window: StreamWindow<'_>,
+        cfg: &AudioConfig,
+        overlap: Overlap,
+    ) -> Self {
+        let start = window.start_sample;
+        let end = start + window.samples.len();
+        let overlap_bounds = overlap.bounds(start..end, window.is_last, cfg.sample_rate);
         let nyquist = window.source_rate as f32 * 0.5;
-        let partial = last
-            && (window.valid_samples < size
-                || window.end_time < (window.start_sample + size) as f32 / cfg.sample_rate as f32);
+        let partial = window.is_last
+            && (window.valid_samples < window.samples.len()
+                || window.end_time < end as f32 / cfg.sample_rate as f32);
         Self {
             recording,
-            start_sample: window.start_sample,
+            start_sample: start,
             start: window.start_time,
             end: window.end_time,
             max_hz: nyquist.min(cfg.max_hz()),
-            centers,
-            restricted: partial || nyquist < cfg.max_hz() || centers.is_some(),
+            overlap_bounds,
+            restricted: partial || nyquist < cfg.max_hz() || overlap_bounds.is_some(),
         }
+    }
+
+    pub fn frame_bounds(&self) -> [f32; 2] {
+        let [left, right] = self.overlap_bounds.unwrap_or([self.start, self.end]);
+        [left, right.min(self.end)]
     }
 
     pub fn place(&self, event: &mut Detection) -> bool {
@@ -60,7 +94,7 @@ impl Span {
         event.high_freq = event.high_freq.min(self.max_hz);
         event.start_time < event.end_time
             && event.low_freq < event.high_freq
-            && self.centers.is_none_or(|[left, right]| {
+            && self.overlap_bounds.is_none_or(|[left, right]| {
                 let center = (event.start_time + event.end_time) * 0.5;
                 left <= center && center < right
             })
@@ -273,7 +307,20 @@ mod tests {
             end_time: valid as f32 / cfg.sample_rate as f32,
             source_rate,
         };
-        Span::new(0, window, cfg, trim)
+        Span::new(0, window, cfg, Overlap::Centers(trim))
+    }
+
+    #[test]
+    fn neighboring_frames_share_one_cut_when_the_end_rounds_down() {
+        // Past 2^24, a one-sample overlap can have a midpoint that
+        // rounds above the earlier window's f32 end timestamp.
+        let overlap = Overlap::Frames(1);
+        let start = 16_831_272;
+        let end = start + 1;
+        let before = overlap.bounds(end - 5120..end, false, 16_000).unwrap();
+        let after = overlap.bounds(start..start + 5120, true, 16_000).unwrap();
+        assert_eq!(before[1], end as f32 / 16_000.);
+        assert_eq!(before[1], after[0]);
     }
 
     #[test]

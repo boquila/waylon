@@ -1,38 +1,15 @@
 mod common;
 
-use burn_store::{ModuleSnapshot, SafetensorsStore};
 use common::Project;
 use serde_json::Value;
 use std::fs;
 use waylon::{
-    Audio, Device, ModelId, ModelSpec, ModelTask, PredictOptions, Predictor, Result, WindowOptions,
+    Audio, ModelTask, Predictor, Result, WindowOptions,
     dataset::{ConvertOptions, Dataset, convert, convert_with_options, inspect},
-    pack_weights_to,
 };
 
 fn predictor(task: ModelTask) -> Result<Predictor> {
-    let dir = tempfile::tempdir()?;
-    let weights = dir.path().join("model.safetensors");
-    let manifest = weights.with_extension("json");
-    let model = weights.with_extension("bpk");
-    let names = ('a'..='f').map(|c| c.to_string()).collect();
-    let mut spec = ModelSpec::new(ModelId::TinyCnn, task, names);
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.16;
-    spec.audio.n_bins = 32;
-    let device = Device::flex();
-    spec.init(&device)?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    pack_weights_to(spec.architecture, weights, manifest, &model)?;
-    Predictor::with_options_on_device(
-        model,
-        device,
-        PredictOptions {
-            confidence: 0.,
-            ..Default::default()
-        },
-    )
+    common::overlapping_predictor(task, &["a", "b", "c", "d", "e", "f"])
 }
 
 #[test]

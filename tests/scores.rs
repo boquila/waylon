@@ -1,31 +1,17 @@
 mod common;
 
-use burn_store::{ModuleSnapshot, SafetensorsStore};
 use common::Project;
 use serde::Deserialize;
 use std::{fs, path::PathBuf};
-use waylon::{
-    Audio, Device, Model, ModelId, ModelSpec, ModelTask, Result, WindowOptions, WindowScores,
-    pack_weights_to,
-};
+use waylon::{Audio, Model, ModelTask, Result, WindowOptions, WindowScores};
 
 const CLIP: &str = "demo/val/low/000.wav";
 
 fn fixture(task: ModelTask) -> Result<(Project, Model)> {
     let project = Project::demo("classify");
-    let root = project.path();
-    let weights = root.join("weights.safetensors");
-    let spec_file = root.join("spec.json");
-    let model_file = root.join("model.bpk");
-    let names = vec!["Z".into(), "Call, \"α\"".into(), "A".into()];
-    let mut spec = ModelSpec::new(ModelId::TinyCnn, task, names);
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.32;
-    spec.audio.n_bins = 32;
-    spec.init(&Device::flex())?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    fs::write(&spec_file, serde_json::to_vec(&spec)?)?;
-    pack_weights_to(ModelId::TinyCnn, weights, spec_file, &model_file)?;
+    let model_file = project.path().join("model.bpk");
+    let spec = common::tiny_spec(task, &["Z", "Call, \"?\"", "A"], 0.32);
+    common::pack_model(&model_file, &spec)?;
     Ok((project, Model::new(model_file)?))
 }
 
@@ -193,17 +179,18 @@ fn bad_output_suffixes_fail_before_loading_a_model() -> Result<()> {
         ("-o", "output.WAV", "predictions"),
         ("--csv", "table.flac", ".csv"),
     ] {
-        let result = p.invoke(&[
-            "predict",
-            "--model",
-            "missing.bpk",
-            "--source",
-            CLIP,
-            flag,
-            path,
-        ]);
-        assert!(!result.status.success());
-        assert!(String::from_utf8_lossy(&result.stderr).contains(hint));
+        p.reject(
+            &[
+                "predict",
+                "--model",
+                "missing.bpk",
+                "--source",
+                CLIP,
+                flag,
+                path,
+            ],
+            hint,
+        );
         assert!(!p.path().join(path).exists());
     }
     let flags = [
@@ -282,15 +269,17 @@ fn all_scores_match_the_api_in_artifact_order_including_stitched_frames() -> Res
             }
             assert_eq!(reference, smooth.windows);
             for width in ["0", "4", "257"] {
-                let result = p.invoke(&[&args[..], &["--median-frames", width]].concat());
-                assert!(!result.status.success());
-                assert!(String::from_utf8_lossy(&result.stderr).contains("must be odd"));
+                p.reject(
+                    &[&args[..], &["--median-frames", width]].concat(),
+                    "must be odd",
+                );
             }
         } else {
             assert!(output.windows[0].end_time > output.windows[1].start_time);
-            let result = p.invoke(&[&args[..], &["--median-frames", "3"]].concat());
-            assert!(!result.status.success());
-            assert!(String::from_utf8_lossy(&result.stderr).contains("requires time segmentation"));
+            p.reject(
+                &[&args[..], &["--median-frames", "3"]].concat(),
+                "requires time segmentation",
+            );
         }
         assert_eq!(text, p.run(&args));
         if task == ModelTask::Tag {
@@ -406,12 +395,7 @@ fn scores_reject_filters_and_incompatible_outputs() -> Result<()> {
         &["-o", "out.svg"],
         &["-o", "out.csv"],
     ] {
-        let result = p.invoke(&[&args[..], flags].concat());
-        assert!(!result.status.success(), "{flags:?}");
-        assert!(
-            String::from_utf8_lossy(&result.stderr).contains("--scores"),
-            "{flags:?}"
-        );
+        p.reject(&[&args[..], flags].concat(), "--scores");
     }
     let (p, _) = fixture(ModelTask::Detect)?;
     assert!(!p.invoke(&args).status.success());

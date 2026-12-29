@@ -19,19 +19,16 @@ pub fn classes(names: &[String], filter: &str, json: bool) -> Result<()> {
             class_name: name,
         })
         .collect();
-    if json {
-        crate::print_pretty_json(&matches)?;
-    } else if matches.is_empty() {
+    if matches.is_empty() && !json {
         eprintln!("No matching classes.");
-    } else {
-        crate::stdout(|out| {
-            for class in matches {
-                writeln!(out, "{}", class.class_name)?;
-            }
-            Ok(())
-        })?;
+        return Ok(());
     }
-    Ok(())
+    crate::print_report(json, &matches, |out| {
+        for class in &matches {
+            writeln!(out, "{}", class.class_name)?;
+        }
+        Ok(())
+    })
 }
 
 #[derive(Serialize)]
@@ -77,10 +74,7 @@ pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: b
         .filter(|entry| task.is_none_or(|t| entry.tasks.contains(&t)))
         .collect();
 
-    if json {
-        return crate::print_pretty_json(&entries);
-    }
-    crate::stdout(|out| {
+    crate::print_report(json, &entries, |out| {
         if entries.is_empty() {
             return writeln!(
                 out,
@@ -134,8 +128,7 @@ pub fn models(task: Option<ModelTask>, pretrained: bool, official: bool, json: b
             }?;
         }
         Ok(())
-    })?;
-    Ok(())
+    })
 }
 
 #[cfg(feature = "gpu")]
@@ -150,12 +143,9 @@ pub fn check_gpu(selection: crate::DeviceSelection, json: bool) -> Result<()> {
         "incorrect {} computation",
         selection.label()
     );
-    if json {
-        crate::print_pretty_json(&info)?;
-    } else {
-        crate::stdout(|out| writeln!(out, "{} ready · {info}", selection.label()))?;
-    }
-    Ok(())
+    crate::print_report(json, &info, |out| {
+        writeln!(out, "{} ready · {info}", selection.label())
+    })
 }
 
 #[cfg(not(feature = "gpu"))]

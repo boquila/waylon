@@ -3,9 +3,9 @@ use std::{
     io::{self, IsTerminal, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{self, ExitCode, Stdio},
 };
-use waylon::{ModelSpec, ModelTask, Result};
+use waylon::{ModelId, ModelSpec, ModelTask, Predictor, Result};
 
 // Keep the Windows CLI's allocation-heavy Flex convolutions off the process heap.
 // Library users retain the allocator selected by their application.
@@ -49,7 +49,7 @@ struct Weights {
     model: Option<PathBuf>,
     /// Download once and reuse. See 'waylon models --pretrained'.
     #[arg(long, value_name = "NAME", hide_possible_values = true)]
-    pretrained: Option<waylon::ModelId>,
+    pretrained: Option<ModelId>,
 }
 
 impl Weights {
@@ -61,7 +61,7 @@ impl Weights {
         }
     }
 
-    fn preset(id: waylon::ModelId, progress: bool) -> Result<PathBuf> {
+    fn preset(id: ModelId, progress: bool) -> Result<PathBuf> {
         if progress && id.has_pretrained_weights() && io::stderr().is_terminal() {
             eprintln!("Loading {id} (first use downloads weights)…");
         }
@@ -92,11 +92,48 @@ struct InferenceDevice {
     graph: bool,
 }
 
+// Choose the actual backend once. Benchmarks persist this choice for replay.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct InferenceRuntime {
+    device: DeviceSelection,
+    #[serde(default)]
+    fp16: bool,
+    #[serde(default)]
+    graph: bool,
+}
+
 fn set_threads(count: NonZeroUsize) -> Result<()> {
     rayon::ThreadPoolBuilder::new()
         .num_threads(count.get())
         .build_global()?;
     Ok(())
+}
+
+// A sweep or memory probe needs its own Rayon pool and device state.
+fn run_worker(
+    args: &[&str],
+    threads: usize,
+    request: &impl serde::Serialize,
+) -> Result<process::Output> {
+    let input = serde_json::to_vec(request)?;
+    let mut child = process::Command::new(std::env::current_exe()?)
+        .args(args)
+        .env("RAYON_NUM_THREADS", threads.to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let sent = child
+        .stdin
+        .take()
+        .expect("piped worker stdin")
+        .write_all(&input);
+    let output = child.wait_with_output()?;
+    // Keep diagnostics from a worker that failed before reading the request.
+    if output.status.success() {
+        sent?;
+    }
+    Ok(output)
 }
 
 fn auto_threads(threads: &[NonZeroUsize]) -> bool {
@@ -105,10 +142,10 @@ fn auto_threads(threads: &[NonZeroUsize]) -> bool {
 
 // Small convolutions and STFTs spend more time synchronizing than computing on
 // very wide pools. AST's large CPU matrix products can use more cores.
-fn inference_threads(model: waylon::ModelId, device: DeviceSelection) -> NonZeroUsize {
+fn inference_threads(model: ModelId, device: DeviceSelection) -> NonZeroUsize {
     let limit = match (model, device) {
-        (waylon::ModelId::AstBase, DeviceSelection::Cpu) => 16,
-        (waylon::ModelId::Net2d, DeviceSelection::Cpu) => 6,
+        (ModelId::AstBase, DeviceSelection::Cpu) => 16,
+        (ModelId::Net2d, DeviceSelection::Cpu) => 6,
         _ => 4,
     };
     std::thread::available_parallelism()
@@ -117,18 +154,53 @@ fn inference_threads(model: waylon::ModelId, device: DeviceSelection) -> NonZero
 }
 
 impl InferenceDevice {
-    fn selected(&self) -> DeviceSelection {
-        self.device
-            .unwrap_or(if self.fp16 || self.graph {
-                DeviceSelection::Gpu
-            } else {
-                DeviceSelection::Cpu
-            })
-            .selected()
+    fn selected(&self) -> InferenceRuntime {
+        let default = if self.fp16 || self.graph {
+            DeviceSelection::Gpu
+        } else {
+            DeviceSelection::Cpu
+        };
+        InferenceRuntime {
+            device: self.device.unwrap_or(default).selected(),
+            fp16: self.fp16,
+            graph: self.graph,
+        }
     }
 
-    fn prepare(&self) -> Result<waylon::Device> {
-        let device = self.selected();
+    // With FP16, the loaded head can differ from the requested output.
+    fn load(
+        self,
+        path: PathBuf,
+        iou: Option<f32>,
+        embeddings: bool,
+        auto_threads: bool,
+    ) -> Result<(Predictor, ModelTask)> {
+        let model = auto_threads
+            .then(|| ModelId::from_burnpack(&path))
+            .transpose()?;
+        let runtime = self.selected();
+        let device = runtime.prepare(model)?;
+        let mut options = waylon::PredictOptions::default();
+        if let Some(iou) = iou {
+            options.iou = iou;
+        }
+        let model = runtime.load_prepared(path, device, options, embeddings)?;
+        let task = if embeddings {
+            ModelTask::Embeddings
+        } else {
+            model.task()
+        };
+        Ok((model, task))
+    }
+}
+
+impl InferenceRuntime {
+    fn prepare(self, auto_threads: Option<ModelId>) -> Result<waylon::Device> {
+        // A replayed device also needs this process's GPU cache configuration.
+        let device = self.device.selected();
+        if let Some(model) = auto_threads {
+            set_threads(inference_threads(model, device))?;
+        }
         anyhow::ensure!(
             !self.fp16 || device.is_gpu(),
             "--fp16 requires a GPU. Use --device gpu"
@@ -141,37 +213,11 @@ impl InferenceDevice {
             if device == DeviceSelection::Cuda {
                 device.resolve()?;
             } else {
-                waylon::Predictor::prepare_gpu_graph()?;
+                Predictor::prepare_gpu_graph()?;
             }
             return Ok(waylon::Device::flex());
         }
         device.resolve()
-    }
-
-    // With FP16, the loaded head can differ from the requested output.
-    fn load(
-        self,
-        path: PathBuf,
-        iou: Option<f32>,
-        embeddings: bool,
-        auto_threads: bool,
-    ) -> Result<(waylon::Predictor, ModelTask)> {
-        if auto_threads {
-            let model = waylon::ModelId::from_burnpack(&path)?;
-            set_threads(inference_threads(model, self.selected()))?;
-        }
-        let device = self.prepare()?;
-        let mut options = waylon::PredictOptions::default();
-        if let Some(iou) = iou {
-            options.iou = iou;
-        }
-        let model = self.load_prepared(path, device, options, embeddings)?;
-        let task = if embeddings {
-            ModelTask::Embeddings
-        } else {
-            model.task()
-        };
-        Ok((model, task))
     }
 
     fn load_prepared(
@@ -180,22 +226,22 @@ impl InferenceDevice {
         device: waylon::Device,
         options: waylon::PredictOptions,
         embeddings: bool,
-    ) -> Result<waylon::Predictor> {
+    ) -> Result<Predictor> {
         // Explicit FP16 requests keep the original graph. Eligible layers
         // and precision checks depend on the trained head.
         let model = if embeddings && !self.fp16 {
             options.validate()?;
-            waylon::Predictor::for_embeddings_on_device(path, device)?
+            Predictor::for_embeddings_on_device(path, device)?
         } else {
-            waylon::Predictor::with_options_on_device(path, device, options)?
+            Predictor::with_options_on_device(path, device, options)?
         };
         self.configure(model)
     }
 
-    fn configure(self, model: waylon::Predictor) -> Result<waylon::Predictor> {
+    fn configure(self, model: Predictor) -> Result<Predictor> {
         if self.graph {
             #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
-            if self.selected() == DeviceSelection::Cuda {
+            if self.device == DeviceSelection::Cuda {
                 // SAFETY: this command owns the process. It loads a CPU model
                 // and submits all CUDA work through its single graph session.
                 // Benchmark cases run sequentially or in child processes.
@@ -432,8 +478,27 @@ fn print_pretty_json(value: &impl serde::Serialize) -> Result<()> {
     stdout(|out| {
         serde_json::to_writer_pretty(&mut *out, value)?;
         writeln!(out)
-    })?;
-    Ok(())
+    })
+    .map(drop)
+}
+
+fn print_json_line(value: &impl serde::Serialize) -> Result<bool> {
+    stdout(|out| {
+        serde_json::to_writer(&mut *out, value)?;
+        writeln!(out)
+    })
+}
+
+fn print_report(
+    json: bool,
+    value: &impl serde::Serialize,
+    summary: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<()> {
+    if json {
+        print_pretty_json(value)
+    } else {
+        stdout(summary).map(drop)
+    }
 }
 
 fn run(Args { command, threads }: Args) -> Result<()> {
@@ -451,21 +516,21 @@ fn run(Args { command, threads }: Args) -> Result<()> {
             pretrained,
             official,
             json,
-        } => catalog_cli::models(task, pretrained, official, json)?,
+        } => catalog_cli::models(task, pretrained, official, json),
         #[cfg(feature = "training")]
-        Command::BatchProbe => autobatch::run_probe()?,
+        Command::BatchProbe => autobatch::run_probe(),
         #[cfg(feature = "training")]
-        Command::Train(args) => args.run(false)?,
+        Command::Train(args) => args.run(false),
         #[cfg(feature = "training")]
-        Command::Pretrain(args) => args.run(true)?,
+        Command::Pretrain(args) => args.run(true),
         #[cfg(feature = "training")]
-        Command::Distill(args) => args.run()?,
+        Command::Distill(args) => args.run(),
         #[cfg(feature = "training")]
-        Command::Val(args) => args.run(auto_threads)?,
+        Command::Val(args) => args.run(auto_threads),
         #[cfg(feature = "training")]
         Command::ExportCheckpoint { checkpoint, output } => {
             let path = waylon::training::export(checkpoint, output)?;
-            stdout(|out| writeln!(out, "Exported {}", path.display()))?;
+            stdout(|out| writeln!(out, "Exported {}", path.display())).map(drop)
         }
         #[cfg(feature = "onnx")]
         Command::Export {
@@ -485,31 +550,27 @@ fn run(Args { command, threads }: Args) -> Result<()> {
                 output.set_extension("onnx");
             }
             let report = waylon::export_onnx(&model, output, options)?;
-            if json {
-                print_pretty_json(&report)?;
-            } else {
-                stdout(|out| {
-                    writeln!(
-                        out,
-                        "Saved {} verified outputs to {}",
-                        report.outputs.len(),
-                        report.output.display()
-                    )?;
-                    if let Some(data) = report.external_data {
-                        writeln!(out, "Keep {} beside the graph", data.path.display())?;
-                    }
-                    Ok(())
-                })?;
-            }
+            print_report(json, &report, |out| {
+                writeln!(
+                    out,
+                    "Saved {} verified outputs to {}",
+                    report.outputs.len(),
+                    report.output.display()
+                )?;
+                if let Some(data) = &report.external_data {
+                    writeln!(out, "Keep {} beside the graph", data.path.display())?;
+                }
+                Ok(())
+            })
         }
-        Command::Predict(args) => args.run(auto_threads)?,
-        Command::Stream(args) => args.run(auto_threads)?,
-        Command::Index(args) => args.run(auto_threads)?,
-        Command::Search(args) => args.run(auto_threads)?,
-        Command::Bench(args) => args.run(threads)?,
-        Command::CheckGpu { device, json } => catalog_cli::check_gpu(device.selected(), json)?,
-        Command::Data(args) => data_cli::run(args)?,
-        Command::PackWeights(args) => args.run()?,
+        Command::Predict(args) => args.run(auto_threads),
+        Command::Stream(args) => args.run(auto_threads),
+        Command::Index(args) => args.run(auto_threads),
+        Command::Search(args) => args.run(auto_threads),
+        Command::Bench(args) => args.run(&threads),
+        Command::CheckGpu { device, json } => catalog_cli::check_gpu(device.selected(), json),
+        Command::Data(args) => data_cli::run(args),
+        Command::PackWeights(args) => args.run(),
         Command::Info {
             weights,
             classes,
@@ -519,10 +580,7 @@ fn run(Args { command, threads }: Args) -> Result<()> {
             if let Some(filter) = classes {
                 return catalog_cli::classes(&spec.class_names, &filter, json);
             }
-            if json {
-                return print_pretty_json(&spec);
-            }
-            stdout(|out| {
+            print_report(json, &spec, |out| {
                 writeln!(
                     out,
                     "{}  {}  {} classes  {}-D embedding",
@@ -540,7 +598,7 @@ fn run(Args { command, threads }: Args) -> Result<()> {
                     spec.audio.n_bins,
                     spec.audio.frames()
                 )?;
-                if let Some(settings) = spec.best_f1_settings {
+                if let Some(settings) = &spec.best_f1_settings {
                     writeln!(
                         out,
                         "Validation cutoff  {}  (use --best-f1)",
@@ -548,10 +606,9 @@ fn run(Args { command, threads }: Args) -> Result<()> {
                     )?;
                 }
                 Ok(())
-            })?;
+            })
         }
     }
-    Ok(())
 }
 
 fn main() -> ExitCode {
