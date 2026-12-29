@@ -192,7 +192,18 @@ impl<'a> Loader<'a> {
         spec: &'a ModelSpec,
         options: &'a TrainOptions,
     ) -> Result<Self> {
-        let mut storage = Vec::with_capacity(records.len());
+        Self::with_limit(records, spec, options, usize::MAX)
+    }
+
+    /// Probes need only enough recordings to fill their requested steps.
+    /// Count windows, since one recording can fill many detector batches.
+    pub fn with_limit(
+        records: &'a [Recording],
+        spec: &'a ModelSpec,
+        options: &'a TrainOptions,
+        limit: usize,
+    ) -> Result<Self> {
+        let mut storage = Vec::with_capacity(records.len().min(limit));
         let mut entries = Vec::new();
         let cfg = &spec.audio;
         let size = cfg.window_samples();
@@ -201,6 +212,9 @@ impl<'a> Loader<'a> {
         let tiled = matches!(spec.task, ModelTask::Detect | ModelTask::Embeddings);
         let frontend = Frontend::new(cfg.clone())?;
         for (i, rec) in records.iter().enumerate() {
+            if entries.len() == limit {
+                break;
+            }
             let (cached, length) = cache_recording(rec, spec, space, tiled)?;
             if matches!(cached, Storage::Memory(_)) {
                 space -= length;
@@ -210,6 +224,7 @@ impl<'a> Loader<'a> {
             } else {
                 1
             };
+            let windows = windows.min(limit - entries.len());
             entries.try_reserve(windows)?;
             for k in 0..windows {
                 entries.push(Index {
@@ -238,7 +253,8 @@ impl<'a> Loader<'a> {
             .build()?;
         Ok(Self {
             spec,
-            records,
+            // Secondary mixture sources must come from the same prefix.
+            records: &records[..storage.len()],
             storage,
             cached: None,
             entries,

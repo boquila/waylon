@@ -375,6 +375,7 @@ pub fn benchmark_fingerprint(data: impl AsRef<Path>) -> Result<String> {
 /// Time the normal loader, forward and backward passes and optimizer for up
 /// to `steps` updates per epoch. Every epoch ends with a device sync. No
 /// checkpoints or reports are written and existing runs cannot be resumed.
+/// The loader shuffles the first `steps` worth of training windows each epoch.
 pub fn benchmark_training(
     request: TrainingRequest,
     device: Device,
@@ -419,7 +420,14 @@ fn train_inner(
             super::distill::Teacher::load(path, &state.spec, &device, options.teacher_temperature)
         })
         .transpose()?;
-    let mut loader = Loader::new(&dataset.train, &state.spec, options)?;
+    let limit = if request.dry_run {
+        options.batch_size
+    } else {
+        step_limit.map_or(usize::MAX, |steps| {
+            steps.saturating_mul(options.batch_size * options.accumulation)
+        })
+    };
+    let mut loader = Loader::with_limit(&dataset.train, &state.spec, options, limit)?;
     let task = state.spec.task;
     let mut benchmark = step_limit.map(|_| {
         let cfg = &state.spec.audio;
@@ -485,9 +493,6 @@ fn train_inner(
         let timer = Instant::now();
         let first_step = steps;
         let mut order = loader.order(epoch);
-        if let Some(limit) = step_limit {
-            order.truncate(limit.saturating_mul(options.batch_size * options.accumulation));
-        }
         if task == ModelTask::Embeddings && order.len() % options.batch_size == 1 {
             order.pop();
         }

@@ -218,6 +218,42 @@ fn generated_data_replays_from_a_fresh_directory() -> Result<()> {
 
 #[cfg(feature = "training")]
 #[test]
+fn probes_decode_only_the_windows_they_use() -> Result<()> {
+    let p = Project::demo("classify");
+    // Both classes have more than two recordings. Only a full epoch needs
+    // to open the last file. The dataset reader still indexes its label.
+    fs::write(p.path().join("demo/train/low/011.wav"), b"bad audio")?;
+    let args = [
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--batch",
+        "2",
+    ];
+    p.run(&[&args[..], &["--dry-run"]].concat());
+    assert!(!p.path().join("runs").exists());
+    let mut request = waylon::training::TrainingRequest::new(
+        waylon::training::TrainingInitialization::Scratch(ModelId::TinyCnn),
+        p.path().join("demo"),
+    );
+    request.options.batch_size = 2;
+    request.options.epochs = 1;
+    request.options.accumulation = 2;
+    let probe = waylon::training::runtime::benchmark_training(request, Device::flex(), 1)?;
+    assert_eq!(probe.windows_per_epoch, 4);
+    assert_eq!(probe.optimizer_steps_per_epoch, 1);
+    assert!(
+        !p.invoke(&[&args[..], &["--epochs", "1"]].concat())
+            .status
+            .success()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "training")]
+#[test]
 fn training_probe_counts_actual_batches_without_writing_a_run() -> Result<()> {
     use waylon::training::runtime::{TrainingInitialization, TrainingRequest, benchmark_training};
 
