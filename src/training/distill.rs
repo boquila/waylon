@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context, bail, ensure};
 use burn::tensor::{
-    Int, Tensor, TensorData,
+    Tensor,
     activation::{log_sigmoid, log_softmax},
 };
 use std::{collections::HashMap, path::Path};
@@ -32,7 +32,7 @@ fn frontend(mut cfg: AudioConfig) -> AudioConfig {
     cfg
 }
 
-fn class_order(teacher: &ModelSpec, student: &ModelSpec, temperature: f32) -> Result<Vec<i64>> {
+fn class_order(teacher: &ModelSpec, student: &ModelSpec, temperature: f32) -> Result<Vec<usize>> {
     teacher.validate()?;
     student.validate()?;
     let scale = temperature * temperature;
@@ -69,7 +69,7 @@ fn class_order(teacher: &ModelSpec, student: &ModelSpec, temperature: f32) -> Re
         .class_names
         .iter()
         .enumerate()
-        .map(|(i, name)| (name, i as i64))
+        .map(|(i, name)| (name, i))
         .collect();
     student
         .class_names
@@ -80,34 +80,6 @@ fn class_order(teacher: &ModelSpec, student: &ModelSpec, temperature: f32) -> Re
             })
         })
         .collect()
-}
-
-// Select columns once on the device. A small subset of a large prototype
-// table should cost only as much as the subset on each subsequent forward.
-fn select_classes(model: &mut AudioNet, order: Vec<i64>, device: &Device) {
-    let n = order.len();
-    let ids = Tensor::<1, Int>::from_data(TensorData::new(order, [n]), device);
-    if let Some(head) = &mut model.multihead {
-        head.select_classes(ids.clone());
-    }
-    if let Some(head) = &mut model.classifier {
-        head.weight = head.weight.clone().map(|w| w.select(1, ids.clone()));
-        head.bias = head
-            .bias
-            .take()
-            .map(|b| b.map(|x| x.select(0, ids.clone())));
-    }
-    if let Some(head) = &mut model.prototypes {
-        let [classes, count] = head.scale.dims();
-        let channels = head.weight.dims()[0];
-        head.weight = head.weight.clone().map(|w| {
-            w.reshape([channels, classes, count])
-                .select(1, ids.clone())
-                .reshape([channels, n * count])
-        });
-        head.scale = head.scale.clone().map(|x| x.select(0, ids.clone()));
-        head.bias = head.bias.clone().map(|x| x.select(0, ids));
-    }
 }
 
 /// An inference-only teacher. Keep this outside the student's optimizer and
@@ -137,7 +109,7 @@ impl Teacher {
             student.architecture.embedding_dim()
         } else {
             if !order.is_empty() {
-                select_classes(&mut model, order, &device);
+                model.select_classes(&order);
             }
             student.class_names.len()
         };
@@ -311,38 +283,6 @@ mod tests {
             .try_to_vec::<f32>()
             .unwrap();
         assert!(grad.iter().all(|v| v.is_finite()) && grad.iter().any(|&v| v != 0.));
-    }
-
-    #[test]
-    fn remapping_keeps_each_class_prototypes_together() -> Result<()> {
-        let d = Device::flex();
-        let mut source = spec(ModelTask::Classify, &["a", "b", "c"]);
-        source.architecture = ModelId::EfficientNetB0;
-        source.prototypes = 2;
-        let mut model = source.init(&d)?;
-        let head = model.prototypes.as_mut().unwrap();
-        let channels = source.architecture.embedding_dim();
-        let columns = (0..channels * 6).map(|i| i as f32).collect::<Vec<_>>();
-        head.weight = Param::from_data(TensorData::new(columns, [channels, 6]), &d);
-        head.scale = Param::from_data([[1., 2.], [3., 4.], [5., 6.]], &d);
-        head.bias = Param::from_data([7., 8., 9.], &d);
-        select_classes(&mut model, vec![2, 0], &d);
-        let head = model.prototypes.unwrap();
-        assert_eq!(head.weight.dims(), [channels, 4]);
-        let rows = head.weight.val().narrow(0, 0, 2).into_data();
-        assert_eq!(
-            rows.try_to_vec::<f32>().unwrap(),
-            [4., 5., 0., 1., 10., 11., 6., 7.]
-        );
-        assert_eq!(
-            head.scale.val().into_data().try_to_vec::<f32>().unwrap(),
-            [5., 6., 1., 2.]
-        );
-        assert_eq!(
-            head.bias.val().into_data().try_to_vec::<f32>().unwrap(),
-            [9., 7.]
-        );
-        Ok(())
     }
 
     #[test]

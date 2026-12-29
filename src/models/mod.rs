@@ -13,6 +13,8 @@ mod fold;
 mod mixed;
 pub mod mobilenet;
 pub mod net2d;
+#[cfg(any(feature = "training", test))]
+mod select;
 #[cfg(feature = "training")]
 mod tuning;
 pub(crate) mod yolo11;

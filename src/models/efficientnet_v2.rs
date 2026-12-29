@@ -323,21 +323,18 @@ impl MultiHead {
         Ok(())
     }
 
-    #[cfg(feature = "training")]
-    pub(crate) fn select_classes(&mut self, ids: Tensor<1, burn::tensor::Int>) {
-        for head in [
-            &mut self.global,
-            &mut self.time_pool.attention,
-            &mut self.time_pool.classifier,
-            &mut self.frequency_pool.attention,
-            &mut self.frequency_pool.classifier,
-        ] {
-            head.weight = head.weight.clone().map(|w| w.select(1, ids.clone()));
-            head.bias = head
-                .bias
-                .take()
-                .map(|b| b.map(|x| x.select(0, ids.clone())));
-        }
+    #[cfg(any(feature = "training", test))]
+    pub(super) fn select_classes(&mut self, order: &[usize]) {
+        super::select::linear(
+            [
+                &mut self.global,
+                &mut self.time_pool.attention,
+                &mut self.time_pool.classifier,
+                &mut self.frequency_pool.attention,
+                &mut self.frequency_pool.classifier,
+            ],
+            order,
+        );
     }
 }
 
@@ -356,8 +353,14 @@ fn wgpu_mixed_classifiers_keep_reductions_and_logits_in_fp32() -> crate::Result<
     let mut head = MultiHead::with_widths(32, 16, 23, &device);
     let mut prototypes = PrototypeHead::new(32, 23, 4, &device);
     prototypes.prepare_for_inference();
-    let a = head.forward(grid.clone(), pooled.clone());
-    let b = prototypes.forward(grid.clone());
+    let order = [22, 4, 0];
+    let ids = Tensor::from_data([22, 4, 0], &device);
+    let a = head
+        .forward(grid.clone(), pooled.clone())
+        .select(1, ids.clone());
+    let b = prototypes.forward(grid.clone()).select(1, ids);
+    head.select_classes(&order);
+    prototypes.select_classes(&order);
     head.prepare_fp16();
     half(&mut prototypes.weight);
     for (reference, actual) in [
@@ -430,7 +433,7 @@ mod tests {
         let source = MultiHead::with_widths(2, 3, 3, &d);
         let mut dest = MultiHead::with_widths(2, 3, 3, &d);
         dest.transfer_from(&source, &[Some(2), None, Some(0)])?;
-        dest.select_classes(Tensor::from_data([0, 2], &d));
+        dest.select_classes(&[0, 2]);
         let spatial = Tensor::from_data([[[[1., 2.], [3., 4.]], [[2., 5.], [1., 0.]]]], &d);
         let embedding = Tensor::from_data([[1., 2.]], &d);
         let expected = source.branches(spatial.clone(), embedding.clone());
