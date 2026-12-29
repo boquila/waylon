@@ -124,7 +124,17 @@ fn contrastive(z: Tensor<2>, temperature: f32) -> Result<Tensor<1>> {
 
 /// Place unit-valued peaks at integer target locations. The soft shoulders
 /// reduce the penalty for near misses but are not extra positives.
-fn gaussian(map: &mut [f32], [h, w]: [usize; 2], [f, t]: [usize; 2], [sf, st]: [f32; 2]) {
+fn gaussian(map: &mut [f32], grid: [usize; 2], center: [usize; 2], sigma: [f32; 2]) {
+    draw_gaussian(map, grid, center, sigma, |_, _| {});
+}
+
+fn draw_gaussian(
+    map: &mut [f32],
+    [h, w]: [usize; 2],
+    [f, t]: [usize; 2],
+    [sf, st]: [f32; 2],
+    mut visit: impl FnMut(usize, f32),
+) {
     let rf = (3. * sf).ceil() as usize;
     let rt = (3. * st).ceil() as usize;
     for y in f.saturating_sub(rf)..=(f + rf).min(h - 1) {
@@ -132,7 +142,9 @@ fn gaussian(map: &mut [f32], [h, w]: [usize; 2], [f, t]: [usize; 2], [sf, st]: [
             let df = f.abs_diff(y) as f32 / sf;
             let dt = t.abs_diff(x) as f32 / st;
             let p = (-0.5 * (df * df + dt * dt)).exp();
-            map[y * w + x] = map[y * w + x].max(p);
+            let i = y * w + x;
+            map[i] = map[i].max(p);
+            visit(i, p);
         }
     }
 }
@@ -148,9 +160,16 @@ fn dense(raw: Tensor<4>, events: &[Vec<Event>], spec: &ModelSpec) -> Result<Tens
     let plane = h * w;
     let mut heat = vec![0f32; batch * classes * plane];
     let mut geometry = vec![0f32; batch * 4 * plane];
-    let mut mask = vec![0f32; batch * plane];
+    let mut weights = vec![0f32; batch * 2 * plane];
+    let mut owner = vec![0; plane];
+    let mut centers = 0usize;
     for (b, labels) in events.iter().enumerate() {
-        for e in labels {
+        if labels.is_empty() {
+            continue;
+        }
+        let target = &mut geometry[b * 4 * plane..(b + 1) * 4 * plane];
+        let (offsets, sizes) = weights[b * 2 * plane..(b + 1) * 2 * plane].split_at_mut(plane);
+        for (id, e) in labels.iter().enumerate() {
             let t0 = e.start_time / cfg.window_size * w as f32;
             let t1 = e.end_time / cfg.window_size * w as f32;
             let f0 = cfg.hz_to_unit(e.low_freq) * h as f32;
@@ -163,32 +182,54 @@ fn dense(raw: Tensor<4>, events: &[Vec<Event>], spec: &ModelSpec) -> Result<Tens
             let base = (b * classes + e.class_id) * plane;
             let dt = (t1 - t0).max(0.01);
             let df = (f1 - f0).max(0.01);
-            gaussian(
+            let [log_dt, log_df] = [dt.ln(), df.ln()];
+            // CenterNet's dense_wh extends size supervision to nearby peaks.
+            // https://github.com/xingyizhou/CenterNet/blob/master/src/lib/datasets/sample/ctdet.py#L115-L123
+            // All classes share geometry. Preserve the first annotation on ties.
+            let free = offsets[i] == 0.;
+            draw_gaussian(
                 &mut heat[base..base + plane],
                 [h, w],
                 [row, col],
                 [(df / 6.).max(0.5), (dt / 6.).max(0.5)],
+                |j, weight| {
+                    if free && weight > sizes[j] {
+                        sizes[j] = weight;
+                        owner[j] = id;
+                        target[2 * plane + j] = log_dt;
+                        target[3 * plane + j] = log_df;
+                    }
+                },
             );
-            // A shared regression vector at each center. Preserve the first
-            // annotation on a collision rather than averaging unrelated boxes.
-            if mask[b * plane + i] != 0. {
-                continue;
+            // Fractional offsets locate a center only inside its own cell.
+            if free {
+                centers += 1;
+                offsets[i] = 1.;
+                target[i] = t - col as f32;
+                target[plane + i] = f - row as f32;
             }
-            mask[b * plane + i] = 1.;
-            for (ch, value) in [t - col as f32, f - row as f32, dt.ln(), df.ln()]
-                .into_iter()
-                .enumerate()
-            {
-                geometry[(b * 4 + ch) * plane + i] = value;
+        }
+        // Each event contributes one unit of size weight after overlap and
+        // boundary clipping, regardless of its duration or bandwidth.
+        let mut mass = vec![0f32; labels.len()];
+        for (j, &weight) in sizes.iter().enumerate() {
+            if weight > 0. {
+                mass[owner[j]] += weight;
+            }
+        }
+        for (j, weight) in sizes.iter_mut().enumerate() {
+            if *weight > 0. {
+                *weight /= mass[owner[j]];
             }
         }
     }
-    let centers = mask.iter().sum::<f32>().max(1.);
     let count = heat.iter().filter(|&&v| v == 1.).count().max(1) as f32;
     let device = raw.device();
     let target: Tensor<4> =
         Tensor::from_data(TensorData::new(heat, [batch, classes, h, w]), &device);
-    let valid: Tensor<4> = Tensor::from_data(TensorData::new(mask, [batch, 1, h, w]), &device);
+    // Broadcast each weight over its pair of time/frequency channels.
+    let weights: Tensor<4> =
+        Tensor::from_data(TensorData::new(weights, [batch, 2, 1, plane]), &device);
     let geometry: Tensor<4> =
         Tensor::from_data(TensorData::new(geometry, [batch, 4, h, w]), &device);
     let logits = raw.clone().narrow(1, 0, classes);
@@ -201,7 +242,8 @@ fn dense(raw: Tensor<4>, events: &[Vec<Event>], spec: &ModelSpec) -> Result<Tens
     let offsets = sigmoid(raw.clone().narrow(1, classes, 2));
     let sizes = raw.narrow(1, classes + 2, 2);
     let distance = (Tensor::cat(vec![offsets, sizes], 1) - geometry).abs();
-    let regression = (valid * distance).sum() / centers;
+    let regression =
+        (weights * distance.reshape([batch, 2, 2, plane])).sum() / centers.max(1) as f32;
     Ok(focal + regression)
 }
 
@@ -295,7 +337,86 @@ mod tests {
             assert!(loss.clone().into_scalar::<f32>().is_finite());
             let grad = x.grad(&loss.backward()).unwrap();
             let values = crate::predictor::values(grad).unwrap();
+            assert!(values.iter().all(|v| v.is_finite()));
             assert!(values.iter().any(|&v| v != 0.));
         }
+    }
+
+    // At 16 cells/s and 1 kHz/cell, this peak lies at (1.25, 1.25).
+    const SMALL: Event = Event {
+        class_id: 0,
+        start_time: 0.,
+        end_time: 2.5 / 16.,
+        low_freq: 0.,
+        high_freq: 2500.,
+    };
+    const PLANE: usize = 8 * 16;
+
+    fn dense_gradient(events: Vec<Event>) -> Vec<f32> {
+        let d = Device::flex().autodiff();
+        let mut spec = ModelSpec::new(
+            ModelId::TinyCnn,
+            ModelTask::Detect,
+            vec!["a".into(), "b".into()],
+        );
+        spec.audio.scale = crate::features::FrequencyScale::Linear;
+        let x = Tensor::zeros([1, 6, 8, 16], &d).require_grad();
+        let value = dense(x.clone(), &[events], &spec).unwrap();
+        crate::predictor::values(x.grad(&value.backward()).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn dense_sizes_balance_clipped_and_wide_kernels_with_sparse_offsets() {
+        let large = Event {
+            class_id: 1,
+            start_time: 8. / 16.,
+            end_time: 14.5 / 16.,
+            low_freq: 1000.,
+            high_freq: 7500.,
+        };
+        let grad = dense_gradient(vec![SMALL, large]);
+        let small = 16 + 1;
+        let big = 4 * 16 + 11;
+        for offset in grad[2 * PLANE..4 * PLANE].as_chunks::<PLANE>().0 {
+            assert_eq!(offset.iter().filter(|&&v| v != 0.).count(), 2);
+            for i in [small, big] {
+                assert!((offset[i] - 0.125).abs() < 1e-6);
+            }
+        }
+        for size in grad[4 * PLANE..].as_chunks::<PLANE>().0 {
+            // Both widths and heights exceed one cell, so their gradients are negative.
+            let (mut left, mut right) = (0f32, 0f32);
+            for row in size.as_chunks::<16>().0 {
+                left -= row[..4].iter().sum::<f32>();
+                right -= row[4..].iter().sum::<f32>();
+            }
+            assert!((left - 0.5).abs() < 1e-5 && (right - 0.5).abs() < 1e-5);
+            assert!(size[small] < size[small + 1] && size[small + 1] < 0.);
+            assert!(size[big] < size[big + 1] && size[big + 1] < 0.);
+        }
+    }
+
+    #[test]
+    fn strongest_kernel_owns_geometry_and_first_wins_ties_across_classes() {
+        let narrow = Event {
+            class_id: 1,
+            start_time: 3. / 16.,
+            end_time: 3.5 / 16.,
+            ..SMALL
+        };
+        let grad = dense_gradient(vec![SMALL, narrow]);
+        let width = &grad[4 * PLANE..5 * PLANE];
+        // Equal sigmas. Cell 2 is equidistant, cell 3 belongs to the narrow event.
+        assert!(width[16 + 2] < 0. && width[16 + 3] > 0.);
+
+        let collision = Event {
+            start_time: 1. / 16.,
+            end_time: 1.5 / 16.,
+            ..narrow
+        };
+        let both = dense_gradient(vec![SMALL, collision]);
+        let single = dense_gradient(vec![SMALL]);
+        assert!(both[PLANE + 17] < 0. && single[PLANE + 17] > 0.);
+        assert_eq!(&both[2 * PLANE..], &single[2 * PLANE..]);
     }
 }
