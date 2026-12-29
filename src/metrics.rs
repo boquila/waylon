@@ -547,7 +547,11 @@ impl AveragePrecision {
 
     fn finish(mut self) -> Option<f64> {
         self.flush();
-        (self.hits > 0).then(|| self.sum / self.hits as f64)
+        if self.hits == 0 {
+            None
+        } else {
+            Some(self.sum / self.hits as f64)
+        }
     }
 }
 
