@@ -710,20 +710,55 @@ impl Predictor {
         &self,
         sources: I,
         options: WindowOptions,
-        mut visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
+        visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
     ) -> Result<Vec<AudioInfo>>
     where
         I: IntoIterator,
         I::IntoIter: ExactSizeIterator,
         I::Item: Into<AudioSource<'a>>,
     {
-        self.visit(
+        self.visit_embedding_sources(
             sources.into_iter().map(Into::into),
             options,
-            |batch, tensor| {
-                self.embedding_batch(batch, tensor, options.patch_embeddings, &mut visit)
-            },
+            ReadMode::Strict,
+            visit,
+        )?
+        .into_iter()
+        .collect()
+    }
+
+    /// Like [`Self::visit_embeddings_batch`], but isolate source decoding errors.
+    /// Discard windows already visited for any failed source. Model and callback
+    /// errors still stop the entire batch.
+    pub fn visit_embeddings_batch_results<'a, I>(
+        &self,
+        sources: I,
+        options: WindowOptions,
+        visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
+    ) -> Result<Vec<Result<AudioInfo>>>
+    where
+        I: IntoIterator,
+        I::IntoIter: ExactSizeIterator,
+        I::Item: Into<AudioSource<'a>>,
+    {
+        self.visit_embedding_sources(
+            sources.into_iter().map(Into::into),
+            options,
+            ReadMode::Recover,
+            visit,
         )
+    }
+
+    fn visit_embedding_sources<'a, 'p>(
+        &'p self,
+        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
+        options: WindowOptions,
+        mode: ReadMode<'_, 'p>,
+        mut visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
+    ) -> Result<Vec<Result<AudioInfo>>> {
+        self.visit_sources(sources, options, mode, |batch, tensor| {
+            self.embedding_batch(batch, tensor, options.patch_embeddings, &mut visit)
+        })
     }
 
     /// Return every class score, without top-k or confidence filtering.

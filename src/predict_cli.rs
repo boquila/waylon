@@ -9,10 +9,11 @@ use std::{
     path::{Path, PathBuf},
 };
 use waylon::{
-    AudioInfo, ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions,
-    recording_paths,
+    AudioInfo, ModelTask, PredictOptions, Prediction, Result, WindowOptions, recording_paths,
     tables::{PredictionCsv, RAVEN_SUFFIX},
 };
+
+mod embeddings;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, clap::ValueEnum)]
 enum Format {
@@ -268,20 +269,48 @@ impl PredictArgs {
                 jobs.push(Job { path, output, plot });
             }
         }
-        let run = |writer: Option<&mut dyn Write>| -> Result<()> {
-            let mut table = writer.map(PredictionCsv::new);
-            visit_predictions(
+        if task == ModelTask::Embeddings {
+            return embeddings::run(
                 &predictor,
                 windows,
                 &jobs,
                 self.skip_errors,
+                folder,
+                self.json,
+                self.quiet,
+            );
+        }
+        let run = |writer: Option<&mut dyn Write>| -> Result<()> {
+            let mut table = writer.map(PredictionCsv::new);
+            visit_predictions(
+                &jobs,
+                windows.batch,
+                |chunk| {
+                    let sources = chunk.iter().map(|job| &job.path);
+                    if self.skip_errors {
+                        predictor.inference_batch_results(sources, windows)
+                    } else {
+                        Ok(predictor
+                            .inference_batch_with_info(sources, windows)?
+                            .into_iter()
+                            .map(Ok)
+                            .collect())
+                    }
+                },
                 |job, prediction, info| {
                     if let Some(table) = &mut table {
                         table.write(std::path::absolute(&job.path)?, &prediction)?;
                     }
                     job.save_files(&prediction, info, format)?;
                     if self.json {
-                        print_json(&job.path, &prediction, folder)?;
+                        print_json(&job.path, folder, |out| {
+                            if folder {
+                                serde_json::to_writer(out, &Payload(&prediction))?;
+                            } else {
+                                serde_json::to_writer_pretty(out, &Payload(&prediction))?;
+                            }
+                            Ok(())
+                        })?;
                     } else if !self.quiet {
                         show(&job.path, prediction);
                     }
@@ -300,26 +329,15 @@ impl PredictArgs {
     }
 }
 
-fn visit_predictions(
-    predictor: &Predictor,
-    windows: WindowOptions,
+fn visit_predictions<T>(
     jobs: &[Job],
-    skip_errors: bool,
-    mut visit: impl FnMut(&Job, Prediction, AudioInfo) -> Result<()>,
+    batch: usize,
+    mut predict: impl FnMut(&[Job]) -> Result<Vec<Result<(T, AudioInfo)>>>,
+    mut visit: impl FnMut(&Job, T, AudioInfo) -> Result<()>,
 ) -> Result<()> {
     let mut failed = 0;
-    for chunk in jobs.chunks(windows.batch) {
-        let sources = chunk.iter().map(|job| &job.path);
-        let results = if skip_errors {
-            predictor.inference_batch_results(sources, windows)?
-        } else {
-            predictor
-                .inference_batch_with_info(sources, windows)?
-                .into_iter()
-                .map(Ok)
-                .collect()
-        };
-        for (job, result) in chunk.iter().zip(results) {
+    for chunk in jobs.chunks(batch) {
+        for (job, result) in chunk.iter().zip(predict(chunk)?) {
             match result {
                 Ok((prediction, info)) => visit(job, prediction, info)?,
                 Err(error) => {
@@ -365,23 +383,20 @@ fn output_key(path: &Path) -> Result<PathBuf> {
     Ok(key)
 }
 
-fn print_json(source: &Path, prediction: &Prediction, folder: bool) -> Result<()> {
+fn print_json(
+    source: &Path,
+    folder: bool,
+    write: impl FnOnce(&mut dyn Write) -> Result<()>,
+) -> Result<()> {
     let mut out = io::BufWriter::new(io::stdout().lock());
     if folder {
-        #[derive(Serialize)]
-        struct Row<'a> {
-            source: &'a Path,
-            prediction: Payload<'a>,
-        }
-        serde_json::to_writer(
-            &mut out,
-            &Row {
-                source,
-                prediction: Payload(prediction),
-            },
-        )?;
-    } else {
-        serde_json::to_writer_pretty(&mut out, &Payload(prediction))?;
+        out.write_all(br#"{"source":"#)?;
+        serde_json::to_writer(&mut out, source)?;
+        out.write_all(br#","prediction":"#)?;
+    }
+    write(&mut out)?;
+    if folder {
+        out.write_all(b"}")?;
     }
     writeln!(out)?;
     out.flush()?;
@@ -404,20 +419,28 @@ impl Serialize for Payload<'_> {
     }
 }
 
-fn save(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+fn stage(path: &Path) -> Result<tempfile::NamedTempFile> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    Ok(tempfile::NamedTempFile::new_in(parent)?)
+}
+
+fn persist(file: tempfile::NamedTempFile, path: &Path) -> Result<fs::File> {
+    file.persist_noclobber(path)
+        .with_context(|| format!("creating new file {}", path.display()))
+}
+
+fn save(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
+    let mut file = stage(path)?;
     {
         let mut writer = io::BufWriter::new(&mut file);
         write(&mut writer)?;
         writer.flush()?;
     }
-    file.persist_noclobber(path)
-        .with_context(|| format!("creating new file {}", path.display()))?;
+    persist(file, path)?;
     Ok(())
 }
 
@@ -459,10 +482,11 @@ fn show(path: &Path, prediction: Prediction) {
                 );
             }
         }
-        Prediction::Embeddings(e) => println!(
-            "  {} windows, {}-dimensional embedding",
-            e.windows.len(),
-            e.audio_embedding.len()
-        ),
+        Prediction::Embeddings(e) => show_embeddings(e.windows.len(), e.audio_embedding.len()),
     }
+}
+
+fn show_embeddings(count: usize, dimension: usize) {
+    let plural = if count == 1 { "" } else { "s" };
+    println!("  {count} window{plural}, {dimension}-dimensional embedding");
 }

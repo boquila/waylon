@@ -22,11 +22,43 @@ pub fn plot_svg<'a>(
     info: AudioInfo,
     prediction: &Prediction,
 ) -> Result<String> {
+    let caption = match prediction {
+        Prediction::Classifications(items) => summary("class", items)?,
+        Prediction::Tags(items) => summary("tag", items)?,
+        Prediction::Detections(events) => match events.len() {
+            1 => "1 detection".to_owned(),
+            count if count > MAX_EVENTS => format!("Top {MAX_EVENTS} of {count} detections"),
+            count => format!("{count} detections"),
+        },
+        Prediction::Embeddings(e) => {
+            return plot_embedding_svg(source, info, e.audio_embedding.len(), e.windows.len());
+        }
+    };
+    render(source.into(), info, &caption, prediction.detections())
+}
+
+/// Render a spectrogram after visiting embeddings without retaining the windows.
+pub fn plot_embedding_svg<'a>(
+    source: impl Into<AudioSource<'a>>,
+    info: AudioInfo,
+    dimension: usize,
+    windows: usize,
+) -> Result<String> {
+    let plural = if windows == 1 { "" } else { "s" };
+    let caption = format!("{dimension}-dimensional embedding   ·   {windows} window{plural}");
+    render(source.into(), info, &caption, None)
+}
+
+fn render(
+    source: AudioSource<'_>,
+    info: AudioInfo,
+    caption: &str,
+    events: Option<&[Detection]>,
+) -> Result<String> {
     ensure!(
         info.source_rate > 0 && info.source_samples > 0,
         "missing source audio information"
     );
-    let source = source.into();
     let name = match &source {
         AudioSource::Path(path) => path.file_name().unwrap_or_default().to_string_lossy(),
         _ => "Recording".into(),
@@ -52,21 +84,6 @@ pub fn plot_svg<'a>(
         decimal(freq * 2.0),
         decimal(time)
     );
-    let caption = match prediction {
-        Prediction::Classifications(items) => summary("class", items)?,
-        Prediction::Tags(items) => summary("tag", items)?,
-        Prediction::Detections(events) => match events.len() {
-            1 => "1 detection".to_owned(),
-            count if count > MAX_EVENTS => format!("Top {MAX_EVENTS} of {count} detections"),
-            count => format!("{count} detections"),
-        },
-        Prediction::Embeddings(e) => format!(
-            "{}-dimensional embedding   ·   {} window{}",
-            e.audio_embedding.len(),
-            e.windows.len(),
-            if e.windows.len() == 1 { "" } else { "s" },
-        ),
-    };
     let mut svg = format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" role="img" aria-labelledby="title description" width="1080" height="500" viewBox="0 0 1080 500" font-family="Inter, Segoe UI, DejaVu Sans, sans-serif" font-size="16" fill="#26354e">
 <title id="title">{title} — {caption}</title>
@@ -113,7 +130,7 @@ pub fn plot_svg<'a>(
         let y = TOP + i as f64 / 6.0 * HEIGHT + 5.5;
         writeln!(svg, r#"<text x="1032" y="{y:.2}">{}</text>"#, i * -10)?;
     }
-    if let Some(events) = prediction.detections() {
+    if let Some(events) = events {
         annotate(&mut svg, events, duration, nyquist)?;
     }
     svg.push_str("</svg>\n");
