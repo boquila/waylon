@@ -26,19 +26,6 @@ def clips(table):
     return labels
 
 
-def validation_clips(folder, val):
-    # All splits share clips/. Link only validation audio into a temporary folder.
-    truth = {}
-    for i, path in enumerate(sorted(val)):
-        target = folder / f"{i:04}.wav"
-        try:
-            target.hardlink_to(path)
-        except OSError:
-            shutil.copyfile(path, target)
-        truth[target.name] = val[path]
-    return truth
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path, help="tag directory from prepare.py --tags")
@@ -70,11 +57,10 @@ def main():
             raise SystemExit(f"waylon {command} failed")
         return json.loads(result.stdout)
 
-    with tempfile.TemporaryDirectory(dir=root.parent) as tmp:
+    with tempfile.TemporaryDirectory() as tmp:
         print(f"Indexing {len(val)} validation clips", flush=True)
-        truth = validation_clips(Path(tmp), val)
         index = Path(tmp) / "val.wli"
-        run("index", "--output", index, "--source", tmp)
+        run("index", "--output", index, "--source", root / "val.csv")
         search = ["--index", index, "--top-k", "20", "--per-recording", "1"]
         print("P@20     1 query   4 queries   4 queries + 4 background", flush=True)
         rows = []
@@ -87,10 +73,10 @@ def main():
                 queries = (positive[:1], positive, [*positive, "--negative", *negative])
                 for i, query in enumerate(queries):
                     hits = run("search", *search, "--query", *query)
-                    names = {Path(hit["source"]).name for hit in hits}
-                    if len(names) != 20:
+                    paths = {Path(hit["source"]) for hit in hits}
+                    if len(paths) != 20:
                         raise ValueError("Expected 20 distinct validation clips")
-                    totals[i] += sum(label in truth[name] for name in names)
+                    totals[i] += sum(label in val[path] for path in paths)
             scores = [total / (20 * len(pools)) for total in totals]
             rows.append(scores)
             print(f"{seed:>4}", *(f"{score:10.4f}" for score in scores), flush=True)

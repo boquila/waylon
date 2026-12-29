@@ -36,7 +36,7 @@ impl EmbeddingArgs {
     ) -> Result<(waylon::Predictor, SearchOptions)> {
         if !self.skip_errors || !sources.iter().any(|path| path.exists()) {
             for path in sources {
-                crate::require_input(path, "recording or folder")?;
+                crate::require_input(path, "recording, folder or CSV/TSV table")?;
             }
         }
         let model = self.compute.load(
@@ -58,7 +58,7 @@ impl EmbeddingArgs {
 pub struct IndexArgs {
     #[command(flatten)]
     embed: EmbeddingArgs,
-    /// Recordings or folders to index recursively.
+    /// Recordings, folders (recursive) or CSV/TSV tables to index.
     #[arg(long, required = true, num_args = 1..)]
     source: Vec<PathBuf>,
     /// New .wli file.
@@ -111,7 +111,7 @@ pub struct SearchArgs {
     /// Maximum hits from any one recording.
     #[arg(long)]
     per_recording: Option<NonZeroUsize>,
-    /// Recordings or folders to search recursively.
+    /// Recordings, folders (recursive) or CSV/TSV tables to search.
     #[arg(long, num_args = 1..)]
     source: Vec<PathBuf>,
     /// Search an existing .wli file without reading the source recordings.

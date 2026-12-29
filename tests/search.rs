@@ -39,6 +39,126 @@ fn tone(step: f32) -> Vec<f32> {
 }
 
 #[test]
+fn recording_tables_keep_first_paths_and_ignore_annotations() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let a = root.join("a.wav");
+    let b = root.join("b, 2.wav");
+    fs::write(&a, [])?;
+    fs::write(&b, [])?;
+    fs::hard_link(&a, root.join("alias.wav"))?;
+    let csv = root.join("val.CSV");
+    fs::write(
+        &csv,
+        "class_id,file\n3,\"b, 2.wav\"\n4,a.wav\n5,\"b, 2.wav\"\n6,alias.wav\n",
+    )?;
+    assert_eq!(recording_paths(&csv)?, [b.clone(), a.clone()]);
+    let tsv = root.join("events.tsv");
+    fs::write(
+        &tsv,
+        "filename\tonset\toffset\tevent_label\na.wav\t0\t0.3\tlow\nb, 2.wav\n",
+    )?;
+    assert_eq!(recording_paths(&tsv)?, [a, b]);
+    for bad in [
+        "label\nhigh\n",
+        "path,file\na.wav,a.wav\n",
+        "path\n",
+        "path,label\n,low\n",
+        "path\nval.CSV\n",
+        "path,a,b\na.wav,x\n",
+    ] {
+        fs::write(&csv, bad)?;
+        assert!(format!("{:#}", recording_paths(&csv).unwrap_err()).contains("val.CSV"));
+    }
+    // A folder scan ignores tables, including malformed ones.
+    assert_eq!(recording_paths(root)?.len(), 3);
+    Ok(())
+}
+
+#[test]
+fn cli_predict_search_and_index_read_only_listed_recordings() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    model(root)?;
+    let clip = Audio::new(tone(0.13), RATE)?;
+    fs::create_dir_all(root.join("split/site"))?;
+    for name in ["split/site/a.wav", "split/other.wav", "a.wav", "query.wav"] {
+        clip.write_wav(root.join(name))?;
+    }
+    let table = root.join("split/val.csv");
+    fs::write(
+        &table,
+        "path,label\nsite/a.wav,low\nsite/a.wav,high\nmissing.wav,\n../a.wav,\n",
+    )?;
+    let run = |cmd, args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(root)
+            .args([cmd, "--model", "model.bpk", "--device", "cpu", "--json"])
+            .args(args)
+            .output()
+    };
+    let source = ["--source", "split/val.csv", "--skip-errors"];
+    let predict = run(
+        "predict",
+        &[&source[..], &["-o", "results.json", "--plot", "plots"]].concat(),
+    )?;
+    let direct = run("search", &[&source[..], &["--query", "query.wav"]].concat())?;
+    let made = run("index", &[&source[..], &["-o", "val.wli"]].concat())?;
+    for output in [&predict, &direct, &made] {
+        let warning = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && warning.contains("missing.wav"),
+            "{warning}"
+        );
+    }
+    let rows: Vec<serde_json::Value> =
+        serde_json::from_slice(&fs::read(root.join("results.json"))?)?;
+    let hits: Vec<SearchMatch> = serde_json::from_slice(&direct.stdout)?;
+    assert_eq!((rows.len(), hits.len()), (2, 2));
+    for ((row, hit), path) in rows
+        .iter()
+        .zip(hits)
+        .zip(["split/site/a.wav", "split/../a.wav"])
+    {
+        assert_eq!(Path::new(row["source"].as_str().unwrap()), Path::new(path));
+        assert_eq!(hit.source, Path::new(path));
+    }
+    assert!(root.join("plots/site/a.wav.svg").is_file());
+    assert!(!root.join("a.wav.svg").exists());
+    let external = fs::read_dir(root.join("plots/_external"))?
+        .next()
+        .unwrap()?
+        .path();
+    assert!(external.join("a.wav.svg").is_file());
+    let indexed = run("search", &["--index", "val.wli", "--query", "query.wav"])?;
+    let hits: Vec<SearchMatch> = serde_json::from_slice(&indexed.stdout)?;
+    assert_eq!(hits.len(), 2);
+    assert_eq!(
+        hits[1].source.canonicalize()?,
+        root.join("a.wav").canonicalize()?
+    );
+
+    let absolute = root.join("split/site/a.wav");
+    #[cfg(unix)]
+    let absolute = absolute.canonicalize()?;
+    fs::write(&table, format!("path\n{}\n", absolute.display()))?;
+    let single = run("predict", &[&source[..], &["-o", "files"]].concat())?;
+    assert!(single.status.success());
+    assert!(root.join("files/site/a.wav.json").is_file());
+    assert!(!root.join("split/site/a.wav.json").exists());
+    #[cfg(unix)]
+    {
+        fs::create_dir(root.join("linked"))?;
+        std::os::unix::fs::symlink(root, root.join("linked/site"))?;
+        let escape = run("predict", &[&source[..], &["-o", "linked"]].concat())?;
+        assert!(!escape.status.success());
+        assert!(String::from_utf8_lossy(&escape.stderr).contains("escapes"));
+        assert!(!root.join("a.wav.json").exists());
+    }
+    Ok(())
+}
+
+#[test]
 fn cli_ranks_across_folders_and_keeps_earlier_ties() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();

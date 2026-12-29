@@ -1,6 +1,7 @@
 use crate::{
-    AudioSource, Predictor, Result, WindowEmbedding, WindowOptions, audio::is_audio_path,
-    dataset::recording_id,
+    AudioSource, Predictor, Result, WindowEmbedding, WindowOptions,
+    audio::is_audio_path,
+    dataset::{is_recording_table, recording_id, table_paths},
 };
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
@@ -212,6 +213,7 @@ type Skip<'a> = &'a mut dyn FnMut(&Path, &anyhow::Error);
 
 impl Predictor {
     /// Find the windows most similar to one clip or a [`SearchQuery`].
+    /// Sources may be files, folders or CSV/TSV tables (see [`recording_paths`]).
     /// Search each recording once, using its first supplied path. Overlapping
     /// windows within the same recording are allowed.
     /// Equal scores retain the earliest visited match. Zero vectors are skipped.
@@ -395,10 +397,15 @@ fn cosine(direction: &[f64], row: &[f32]) -> Option<f64> {
     (energy > 0.).then(|| (dot / energy.sqrt()).clamp(-1., 1.))
 }
 
-/// Return an explicit file or recursively list a folder's audio files in path order.
+/// List one recording, a folder's audio files in recursive path order, or the
+/// recordings in an explicit CSV/TSV table. Tables use `path`, `file` or `filename`
+/// relative to the table and keep the first occurrence of each recording.
 pub fn recording_paths(source: impl AsRef<Path>) -> Result<Vec<PathBuf>> {
     let source = source.as_ref();
     if !source.is_dir() {
+        if is_recording_table(source) {
+            return table_paths(source);
+        }
         return Ok(vec![source.to_owned()]);
     }
     let mut paths = Vec::new();

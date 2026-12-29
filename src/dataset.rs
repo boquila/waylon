@@ -14,6 +14,7 @@ pub use inspect::{
     ClassCount, DatasetReport, InspectOptions, Issue, SplitReport, default_workers, inspect,
     inspect_with_options,
 };
+pub(crate) use manifest::table_paths;
 pub use resample::{ResampleReport, resample};
 pub use split::{PartitionReport, SplitOptions, split};
 pub use transform::{ConvertOptions, TransformReport, convert, convert_with_options};
@@ -26,6 +27,11 @@ use crate::{
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+
+/// Whether a path has a CSV or TSV recording table extension.
+pub fn is_recording_table(path: impl AsRef<Path>) -> bool {
+    manifest::delimiter(path.as_ref()).is_some()
+}
 
 /// Compare physical recordings across split and background checks. Keeping
 /// only the file ID avoids holding an open descriptor for each recording.

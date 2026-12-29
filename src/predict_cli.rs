@@ -3,13 +3,16 @@ use anyhow::{Context, ensure};
 use clap::Args;
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     fs,
     io::{self, Write},
     num::NonZeroUsize,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 use waylon::{
-    AudioInfo, ModelTask, PredictOptions, Prediction, Result, WindowOptions, recording_paths,
+    AudioInfo, ModelTask, PredictOptions, Prediction, Result, WindowOptions,
+    dataset::is_recording_table,
+    recording_paths,
     tables::{PredictionCsv, RAVEN_SUFFIX},
 };
 
@@ -29,7 +32,7 @@ enum Format {
 pub struct PredictArgs {
     #[command(flatten)]
     weights: crate::Weights,
-    /// Recording or folder of recordings. Subdirectories are included.
+    /// Recording, folder (recursive) or CSV/TSV table with a path column.
     #[arg(long)]
     source: PathBuf,
     #[command(flatten)]
@@ -104,7 +107,7 @@ pub struct PredictArgs {
     #[arg(long, hide_short_help = true, help_heading = "Embeddings")]
     patch_embeddings: bool,
     /// Save a report (.json, .jsonl, .csv), a plot (.svg) or a Raven table (.selections.txt).
-    /// For a folder, use a report or a directory of per-recording files.
+    /// For a folder or table, use a report or a directory of per-recording files.
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Override the output format. Default JSON. Raven requires detections.
@@ -116,19 +119,19 @@ pub struct PredictArgs {
     /// Include recordings with no results in CSV as a path and blank fields.
     #[arg(long, hide_short_help = true, help_heading = "Folders")]
     include_empty: bool,
-    /// Save an annotated spectrogram as SVG. For a folder, supply a directory.
+    /// Save an annotated spectrogram as SVG. For a folder or table, supply a directory.
     #[arg(long)]
     plot: Option<PathBuf>,
     /// Skip files already written under --output or --plot, by name only.
     #[arg(long, hide_short_help = true, help_heading = "Folders")]
     skip_existing: bool,
-    /// Warn on unreadable recordings and continue with the rest of the folder.
+    /// Warn on unreadable recordings and continue with the rest of the folder or table.
     #[arg(long, hide_short_help = true, help_heading = "Folders")]
     skip_errors: bool,
     /// Write results or plots without printing each prediction.
     #[arg(long, hide_short_help = true, conflicts_with = "json")]
     quiet: bool,
-    /// Print JSON. A folder produces one record per line in filename order.
+    /// Print JSON. Folders and tables produce one line per recording in source order.
     #[arg(long)]
     json: bool,
 }
@@ -195,7 +198,9 @@ impl Job {
 impl PredictArgs {
     pub fn run(mut self, auto_threads: bool) -> Result<()> {
         let folder = self.source.is_dir();
-        let report = self.destinations(folder)?;
+        let table = !folder && is_recording_table(&self.source);
+        let collection = folder || table;
+        let report = self.destinations(collection)?;
         let mut options = PredictOptions::default();
         if let Some(iou) = self.iou {
             options.iou = iou;
@@ -219,7 +224,8 @@ impl PredictArgs {
             }
             None => self.class,
         };
-        crate::require_input(&self.source, "recording or folder")?;
+        crate::require_input(&self.source, "recording, folder or CSV/TSV table")?;
+        let paths = recording_paths(&self.source)?;
         let embeddings = self.embeddings || self.patch_embeddings;
         let mut predictor = self.compute.load(
             self.weights.resolve(!self.quiet && !self.json)?,
@@ -317,8 +323,8 @@ impl PredictArgs {
             ..defaults
         };
         ensure!(
-            folder || !(self.skip_errors || self.skip_existing),
-            "--skip-errors and --skip-existing require a source folder"
+            collection || !(self.skip_errors || self.skip_existing),
+            "--skip-errors and --skip-existing require a source folder or table"
         );
         ensure!(
             !(self.skip_existing || self.quiet)
@@ -333,7 +339,7 @@ impl PredictArgs {
             Format::Csv => ".csv",
             Format::Raven => RAVEN_SUFFIX,
         };
-        let single = if folder {
+        let single = if collection {
             self.csv.as_deref().or(report.as_deref())
         } else {
             self.csv.as_deref().or(self.output.as_deref())
@@ -343,16 +349,31 @@ impl PredictArgs {
             .map(output_key)
             .transpose()?;
         let mut jobs = Vec::new();
-        for path in recording_paths(&self.source)? {
-            let target = |dest: Option<&Path>, suffix: &str| -> Result<Option<PathBuf>> {
+        let mut targets = HashSet::new();
+        for path in paths {
+            let mut target = |dest: Option<&Path>, suffix: &str| -> Result<Option<PathBuf>> {
                 let Some(dest) = dest else { return Ok(None) };
-                let target = if folder {
-                    let mut name = path.strip_prefix(&self.source)?.as_os_str().to_os_string();
+                let target = if collection {
+                    let mut name = if table {
+                        table_output_name(&self.source, &path)?.into_os_string()
+                    } else {
+                        path.strip_prefix(&self.source)?.as_os_str().to_owned()
+                    };
                     name.push(suffix);
                     dest.join(name)
                 } else {
                     dest.to_owned()
                 };
+                if table {
+                    let key = output_key(&target)?;
+                    ensure!(
+                        key.starts_with(output_key(dest)?),
+                        "output {} escapes {}",
+                        target.display(),
+                        dest.display()
+                    );
+                    ensure!(targets.insert(key), "duplicate output {}", target.display());
+                }
                 if self.skip_existing && target.is_file() {
                     return Ok(None);
                 }
@@ -377,7 +398,7 @@ impl PredictArgs {
                 && self.output.is_none()
                 && self.plot.is_none()
                 && report.is_none());
-        let mut json = JsonOutput::new(folder, stdout, self.quiet, report)?;
+        let mut json = JsonOutput::new(collection, stdout, self.quiet, report)?;
         if self.scores {
             windows::scores(&predictor, windows, &jobs, self.skip_errors, &mut json)?;
             return json.finish();
@@ -416,7 +437,7 @@ impl PredictArgs {
                     let open = json.write(
                         &job.path,
                         |out| {
-                            if folder {
+                            if collection {
                                 serde_json::to_writer(out, &Payload(&prediction))?;
                             } else {
                                 serde_json::to_writer_pretty(out, &Payload(&prediction))?;
@@ -479,6 +500,26 @@ fn require_new(target: &Path) -> Result<()> {
         target.display()
     );
     Ok(())
+}
+
+// Mirror recordings under the table directory. Other directories get a
+// stable identifier so equal basenames stay distinct without copying "..".
+fn table_output_name(table: &Path, path: &Path) -> Result<PathBuf> {
+    use sha2::{Digest, Sha256};
+    let root = std::path::absolute(table)?;
+    let path = std::path::absolute(path)?;
+    if let Ok(relative) = path.strip_prefix(root.parent().context("missing table directory")?)
+        && relative
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+    {
+        return Ok(relative.to_owned());
+    }
+    let parent = path.parent().context("missing recording directory")?;
+    let hash = Sha256::digest(parent.as_os_str().as_encoded_bytes());
+    Ok(Path::new("_external")
+        .join(&format!("{hash:x}")[..16])
+        .join(path.file_name().context("missing recording name")?))
 }
 
 // Resolve existing symlinks before comparing output files that do not yet exist.

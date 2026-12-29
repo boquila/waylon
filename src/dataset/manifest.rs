@@ -3,7 +3,7 @@ use crate::{ModelTask, Result, audio::is_audio_path, features::AudioConfig, vali
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
@@ -592,6 +592,78 @@ fn table_reader(file: &Path, flexible: bool) -> Result<csv::Reader<fs::File>> {
         .with_context(|| format!("cannot open split table {}", file.display()))
 }
 
+fn table_rows(
+    file: &Path,
+    mut reader: csv::Reader<fs::File>,
+    headers: &csv::StringRecord,
+    mut visit: impl FnMut(&csv::StringRecord, PathBuf) -> Result<()>,
+) -> Result<()> {
+    let mut columns = headers
+        .iter()
+        .enumerate()
+        .filter(|(_, h)| matches!(*h, "filename" | "file" | "path"));
+    let (Some((column, _)), None) = (columns.next(), columns.next()) else {
+        bail!(
+            "{} needs exactly one path, file or filename column",
+            file.display()
+        );
+    };
+    let parent = file.parent().unwrap_or(Path::new("."));
+    for record in reader.records() {
+        let mut record = record.with_context(|| format!("invalid CSV {}", file.display()))?;
+        let line = record.position().map_or(0, |p| p.line());
+        let here = || format!("{}:{line}", file.display());
+        // A negative DCASE row can contain only the filename. Never pad
+        // a partial annotation or silently discard extra columns.
+        if record.len() != headers.len() {
+            ensure!(
+                record.len() == 1 && column == 0,
+                "{}: expected {} columns",
+                here(),
+                headers.len()
+            );
+            for _ in 1..headers.len() {
+                record.push_field("");
+            }
+        }
+        ensure!(
+            !record[column].is_empty(),
+            "{}: empty recording path",
+            here()
+        );
+        visit(&record, parent.join(&record[column])).with_context(here)?;
+    }
+    Ok(())
+}
+
+// Inference needs only the recording column. Labels, times and model IDs
+// in an annotation or prediction table never change the audio being read.
+pub(crate) fn table_paths(file: &Path) -> Result<Vec<PathBuf>> {
+    let mut reader = table_reader(file, true)?;
+    let headers = reader.headers()?.clone();
+    let mut seen = HashSet::new();
+    let mut ids = HashSet::new();
+    let mut paths = Vec::new();
+    table_rows(file, reader, &headers, |_, path| {
+        ensure!(
+            is_audio_path(&path),
+            "expected an audio file, got {}",
+            path.display()
+        );
+        // Preserve unreadable paths so --skip-errors can report them.
+        if seen.insert(path.clone())
+            && super::recording_id(&path)
+                .ok()
+                .is_none_or(|id| ids.insert(id))
+        {
+            paths.push(path);
+        }
+        Ok(())
+    })?;
+    ensure!(!paths.is_empty(), "no recordings in {}", file.display());
+    Ok(paths)
+}
+
 impl RawSplit {
     fn read(
         root: &Path,
@@ -611,6 +683,10 @@ impl RawSplit {
                 let audio = root.join(audio);
                 let tables = root.join(raven);
                 let folder = audio.is_dir();
+                ensure!(
+                    folder || delimiter(&audio).is_none(),
+                    "pair Raven tables with a recording or folder"
+                );
                 if folder {
                     split.directories.push(fs::canonicalize(&audio)?);
                 }
@@ -770,30 +846,11 @@ impl RawSplit {
                 );
             }
         }
-        for record in reader.records() {
-            let mut record = record.with_context(|| format!("invalid CSV {}", file.display()))?;
-            let line = record.position().map_or(0, |p| p.line());
-            let here = || format!("{}:{line}", file.display());
-            // A negative DCASE row can contain only the filename. Never pad
-            // a partial annotation or silently discard extra columns.
-            if record.len() != headers.len() {
-                ensure!(
-                    task == ModelTask::Segment
-                        && record.len() == 1
-                        && matches!(headers.get(0), Some("filename" | "file" | "path")),
-                    "{}: expected {} columns",
-                    here(),
-                    headers.len()
-                );
-                for _ in 1..headers.len() {
-                    record.push_field("");
-                }
-            }
-            let mut row: Row = record.deserialize(Some(&headers)).with_context(here)?;
-            row.path = file.parent().unwrap_or(Path::new(".")).join(row.path);
-            self.add(row, task, names).with_context(here)?;
-        }
-        Ok(())
+        table_rows(file, reader, &headers, |record, path| {
+            let mut row: Row = record.deserialize(Some(&headers))?;
+            row.path = path;
+            self.add(row, task, names)
+        })
     }
 
     fn add(&mut self, row: Row, task: ModelTask, names: Option<&[String]>) -> Result<()> {
