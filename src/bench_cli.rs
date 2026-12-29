@@ -1,7 +1,7 @@
 //! Replayable benchmark workloads. A sweep isolates each case in a fresh process.
 
-use crate::DeviceSelection;
 use crate::predict_cli::save_json;
+use crate::{DeviceSelection, InferenceDevice};
 use anyhow::{Context, ensure};
 use clap::{Args, ValueEnum};
 use serde::{Deserialize, Serialize};
@@ -48,8 +48,8 @@ pub struct BenchArgs {
     /// Sweep the three compact encoders and all four training tasks.
     #[arg(long, conflicts_with_all = ["model", "architecture", "data", "task"])]
     suite: bool,
-    #[arg(long, value_enum)]
-    device: Option<DeviceSelection>,
+    #[command(flatten)]
+    compute: InferenceDevice,
     /// Batch sizes to sweep. Defaults to 1 for prediction and 4 for training.
     #[arg(long, value_delimiter = ',')]
     batch: Vec<usize>,
@@ -85,7 +85,7 @@ pub struct BenchArgs {
         long,
         value_name = "FILE",
         conflicts_with_all = [
-            "mode", "model", "architecture", "suite", "device", "batch",
+            "mode", "model", "architecture", "suite", "device", "fp16", "batch",
             "data", "task", "steps", "workers", "prefetch", "warmup", "runs"
         ]
     )]
@@ -105,6 +105,8 @@ struct Case {
     weights: Option<PathBuf>,
     device: DeviceSelection,
     #[serde(default)]
+    fp16: bool,
+    #[serde(default)]
     threads: Option<std::num::NonZeroUsize>,
     batch: usize,
     warmup: usize,
@@ -120,6 +122,13 @@ struct Case {
 
 impl Case {
     fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.fp16
+                || (self.mode == Mode::Predict
+                    && self.device == DeviceSelection::Gpu
+                    && self.model == ModelId::AstBase),
+            "--fp16 requires ast-base prediction on a supported GPU"
+        );
         ensure!(
             self.device != DeviceSelection::Auto,
             "a saved benchmark must specify the measured CPU or GPU device"
@@ -251,7 +260,8 @@ impl BenchArgs {
                     mode,
                     model,
                     weights: weights.clone(),
-                    device: self.device.unwrap_or(DeviceSelection::Cpu).selected(),
+                    device: self.compute.selected(),
+                    fp16: self.compute.fp16,
                     threads: std::num::NonZeroUsize::new(rayon::current_num_threads()),
                     batch,
                     warmup: self.warmup.unwrap_or(if training { 2 } else { 3 }),
@@ -274,6 +284,8 @@ struct PredictionTiming {
     task: ModelTask,
     device: DeviceSelection,
     #[serde(default)]
+    fp16: bool,
+    #[serde(default)]
     threads: usize,
     batch: usize,
     input_size: [usize; 2],
@@ -293,6 +305,11 @@ fn predict(case: &Case) -> Result<PredictionTiming> {
     let device_setup_ms = started.elapsed().as_secs_f64() * 1000.;
     let load = Instant::now();
     let predictor = Predictor::new_on_device(path, device)?;
+    let predictor = if case.fp16 {
+        predictor.with_fp16()?
+    } else {
+        predictor
+    };
     let model_load_host_ms = load.elapsed().as_secs_f64() * 1000.;
     ensure!(
         predictor.model_id() == case.model,
@@ -310,6 +327,7 @@ fn predict(case: &Case) -> Result<PredictionTiming> {
         model: case.model,
         task: predictor.task(),
         device: case.device,
+        fp16: case.fp16,
         threads: rayon::current_num_threads(),
         batch: case.batch,
         input_size: predictor.input_size(),
@@ -559,6 +577,7 @@ impl Row {
                     && p.inference.timed_runs == b.inference.timed_runs
                     && p.batch == b.batch
                     && p.device == b.device
+                    && p.fp16 == b.fp16
             }
             #[cfg(feature = "training")]
             (
@@ -599,8 +618,9 @@ impl Row {
     fn display(&self) {
         let detail = match &self.measurement {
             Measurement::Predict(p) => format!(
-                "{}  cold {:.2} ms  first {:.2} ms  mean {:.2} ms  p50 {:.2} ms  p95 {:.2} ms",
+                "{}{}  cold {:.2} ms  first {:.2} ms  mean {:.2} ms  p50 {:.2} ms  p95 {:.2} ms",
                 p.task,
+                if p.fp16 { " FP16" } else { "" },
                 p.cold_start_ms,
                 p.inference.first_inference_ms,
                 p.inference.mean_ms,

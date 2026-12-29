@@ -277,6 +277,15 @@ pub enum Output {
 }
 
 impl AudioNet {
+    #[cfg(feature = "gpu")]
+    pub(crate) fn prepare_ast_fp16(&mut self) -> Result<()> {
+        self.encoder
+            .ast
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("FP16 inference requires ast-base"))?
+            .prepare_fp16()
+    }
+
     /// Omit the self-supervised projector from deployable representations.
     pub(crate) fn for_inference(mut self) -> Self {
         #[cfg(feature = "training")]

@@ -65,19 +65,26 @@ def torch(args, spec):
         .to(device)
         .eval()
     )
+    if args.fp16:
+        # Convert once, outside measurement. The waveform frontend and
+        # score postprocessing use the same FP32 interface on both sides.
+        model.half()
 
     @torch.inference_mode()
     def run(samples):
         inputs = processor(
             samples, sampling_rate=spec["sample_rate"], return_tensors="pt"
         )
-        logits = model(inputs.input_values.to(device)).logits
+        features = inputs.input_values.to(device, dtype=model.dtype)
+        logits = model(features).logits.float()
         scores = logits.sigmoid() if spec["task"] == "tag" else logits.softmax(dim=-1)
         return scores.cpu().numpy()
 
     frontend = "torchaudio" if is_speech_available() else "NumPy"
     name = torch.cuda.get_device_name() if device == "cuda" else "CPU"
     engine = f"PyTorch {torch.__version__} Transformers {__version__} {frontend} {name}"
+    if args.fp16:
+        engine += " FP16"
     return run, torch.cuda.synchronize if device == "cuda" else _host, engine
 
 

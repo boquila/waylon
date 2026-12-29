@@ -268,6 +268,25 @@ impl Predictor {
     pub fn model_id(&self) -> ModelId {
         self.spec.architecture
     }
+
+    /// Run the AST-Base patch projection and transformer linears in FP16.
+    /// Requires WGPU with half-precision arithmetic. Attention, normalization
+    /// and public outputs stay in FP32. The Burnpack is unchanged.
+    pub fn with_fp16(self) -> Result<Self> {
+        ensure!(
+            self.model_id() == ModelId::AstBase,
+            "FP16 inference requires ast-base"
+        );
+        #[cfg(not(feature = "gpu"))]
+        anyhow::bail!("FP16 inference requires WGPU, build with --features gpu");
+        #[cfg(feature = "gpu")]
+        {
+            let mut predictor = self;
+            predictor.net.prepare_ast_fp16()?;
+            Ok(predictor)
+        }
+    }
+
     /// Thresholds used for tagging and detection.
     pub const fn options(&self) -> PredictOptions {
         self.options
@@ -783,6 +802,19 @@ pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fp16_requires_ast_base_and_wgpu() -> Result<()> {
+        for (id, message) in [(ModelId::AstTiny, "ast-base"), (ModelId::AstBase, "WGPU")] {
+            let device = Device::flex();
+            let spec = ModelSpec::new(id, ModelTask::Embeddings, vec![]);
+            let net = spec.init(&device)?;
+            let predictor = Predictor::from_parts(spec, net, PredictOptions::default(), device)?;
+            let error = predictor.with_fp16().err().expect("CPU must stay in FP32");
+            assert!(error.to_string().contains(message));
+        }
+        Ok(())
+    }
 
     #[test]
     fn forwards_fill_across_recordings_and_flush_once() -> Result<()> {

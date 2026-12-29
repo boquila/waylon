@@ -27,6 +27,25 @@ fn report(p: &Project, name: &str) -> Value {
 }
 
 #[test]
+fn repacking_identical_tensors_preserves_the_benchmark_fingerprint() -> Result<()> {
+    let p = with_weights()?;
+    let original = fs::read(p.path().join("model.bpk"))?;
+    p.run(&[
+        "pack-weights",
+        "--architecture",
+        "tiny-cnn",
+        "--state",
+        "model.safetensors",
+        "--output",
+        "again.bpk",
+    ]);
+    assert!(original == fs::read(p.path().join("again.bpk"))?);
+    let predictor = waylon::Predictor::new_from_bytes(&original)?;
+    assert!(predictor.with_fp16().is_err());
+    Ok(())
+}
+
+#[test]
 fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
     let p = with_weights()?;
     let prediction: Value = serde_json::from_str(&p.run(&[
@@ -67,6 +86,8 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
     assert_eq!(rows.len(), 2);
     for (i, row) in rows.iter().enumerate() {
         let measurement = &row["measurement"]["predict"];
+        assert_eq!(measurement["fp16"], false);
+        assert_eq!(row["case"]["fp16"], false);
         assert_eq!(row["case"]["threads"], 1);
         assert_eq!(measurement["threads"], 1);
         assert_eq!(measurement["batch"], i + 1);
@@ -119,6 +140,9 @@ fn benchmark_rejects_ambiguous_or_empty_workloads() -> Result<()> {
     for args in [
         &["--compare", "base.json", "--model", "model.bpk"][..],
         &["--compare", "base.json", "--fail-on-regression", "101"],
+        &["--compare", "base.json", "--fp16"],
+        &["--model", "model.bpk", "--device", "cpu", "--fp16"],
+        &["train", "--fp16"],
         &["--fail-on-regression", "5"],
         &["--model", "model.bpk", "--runs", "0"],
         &["--model", "model.bpk", "--batch", "0"],

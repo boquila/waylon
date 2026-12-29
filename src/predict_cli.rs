@@ -1,4 +1,4 @@
-use crate::DeviceSelection;
+use crate::InferenceDevice;
 use anyhow::{Context, ensure};
 use clap::Args;
 use serde::Serialize;
@@ -9,7 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use waylon::{
-    ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions, recording_paths,
+    ModelTask, PredictOptions, Prediction, Result, WindowOptions, recording_paths,
     tables::RAVEN_SUFFIX,
 };
 
@@ -29,8 +29,8 @@ pub struct PredictArgs {
     /// Recording or folder of recordings. Subdirectories are included.
     #[arg(long)]
     source: PathBuf,
-    #[arg(long, value_enum, default_value = "cpu")]
-    device: DeviceSelection,
+    #[command(flatten)]
+    compute: InferenceDevice,
     /// Number of windows per model forward.
     #[arg(long, default_value = "1")]
     batch: NonZeroUsize,
@@ -80,8 +80,7 @@ impl PredictArgs {
             confidence: self.confidence,
             iou: self.iou,
         };
-        let predictor =
-            Predictor::with_options_on_device(self.model, self.device.resolve()?, options)?;
+        let predictor = self.compute.load(self.model, options)?;
         let format = self.format.unwrap_or_default();
         if format != Format::Json {
             ensure!(

@@ -25,6 +25,42 @@ enum DeviceSelection {
     Auto,
 }
 
+#[derive(Debug, clap::Args)]
+struct InferenceDevice {
+    /// Defaults to CPU. Use auto to select an available hardware GPU.
+    #[arg(long, value_enum)]
+    device: Option<DeviceSelection>,
+    /// Run AST Base with mixed FP16 on a supported GPU.
+    #[arg(long, alias = "half", hide_short_help = true)]
+    fp16: bool,
+}
+
+impl InferenceDevice {
+    fn selected(&self) -> DeviceSelection {
+        self.device
+            .unwrap_or(if self.fp16 {
+                DeviceSelection::Gpu
+            } else {
+                DeviceSelection::Cpu
+            })
+            .selected()
+    }
+
+    fn load(self, path: PathBuf, options: waylon::PredictOptions) -> Result<waylon::Predictor> {
+        let device = self.selected();
+        anyhow::ensure!(
+            !self.fp16 || device == DeviceSelection::Gpu,
+            "--fp16 requires a GPU. Use --device gpu"
+        );
+        let model = waylon::Predictor::with_options_on_device(path, device.resolve()?, options)?;
+        if self.fp16 {
+            model.with_fp16()
+        } else {
+            Ok(model)
+        }
+    }
+}
+
 impl DeviceSelection {
     fn selected(self) -> Self {
         if self != Self::Auto {

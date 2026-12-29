@@ -1,11 +1,11 @@
-use crate::DeviceSelection;
+use crate::InferenceDevice;
 use clap::Args;
 use std::{
     io::{self, Write},
     num::NonZeroUsize,
     path::PathBuf,
 };
-use waylon::{Predictor, Result, SearchOptions};
+use waylon::{Result, SearchOptions};
 
 #[derive(Debug, Args)]
 pub struct SearchArgs {
@@ -25,8 +25,8 @@ pub struct SearchArgs {
     stride: Option<f32>,
     #[arg(long, default_value = "1")]
     batch: NonZeroUsize,
-    #[arg(long, value_enum, default_value = "cpu")]
-    device: DeviceSelection,
+    #[command(flatten)]
+    compute: InferenceDevice,
     /// Print a JSON array in descending similarity order.
     #[arg(long)]
     json: bool,
@@ -34,7 +34,7 @@ pub struct SearchArgs {
 
 impl SearchArgs {
     pub fn run(self) -> Result<()> {
-        let model = Predictor::new_on_device(self.model, self.device.resolve()?)?;
+        let model = self.compute.load(self.model, Default::default())?;
         let options = SearchOptions {
             batch: self.batch.get(),
             stride: self.stride,

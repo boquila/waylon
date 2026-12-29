@@ -17,6 +17,9 @@ struct Args {
     pcm: PathBuf,
     #[arg(long, default_value = "cpu")]
     device: String,
+    /// Use the WGPU mixed precision path.
+    #[arg(long)]
+    fp16: bool,
     #[arg(long, default_value_t = 1)]
     batch: usize,
     #[arg(long, default_value_t = 1)]
@@ -61,6 +64,7 @@ fn main() -> Result<()> {
         _ => bail!("choose cpu or build with --features gpu for gpu"),
     };
     let model = Predictor::new_on_device(args.model.clone(), device.clone())?;
+    let model = if args.fp16 { model.with_fp16()? } else { model };
     let config = model.audio_config();
     let size = config.window_samples();
     let count = size
@@ -99,6 +103,7 @@ fn main() -> Result<()> {
         "architecture": model.model_id(),
         "task": model.task(),
         "device": format!("{device:?}"),
+        "precision": if args.fp16 { "fp16" } else { "fp32" },
         "threads": rayon::current_num_threads(),
         "sample_rate": config.sample_rate,
         "samples": size,

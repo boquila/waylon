@@ -12,7 +12,7 @@ use burn::{
         Initializer, LayerNorm, LayerNormConfig, Linear,
         conv::{Conv2d, Conv2dConfig},
     },
-    tensor::{Device, Tensor, activation::gelu, module::attention},
+    tensor::{DType, Device, Tensor, activation::gelu, module::attention},
 };
 
 mod cpu;
@@ -89,8 +89,15 @@ impl Block {
         }
     }
 
-    fn forward(&self, x: Tensor<3>, queries: usize, prepared: bool) -> Tensor<3> {
-        let qkv = self.qkv.forward(self.norm1.forward(x.clone()));
+    fn forward(&self, x: Tensor<3>, queries: usize, prepared: bool, fp16: bool) -> Tensor<3> {
+        let project = |layer: &Linear, input: Tensor<3>| {
+            if fp16 {
+                layer.forward(input.cast(DType::F16)).cast(DType::F32)
+            } else {
+                layer.forward(input)
+            }
+        };
+        let qkv = project(&self.qkv, self.norm1.forward(x.clone()));
         let context = if prepared {
             cpu::tiled_attention(&qkv, queries)
         } else {
@@ -102,9 +109,9 @@ impl Block {
         } else {
             x
         };
-        let x = x + self.projection.forward(context);
-        let hidden = gelu(self.fc1.forward(self.norm2.forward(x.clone())));
-        x + self.fc2.forward(hidden)
+        let x = x + project(&self.projection, context);
+        let hidden = gelu(project(&self.fc1, self.norm2.forward(x.clone())));
+        x + project(&self.fc2, hidden)
     }
 }
 
@@ -148,6 +155,52 @@ pub struct Ast {
 }
 
 impl Ast {
+    #[cfg(feature = "gpu")]
+    fn wgpu_base(&self, device: &Device) -> bool {
+        use burn::backend::{CubeDevice, DispatchDevice};
+        self.patch.weight.dims()[0] == Variant::Base.channels()
+            && matches!(
+                device.as_dispatch(),
+                DispatchDevice::Cube(CubeDevice::Wgpu(_))
+            )
+    }
+
+    #[cfg(feature = "gpu")]
+    pub(super) fn prepare_fp16(&mut self) -> crate::Result<()> {
+        anyhow::ensure!(self.prepared, "FP16 requires a prepared inference graph");
+        let device = self.patch.weight.val().device();
+        anyhow::ensure!(
+            self.wgpu_base(&device),
+            "FP16 inference requires ast-base on WGPU"
+        );
+        anyhow::ensure!(
+            device.supports_dtype(DType::F16),
+            "this WGPU device does not support FP16 arithmetic"
+        );
+        if self.patch.weight.val().dtype() == DType::F16 {
+            return Ok(());
+        }
+        fn cast<const D: usize>(
+            weight: &mut Param<Tensor<D>>,
+            bias: &mut Option<Param<Tensor<1>>>,
+        ) {
+            *weight = weight.clone().map(|x| x.cast(DType::F16));
+            *bias = bias.take().map(|b| b.map(|x| x.cast(DType::F16)));
+        }
+        cast(&mut self.patch.weight, &mut self.patch.bias);
+        for block in &mut self.blocks {
+            for layer in [
+                &mut block.qkv,
+                &mut block.projection,
+                &mut block.fc1,
+                &mut block.fc2,
+            ] {
+                cast(&mut layer.weight, &mut layer.bias);
+            }
+        }
+        Ok(())
+    }
+
     /// Create an encoder for a fixed spectrogram grid. The 128 × 1024 preset
     /// gives 12 × 101 patches plus the class and distillation tokens.
     pub fn new(variant: Variant, bins: usize, frames: usize, device: &Device) -> Self {
@@ -182,16 +235,43 @@ impl Ast {
         super::tuning::freeze_first(&mut self.blocks, count);
     }
 
+    // On WGPU the one-channel 16×16 convolution is faster as a matrix
+    // product. The two views preserve frequency-major patch and kernel order.
+    #[cfg(any(feature = "gpu", test))]
+    fn project_patches(&self, x: Tensor<4>) -> Tensor<3> {
+        let [batch, _, bins, frames] = x.dims();
+        let count = patch_count(bins) * patch_count(frames);
+        let weight = self.patch.weight.val().flatten(1, 3).transpose();
+        let patches = x
+            .cast(weight.dtype())
+            .unfold::<5, _>(2, PATCH, STRIDE)
+            .unfold::<6, _>(3, PATCH, STRIDE)
+            .reshape([batch, count, PATCH * PATCH]);
+        burn::tensor::module::linear(patches, weight, self.patch.bias.as_ref().map(Param::val))
+            .cast(DType::F32)
+    }
+
+    fn patches(&self, x: Tensor<4>) -> Tensor<3> {
+        #[cfg(feature = "gpu")]
+        if self.prepared && self.wgpu_base(&x.device()) {
+            return self.project_patches(x);
+        }
+        self.patch.forward(x).flatten(2, 3).transpose()
+    }
+
     fn tokens(&self, x: Tensor<4>, pooled_only: bool) -> (Tensor<3>, usize, usize) {
         let prepared = self.prepared && !x.device().is_autodiff();
-        let grid = self.patch.forward(x);
-        let [batch, width, rows, columns] = grid.dims();
+        let fp16 = prepared && self.patch.weight.val().dtype() == DType::F16;
+        let [batch, _, bins, frames] = x.dims();
+        let (rows, columns) = (patch_count(bins), patch_count(frames));
+        let patches = self.patches(x);
+        let width = patches.dims()[2];
         let size = [batch, 1, width];
         let mut tokens = Tensor::cat(
             vec![
                 self.cls_token.val().expand(size),
                 self.distillation_token.val().expand(size),
-                grid.flatten(2, 3).transpose(),
+                patches,
             ],
             1,
         ) + self.position_embeddings.val();
@@ -203,7 +283,7 @@ impl Ast {
             } else {
                 tokens.dims()[1]
             };
-            tokens = block.forward(tokens, queries, prepared);
+            tokens = block.forward(tokens, queries, prepared, fp16);
         }
         (self.norm.forward(tokens), rows, columns)
     }
@@ -241,6 +321,18 @@ mod tests {
     use super::*;
     use crate::models::fold::Fold;
     use burn::tensor::Distribution;
+
+    #[test]
+    fn projected_windows_match_the_patch_convolution() {
+        let device = Device::flex();
+        let model = Ast::new(Variant::Tiny, 39, 57, &device);
+        for (bins, frames) in [(16, 16), (39, 57), (64, 128)] {
+            let x = Tensor::random([2, 1, bins, frames], Distribution::Default, &device);
+            let projected = model.project_patches(x.clone());
+            let expected = model.patch.forward(x).flatten(2, 3).transpose();
+            assert!((projected - expected).abs().max().into_scalar::<f32>() < 1e-5);
+        }
+    }
 
     #[test]
     fn prepared_pooler_matches_the_full_grid() {

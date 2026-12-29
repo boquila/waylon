@@ -8,7 +8,7 @@ use std::{
 
 use crate::{AudioConfig, Device, ModelId, ModelTask, Result, models::AudioNet};
 use anyhow::{Context, ensure};
-use burn_pack::{Bytes, Reader};
+use burn_pack::{Bytes, Reader, Writer};
 use burn_store::{ApplyResult, BurnpackStore, ModuleSnapshot, SafetensorsStore};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -219,22 +219,25 @@ pub(crate) fn save(net: &AudioNet, spec: &ModelSpec, path: &Path, replace: bool)
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     fs::create_dir_all(parent)?;
-    let staged = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
-    let mut store = BurnpackStore::from_file(&staged)
-        .auto_extension(false)
-        .overwrite(true)
-        .metadata("waylon.format", FORMAT)
-        .metadata("waylon.spec", serde_json::to_string(spec)?);
-    net.save_into(&mut store)
-        .with_context(|| format!("saving {}", path.display()))?;
-    drop(store);
-    if replace {
-        staged
-            .persist(path)
-            .with_context(|| format!("replacing {}", path.display()))?;
-    } else {
-        staged.persist_noclobber(path)?;
+    // Optimizer identities are random and only belong in resumable checkpoints.
+    // Omitting them makes identical inference snapshots byte-for-byte identical
+    // and lets two independent fine-tunes allocate fresh parameter identities.
+    let mut tensors = net.collect(None, None, false);
+    for tensor in &mut tensors {
+        tensor.param_id = None;
     }
+    let mut writer = Writer::new(tensors);
+    for (key, value) in BurnpackStore::default_metadata() {
+        writer = writer.with_metadata(&key, &value);
+    }
+    // Burnpack stages the complete file before publishing it atomically.
+    writer
+        .auto_extension(false)
+        .overwrite(replace)
+        .with_metadata("waylon.format", FORMAT)
+        .with_metadata("waylon.spec", &serde_json::to_string(spec)?)
+        .write_to_file(path)
+        .with_context(|| format!("saving {}", path.display()))?;
     Ok(())
 }
 

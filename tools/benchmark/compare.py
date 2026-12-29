@@ -42,6 +42,7 @@ def arguments():
         "--backend", choices=("onnx", "torch", "tensorflow"), default="onnx"
     )
     parser.add_argument("--device", choices=("cpu", "gpu"), default="cpu")
+    parser.add_argument("--fp16", action="store_true", help="AST Base mixed WGPU vs CUDA half")
     parser.add_argument("--batch", type=positive, nargs="+", default=[1, 4])
     parser.add_argument(
         "--threads",
@@ -56,6 +57,8 @@ def arguments():
     )
     parser.add_argument("--save", type=Path, help="new report with all measurements")
     args = parser.parse_args()
+    if args.fp16 and (args.device != "gpu" or args.backend != "torch"):
+        parser.error("--fp16 requires --device gpu --backend torch")
     if args.save and args.save.exists():
         parser.error("choose a new report path")
     return args
@@ -81,7 +84,11 @@ def native(args, batch, path):
         "--runs",
         str(args.runs),
     ]
+    if args.fp16:
+        command.append("--fp16")
     report = json.loads(subprocess.check_output(command))
+    if report.get("precision", "fp32") != ("fp16" if args.fp16 else "fp32"):
+        raise ValueError("precision mismatch in the native benchmark")
     samples = np.fromfile(path, dtype="<f4").reshape(batch, report["samples"])
     return report, samples
 
@@ -139,7 +146,7 @@ def compare(args, run, synchronize, batch, samples, report):
         raise ValueError(
             f"expected matching finite FP32 scores, got {actual.shape} and {expected.shape} {expected.dtype}"
         )
-    np.testing.assert_allclose(actual, expected, rtol=0, atol=5e-5)
+    np.testing.assert_allclose(actual, expected, rtol=0, atol=0.01 if args.fp16 else 5e-5)
     np.testing.assert_array_equal(actual.argmax(1), expected.argmax(1))
     for _ in range(1, args.warmup):
         run(samples)
