@@ -1,0 +1,152 @@
+# Waylon agent guide
+
+This directory is the active Rust/Burn crate. Work from the repository root unless a task
+explicitly targets a sibling project. Use `target/` for disposable build and test output.
+Store local worktrees, datasets, fixtures, benchmark results, and review drafts that must survive
+`cargo clean` in the gitignored `.waylon-local/` directory. User-facing Burnpacks use the
+short `<model>.bpk` name in the repository root and are gitignored.
+
+For ongoing performance work in this checkout, start with `.waylon-local/HANDOFF.md` when present.
+
+For a new family, scale, or task, follow [docs/MODEL_BRINGUP.md](docs/MODEL_BRINGUP.md) end to end.
+
+## Code reuse
+
+Before fixing a bug or optimizing an operation, trace its callers across model families, scales,
+and tasks. Make the change in the shared implementation. If several callers duplicate the affected
+logic, route them through one implementation so they all receive the fix. Keep family-specific
+math explicit where the architecture or checkpoint requires it.
+
+## Repository map
+
+- `src/models/` contains the backbone, pooling and head graphs.
+  See [Supported models](README.md#supported-models) for families, scales, and tasks.
+- `src/catalog.rs` names architectures and tasks. `src/artifact.rs` holds the shared model
+  specification, graph initialization, strict tensor import and versioned Burnpack loaders.
+- `src/audio.rs` handles recording formats, mono conversion, resampling, windows and source times.
+  `src/features.rs` holds the analysis grid, STFT, filter banks and compression.
+- `src/dataset/` and `src/dataset.rs` handle manifests, annotations, generated demos and splits.
+  `src/metrics.rs` and `src/validation.rs` evaluate predictions in the source coordinate system.
+- `src/augmentation.rs` contains training-only waveform and spectrogram transforms.
+- `src/training/` implements native optimization, validation, transfer, checkpoints and reports.
+- `src/lib.rs` exposes the public API. `src/predictor.rs`, `src/postprocess.rs` and `src/results.rs`
+  implement shared inference, window aggregation and typed outputs.
+- `src/main.rs` dispatches the CLI to `src/*_cli.rs`. `src/export.rs` stages and verifies ONNX.
+- `tools/` contains conversion, reference and ONNX utilities. Standalone scripts declare Python
+  dependencies inline for `uv run`. The ONNX exporter embeds its Python sources at compile time.
+
+Keep graph code independent of CLI, filesystems, rendering and audio decoding. Keep `ModelId`, CLI
+names, loaders and documentation synchronized. Describe models by architecture, scale and task.
+Add new tasks to the existing model family and use its task dispatch. In the README, append only
+the task name to that family's existing Tasks cell. Avoid species lists, hard-coded taxonomies and
+artifact-specific downloads in the runtime.
+
+## Common workflows
+
+From the repository root, build a release binary and try a small offline round trip.
+
+```console
+cargo build --release --locked
+target/release/waylon data demo --out-dir target/demo
+target/release/waylon train --architecture tiny-cnn --data target/demo/data.yaml --epochs 2 --project target/runs
+target/release/waylon predict --model target/runs/train/exports/best.bpk --source target/demo/val/low/000.wav
+```
+
+Run Python tools from the repository root. Convert an upstream checkpoint to a tensor state,
+pack it into a native Burnpack, then run inference. See the [EfficientNet guide](docs/EFFICIENTNET.md)
+for the reference encoder and hashes.
+
+```console
+uv run tools/efficientnet/convert.py --source encoder.safetensors --output target/encoder.safetensors
+waylon pack-weights --architecture efficientnet-b3 --state target/encoder.safetensors
+waylon predict --model efficientnet-b3.bpk --source recording.wav --embeddings
+```
+
+Python is for conversion, export and reference checks. Inference and training run in Rust/Burn.
+
+## Verification
+
+CI runs on pull requests and pushes to main. Keep local checks focused. Before handing off a
+change, run the following from the root.
+
+```console
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+Training and ONNX export are in the default build. For changes to feature gates, optional
+dependencies or library re-exports, check minimal and all-feature builds.
+
+```console
+cargo clippy --locked --no-default-features --all-targets -- -D warnings
+cargo clippy --locked --all-features --all-targets -- -D warnings
+cargo test --locked --no-default-features
+```
+
+CI installs current stable Rust. A Linux lint job runs formatting, Clippy and rustdoc with
+warnings as errors. Tests run on Linux, Windows and macOS. Linux also checks the large encoders,
+ONNX conversion and WGPU training with a software Vulkan driver.
+
+Tests pin their device with `Device::flex()`. Keep default tests small and self-contained.
+Mark tests that need a GPU, Python or large graphs `#[ignore]` and give them a CI step.
+Keep external checkpoints out of the default suite. When working on the corresponding boundaries,
+run the checks below.
+
+```console
+cargo test --locked --release --lib models::efficientnet::tests -- --include-ignored --test-threads 1
+cargo test --locked --release --test onnx -- --ignored --test-threads 1
+cargo test --locked --release --features gpu --test workflows wgpu_ -- --ignored --test-threads 1
+```
+
+Real training, hardware smoke tests and latency measurements use `--release`. Single-recording
+latency tests use `--test-threads 1` to avoid CPU contention. When touching a runtime/backend
+boundary, compare CPU and GPU predictions on the same mono samples.
+
+## Inference contracts
+
+- Decode and resample to the artifact's rate before analysis. Keep the original duration and
+  Nyquist bound. Tail padding must never extend a public event into synthetic silence.
+- Model inputs use float32 in `[batch, 1, frequency, time]` order, with ascending frequency.
+  The frontend is part of the checkpoint. Preserve framing, window, filter normalization,
+  compression, PCEN state initialization and axis order in all implementations.
+- Public detections use continuous source seconds and hertz. Keep start before end and low
+  frequency below high frequency. Apply class-aware suppression across overlapping windows.
+- Compact detectors emit class centers, two offsets and two log extents. Net2d uses foreground
+  maxima, an onset and low-frequency corner, and positive extents. Keep these decoders distinct.
+- Runtime artifacts are native `.bpk` files. Upstream ONNX, PyTorch and SafeTensors files are
+  conversion and parity inputs. Validate the complete tensor set when packing.
+
+Checkpoint behavior wins over current upstream source. For example, EfficientNet's VALID stem,
+asymmetric striding and spatial prototype reductions matter for parity. Golden tensor tests and
+comparisons to the actual reference graph are the authority for these details.
+
+## Classification, tagging and embeddings
+
+- Single-label classification uses softmax. Multi-label tags use independent sigmoids.
+  Keep score vectors in artifact class order. Rank ties by class ID.
+- Pooled embeddings precede the task head. Return per-window features and their recording mean.
+  Preserve the channel, frequency and time axes of optional patch embeddings.
+- Validate predictions against label names, including datasets with a different class ordering.
+  Keep split boundaries at the recording level and group related recordings when possible.
+
+## Augmentation and training
+
+- Gain, translation and additive noise operate on mono PCM. Translate and clip event annotations
+  with the recording. Masks and mixup operate on features. Mixup also transforms class targets.
+- Native seeded output is a Waylon contract. For cross-language parity use injected parameters
+  or traces. Equal seeds alone cannot establish numerical parity.
+- Training uses the `training` feature, enabled by default. Keep inference-only builds usable.
+  Use an explicit inference device and enable autodiff inside the training boundary.
+- Losses consume raw logits. Keep the contrastive projector out of exported representations.
+  Freeze both backbone parameters and normalization updates during linear probing.
+- Assignment may synchronize detached values to the host, but loss totals must remain connected to
+  the model graph and empty target batches must stay finite.
+- Resume checkpoints are full precision and include model, optimizer, schedule settings, progress,
+  model specification, ordered class names and payload hashes. Use inference Burnpacks to start
+  a fresh run or for deployment. Resume only from a training checkpoint directory.
+
+## Licensing
+
+Waylon is AGPL-3.0-only. Keep the repository `LICENSE` and user-facing licensing statements current.
+Check separate terms for upstream code, recordings, labels and weights before redistribution.
