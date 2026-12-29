@@ -469,15 +469,22 @@ impl Predictor {
         patches: bool,
         mut visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
     ) -> Result<()> {
-        let (spatial, features) = self.net.encoder.encode(tensor);
-        let [_, c, h, w] = spatial.dims();
-        let patches = patches.then(|| values(spatial)).transpose()?;
+        let (features, patches) = if patches {
+            let (spatial, features) = self.net.encoder.encode(tensor);
+            let [_, c, h, w] = spatial.dims();
+            (features, Some(([c, h, w], values(spatial)?)))
+        } else {
+            (self.net.encoder.forward(tensor), None)
+        };
         let dim = features.dims()[1];
         let data = values(features)?;
         for (i, (span, row)) in batch.iter().zip(data.chunks_exact(dim)).enumerate() {
-            let patch_embeddings = patches.as_ref().map(|all| PatchEmbeddings {
-                shape: [c, h, w],
-                values: all[i * c * h * w..(i + 1) * c * h * w].to_vec(),
+            let patch_embeddings = patches.as_ref().map(|(shape, all)| {
+                let size = shape.iter().product::<usize>();
+                PatchEmbeddings {
+                    shape: *shape,
+                    values: all[i * size..(i + 1) * size].to_vec(),
+                }
             });
             visit(
                 span.recording,
@@ -501,12 +508,31 @@ impl Predictor {
         options: WindowOptions,
         mut visit: impl FnMut(WindowEmbedding) -> Result<()>,
     ) -> Result<AudioInfo> {
-        self.visit(std::iter::once(source.into()), options, |batch, tensor| {
-            self.embedding_batch(batch, tensor, options.patch_embeddings, |_, window| {
-                visit(window)
-            })
-        })
-        .map(|info| info[0])
+        self.visit_embeddings_batch([source], options, |_, window| visit(window))
+            .map(|info| info[0])
+    }
+
+    /// Like [`Self::visit_embeddings`], filling batches across recordings.
+    /// The callback receives the source index and a window in source time.
+    /// Both visits and returned metadata follow the input order.
+    pub fn visit_embeddings_batch<'a, I>(
+        &self,
+        sources: I,
+        options: WindowOptions,
+        mut visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
+    ) -> Result<Vec<AudioInfo>>
+    where
+        I: IntoIterator,
+        I::IntoIter: ExactSizeIterator,
+        I::Item: Into<AudioSource<'a>>,
+    {
+        self.visit(
+            sources.into_iter().map(Into::into),
+            options,
+            |batch, tensor| {
+                self.embedding_batch(batch, tensor, options.patch_embeddings, &mut visit)
+            },
+        )
     }
 
     /// Return every class score, without top-k or confidence filtering.

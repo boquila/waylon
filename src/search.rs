@@ -79,31 +79,42 @@ impl Predictor {
         }
 
         let mut best: Vec<SearchMatch> = Vec::new();
+        let mut scan = |paths: &[PathBuf]| {
+            self.visit_embeddings_batch(paths, windows, |id, window| {
+                let Some(similarity) = cosine(&direction, &window.embedding) else {
+                    return Ok(());
+                };
+                let rank = best.partition_point(|hit| hit.similarity >= similarity);
+                if rank < options.top_k {
+                    if best.len() == options.top_k {
+                        best.pop();
+                    }
+                    best.insert(
+                        rank,
+                        SearchMatch {
+                            source: paths[id].clone(),
+                            start_time: window.start_time,
+                            end_time: window.end_time,
+                            similarity,
+                        },
+                    );
+                }
+                Ok(())
+            })
+        };
+        // Fill a forward pass even when each recording contains just one window.
+        let mut group = Vec::new();
         for source in sources {
             for path in recording_paths(source)? {
-                self.visit_embeddings(&path, windows, |window| {
-                    let Some(similarity) = cosine(&direction, &window.embedding) else {
-                        return Ok(());
-                    };
-                    let rank = best.partition_point(|hit| hit.similarity >= similarity);
-                    if rank < options.top_k {
-                        if best.len() == options.top_k {
-                            best.pop();
-                        }
-                        best.insert(
-                            rank,
-                            SearchMatch {
-                                source: path.clone(),
-                                start_time: window.start_time,
-                                end_time: window.end_time,
-                                similarity,
-                            },
-                        );
-                    }
-                    Ok(())
-                })
-                .with_context(|| format!("searching {}", path.display()))?;
+                group.push(path);
+                if group.len() == options.batch {
+                    scan(&group)?;
+                    group.clear();
+                }
             }
+        }
+        if !group.is_empty() {
+            scan(&group)?;
         }
         Ok(best)
     }

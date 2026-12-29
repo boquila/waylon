@@ -89,16 +89,26 @@ impl Block {
         }
     }
 
-    fn forward(&self, x: Tensor<3>) -> Tensor<3> {
+    fn forward(&self, x: Tensor<3>, queries: usize, prepared: bool) -> Tensor<3> {
         let qkv = self.qkv.forward(self.norm1.forward(x.clone()));
-        let context = cpu::tiled_attention(&qkv).unwrap_or_else(|| native_attention(qkv));
+        let context = if prepared {
+            cpu::tiled_attention(&qkv, queries)
+        } else {
+            None
+        }
+        .unwrap_or_else(|| native_attention(qkv, queries));
+        let x = if queries < x.dims()[1] {
+            x.slice_dim(1, ..queries)
+        } else {
+            x
+        };
         let x = x + self.projection.forward(context);
         let hidden = gelu(self.fc1.forward(self.norm2.forward(x.clone())));
         x + self.fc2.forward(hidden)
     }
 }
 
-fn native_attention(qkv: Tensor<3>) -> Tensor<3> {
+fn native_attention(qkv: Tensor<3>, queries: usize) -> Tensor<3> {
     let [batch, tokens, channels] = qkv.dims();
     let width = channels / 3;
     let heads = |i| {
@@ -107,8 +117,13 @@ fn native_attention(qkv: Tensor<3>) -> Tensor<3> {
             .reshape([batch, tokens, width / HEAD_DIM, HEAD_DIM])
             .swap_dims(1, 2)
     };
+    let query = if queries < tokens {
+        heads(0).slice_dim(2, ..queries)
+    } else {
+        heads(0)
+    };
     attention(
-        heads(0),
+        query,
         heads(1),
         heads(2),
         None,
@@ -117,7 +132,7 @@ fn native_attention(qkv: Tensor<3>) -> Tensor<3> {
         Default::default(),
     )
     .swap_dims(1, 2)
-    .reshape([batch, tokens, width])
+    .reshape([batch, queries, width])
 }
 
 /// Transformer over unpadded frequency-major spectrogram patches.
@@ -129,6 +144,7 @@ pub struct Ast {
     position_embeddings: Param<Tensor<3>>,
     blocks: Vec<Block>,
     norm: LayerNorm,
+    prepared: bool,
 }
 
 impl Ast {
@@ -153,6 +169,7 @@ impl Ast {
             position_embeddings: INIT.init([1, tokens, width], device),
             blocks: (0..DEPTH).map(|_| Block::new(width, device)).collect(),
             norm: norm(width, device),
+            prepared: false,
         }
     }
 
@@ -165,9 +182,8 @@ impl Ast {
         super::tuning::freeze_first(&mut self.blocks, count);
     }
 
-    /// Map `[batch, 1, frequency, time]` to normalized spatial tokens and the
-    /// mean of the two special tokens, with shapes `[B, C, F, T]` and `[B, C]`.
-    pub fn encode(&self, x: Tensor<4>) -> (Tensor<4>, Tensor<2>) {
+    fn tokens(&self, x: Tensor<4>, pooled_only: bool) -> (Tensor<3>, usize, usize) {
+        let prepared = self.prepared && !x.device().is_autodiff();
         let grid = self.patch.forward(x);
         let [batch, width, rows, columns] = grid.dims();
         let size = [batch, 1, width];
@@ -179,11 +195,33 @@ impl Ast {
             ],
             1,
         ) + self.position_embeddings.val();
-        for block in &self.blocks {
-            tokens = block.forward(tokens);
+        for (i, block) in self.blocks.iter().enumerate() {
+            // Only the two special tokens reach the pooler. Their final
+            // attention still reads keys and values from every patch.
+            let queries = if prepared && pooled_only && i + 1 == self.blocks.len() {
+                2
+            } else {
+                tokens.dims()[1]
+            };
+            tokens = block.forward(tokens, queries, prepared);
         }
-        let tokens = self.norm.forward(tokens);
-        let pooled = tokens.clone().slice_dim(1, 0..2).mean_dim(1).squeeze_dim(1);
+        (self.norm.forward(tokens), rows, columns)
+    }
+
+    fn pool(tokens: Tensor<3>) -> Tensor<2> {
+        tokens.slice_dim(1, 0..2).mean_dim(1).squeeze_dim(1)
+    }
+
+    pub(super) fn pooled(&self, x: Tensor<4>) -> Tensor<2> {
+        Self::pool(self.tokens(x, true).0)
+    }
+
+    /// Map `[batch, 1, frequency, time]` to normalized spatial tokens and the
+    /// mean of the two special tokens, with shapes `[B, C, F, T]` and `[B, C]`.
+    pub fn encode(&self, x: Tensor<4>) -> (Tensor<4>, Tensor<2>) {
+        let (tokens, rows, columns) = self.tokens(x, false);
+        let [batch, _, width] = tokens.dims();
+        let pooled = Self::pool(tokens.clone());
         let spatial = tokens
             .slice_dim(1, 2..)
             .transpose()
@@ -192,10 +230,35 @@ impl Ast {
     }
 }
 
+impl super::fold::Fold for Ast {
+    fn fold(&mut self) {
+        self.prepared = true;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::models::fold::Fold;
     use burn::tensor::Distribution;
+
+    #[test]
+    fn prepared_pooler_matches_the_full_grid() {
+        let device = Device::flex();
+        for (bins, frames) in [(64, 128), (66, 126)] {
+            let mut model = Ast::new(Variant::Tiny, bins, frames, &device);
+            model.blocks.truncate(2);
+            let input = Tensor::random([2, 1, bins, frames], Distribution::Default, &device);
+            let (grid, expected) = model.encode(input.clone());
+            model.fold();
+            let actual = model.pooled(input.clone());
+            let (patches, full) = model.encode(input);
+            for pool in [actual, full] {
+                assert!((pool - expected.clone()).abs().max().into_scalar::<f32>() < 1e-4);
+            }
+            assert!((patches - grid).abs().max().into_scalar::<f32>() < 1e-4);
+        }
+    }
 
     #[test]
     fn two_special_tokens_precede_frequency_major_patches() {

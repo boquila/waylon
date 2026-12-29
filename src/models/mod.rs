@@ -240,6 +240,9 @@ impl Encoder {
     }
 
     pub fn forward(&self, x: Tensor<4>) -> Tensor<2> {
+        if let Some(model) = &self.ast {
+            return model.pooled(x);
+        }
         self.encode(x).1
     }
 }
@@ -333,9 +336,33 @@ impl AudioNet {
         })
     }
 
+    /// Run the task head without retaining intermediate features.
     pub fn forward(&self, input: Tensor<4>) -> Output {
+        self.run(input, None)
+    }
+
+    /// Return the task output, spatial grid and pooled vector in one pass.
+    pub fn forward_with_features(&self, input: Tensor<4>) -> (Output, Tensor<4>, Tensor<2>) {
+        let mut features = None;
+        let output = self.run(input, Some(&mut |x, pooled| features = Some((x, pooled))));
+        let (grid, embedding) = features.expect("all encoders expose features");
+        (output, grid, embedding)
+    }
+
+    fn run(
+        &self,
+        input: Tensor<4>,
+        mut capture: Option<&mut dyn FnMut(Tensor<4>, Tensor<2>)>,
+    ) -> Output {
+        let mut spatial_only = |x: &Tensor<4>| {
+            if let Some(capture) = capture.as_deref_mut() {
+                capture(x.clone(), self.encoder.pool(x.clone()));
+            }
+        };
         if let Some(model) = &self.encoder.net2d {
-            return Output::Dense(model.forward(input));
+            let grid = model.spatial(input);
+            spatial_only(&grid);
+            return Output::Dense(model.head(grid));
         }
         if let Some(head) = &self.detector {
             let pyramid = self
@@ -344,16 +371,25 @@ impl AudioNet {
                 .as_ref()
                 .expect("dense backbone")
                 .pyramid(input);
+            spatial_only(&pyramid[2]);
             return Output::Dense(head.forward(pyramid));
         }
         if let Some(head) = &self.prototypes {
-            return Output::Logits(head.forward(self.encoder.spatial(input)));
+            let grid = self.encoder.spatial(input);
+            spatial_only(&grid);
+            return Output::Logits(head.forward(grid));
         }
-        let (spatial, embedding) = self.encoder.encode(input);
-        if let Some(head) = &self.multihead {
-            return Output::Logits(head.forward(spatial, embedding));
+        if self.multihead.is_none() && capture.is_none() {
+            return self.forward_embedding(self.encoder.forward(input));
         }
-        self.forward_embedding(embedding)
+        let (grid, embedding) = self.encoder.encode(input);
+        if let Some(capture) = capture {
+            capture(grid.clone(), embedding.clone());
+        }
+        match &self.multihead {
+            Some(head) => Output::Logits(head.forward(grid, embedding)),
+            None => self.forward_embedding(embedding),
+        }
     }
 
     pub(crate) fn forward_embedding(&self, mut embedding: Tensor<2>) -> Output {
@@ -389,7 +425,10 @@ mod tests {
                 let classes = if task == ModelTask::Embeddings { 0 } else { 3 };
                 let net = AudioNet::new(id, task, classes, [33, 37], 0, &device).unwrap();
                 let input = Tensor::zeros([2, 1, 33, 37], &device);
-                match net.forward(input) {
+                let (output, grid, embedding) = net.forward_with_features(input);
+                assert_eq!(grid.dims(), [2, id.embedding_dim() / 4, 4, 4]);
+                assert_eq!(embedding.dims(), [2, id.embedding_dim()]);
+                match output {
                     Output::Logits(x) => assert_eq!(x.dims(), [2, 3]),
                     Output::Dense(x) => assert_eq!(x.dims(), [2, 7, 16, 18]),
                     Output::Embeddings(x) => {

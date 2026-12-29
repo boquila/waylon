@@ -57,6 +57,18 @@ fn cli_ranks_across_folders_and_keeps_earlier_ties() -> Result<()> {
     assert_eq!(hits[1].source, first);
     assert_eq!(hits[2].source, second);
     assert_eq!((hits[0].start_time, hits[1].start_time), (0., 0.32));
+    let grouped = model.search(
+        &query,
+        [&first, &second, &silence],
+        SearchOptions {
+            batch: 3,
+            ..Default::default()
+        },
+    )?;
+    assert_eq!(grouped.len(), 3);
+    assert_eq!(grouped.iter().filter(|hit| hit.source == first).count(), 2);
+    assert_eq!(grouped.iter().filter(|hit| hit.source == second).count(), 1);
+    assert!(grouped.iter().all(|hit| (hit.similarity - 1.).abs() < 1e-8));
     assert!(hits.iter().all(|hit| (hit.similarity - 1.).abs() < 1e-8));
     let run = |k: &str| {
         Command::new(env!("CARGO_BIN_EXE_waylon"))

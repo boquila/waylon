@@ -13,6 +13,7 @@ impl AudioNet {
     /// Only call on the predictor's own inference graph. Training, teacher and
     /// export graphs require the original parameters and normalization buffers.
     pub(crate) fn prepare_for_inference(&mut self) {
+        self.encoder.ast.fold();
         self.encoder.compact.fold();
         self.encoder.mobilenet.fold();
         self.encoder.efficientnet.fold();

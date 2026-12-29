@@ -181,6 +181,55 @@ fn score_rows_keep_input_and_window_order_across_forwards() -> Result<()> {
 }
 
 #[test]
+fn embedding_visits_keep_source_metadata_and_flush_a_partial_batch() -> Result<()> {
+    let clips = clips()?;
+    let model = predictor(ModelTask::Classify)?;
+    let options = WindowOptions {
+        batch: 3,
+        stride: Some(0.16),
+        patch_embeddings: true,
+        ..Default::default()
+    };
+    let mut expected = Vec::new();
+    for (i, clip) in clips.iter().enumerate() {
+        let Prediction::Embeddings(e) = model.inference_with(
+            clip,
+            WindowOptions {
+                batch: 1,
+                ..options
+            },
+        )?
+        else {
+            unreachable!()
+        };
+        expected.extend(e.windows.into_iter().map(|row| (i, row)));
+    }
+    assert_eq!(expected.len(), 7);
+    let mut expected = expected.into_iter();
+    let info = model.visit_embeddings_batch(&clips, options, |id, actual| {
+        let (source, row) = expected.next().unwrap();
+        assert_eq!(id, source);
+        assert_eq!(
+            (actual.start_time, actual.end_time),
+            (row.start_time, row.end_time)
+        );
+        features(&actual.embedding, &row.embedding);
+        let a = actual.patch_embeddings.unwrap();
+        let b = row.patch_embeddings.unwrap();
+        assert_eq!(a.shape, b.shape);
+        features(&a.values, &b.values);
+        Ok(())
+    })?;
+    assert!(expected.next().is_none());
+    assert_eq!(info.len(), clips.len());
+    for (i, clip) in info.iter().zip(clips) {
+        assert_eq!(i.source_samples, clip.samples.len());
+        assert_eq!(i.source_rate, clip.sample_rate);
+    }
+    Ok(())
+}
+
+#[test]
 fn nms_and_frequency_clipping_are_per_recording() -> Result<()> {
     let model = predictor(ModelTask::Detect)?;
     let mut clips = clips()?;
