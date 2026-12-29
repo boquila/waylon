@@ -86,7 +86,7 @@ struct InferenceDevice {
     /// Use FP16 on GPU for AST Base or an EfficientNet prototype or multi-head classifier.
     #[arg(long, alias = "half", hide_short_help = true)]
     fp16: bool,
-    /// Replay repeated batches on Vulkan. Best for long recordings and large folders.
+    /// Replay repeated batches on Vulkan or CUDA. Best for long recordings and large folders.
     #[arg(long, hide_short_help = true)]
     graph: bool,
 }
@@ -134,10 +134,14 @@ impl InferenceDevice {
         );
         if self.graph {
             anyhow::ensure!(
-                device == DeviceSelection::Gpu,
-                "--graph requires a GPU. Use --device gpu"
+                device.is_gpu(),
+                "--graph requires a GPU. Use --device gpu or --device cuda"
             );
-            waylon::Predictor::prepare_gpu_graph()?;
+            if device == DeviceSelection::Cuda {
+                device.resolve()?;
+            } else {
+                waylon::Predictor::prepare_gpu_graph()?;
+            }
             return Ok(waylon::Device::flex());
         }
         device.resolve()
@@ -178,6 +182,13 @@ impl InferenceDevice {
 
     fn configure(self, model: waylon::Predictor) -> Result<waylon::Predictor> {
         if self.graph {
+            #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+            if self.selected() == DeviceSelection::Cuda {
+                // SAFETY: this command owns the process. It loads a CPU model
+                // and submits all CUDA work through its single graph session.
+                // Benchmark cases run sequentially or in child processes.
+                return unsafe { model.with_exclusive_cuda_graph(self.fp16) };
+            }
             model.with_gpu_graph(self.fp16)
         } else if self.fp16 {
             model.with_fp16()
@@ -350,7 +361,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Run a model's task on a recording or directory.
+    /// Run a model on a recording, folder or CSV/TSV table.
     #[command(after_help = "Examples:
   waylon predict --model best.bpk --source recording.wav --plot results.svg
   waylon predict --pretrained mobilenet-v1 --source recording.wav

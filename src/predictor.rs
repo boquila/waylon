@@ -362,26 +362,49 @@ impl Predictor {
     /// # Ok(()) }
     /// ```
     pub fn with_gpu_graph(self, fp16: bool) -> Result<Self> {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        return self.start_graph(fp16, crate::gpu::graph::Session::new);
+        #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm")))))]
+        {
+            let _ = fp16;
+            anyhow::bail!("GPU graph replay requires a Vulkan build with --features gpu")
+        }
+    }
+
+    /// CUDA replay for the single-model CLI. Use normal CUDA inference for
+    /// applications that also share the device with other GPU work.
+    ///
+    /// # Safety
+    /// The caller must guarantee exclusive use of the first visible CUDA
+    /// device within this process, from entry until this predictor and all
+    /// predictors sharing its session have been dropped. There must be no
+    /// pending submissions on entry or concurrent use by other CUDA clients.
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    #[doc(hidden)]
+    pub unsafe fn with_exclusive_cuda_graph(self, fp16: bool) -> Result<Self> {
+        self.start_graph(fp16, |net, fp16| {
+            // SAFETY: the caller guarantees exclusivity for the session lifetime.
+            unsafe { crate::gpu::graph::Session::new_cuda(net, fp16) }
+        })
+    }
+
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+    fn start_graph(
+        mut self,
+        fp16: bool,
+        create: impl FnOnce(&AudioNet, bool) -> Result<crate::gpu::graph::Session>,
+    ) -> Result<Self> {
         ensure!(
             !fp16 || self.model_id().supports_fp16(),
             "FP16 inference is unavailable for {}",
             self.model_id()
         );
-        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
-        {
-            ensure!(
-                self.device == Device::flex() && self.graph.is_none(),
-                "start GPU graph replay from a CPU predictor"
-            );
-            let mut predictor = self;
-            predictor.graph = Some(std::sync::Arc::new(crate::gpu::graph::Session::new(
-                &predictor.net,
-                fp16,
-            )?));
-            Ok(predictor)
-        }
-        #[cfg(not(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm")))))]
-        anyhow::bail!("GPU graph replay requires a Vulkan build with --features gpu")
+        ensure!(
+            self.device == Device::flex() && self.graph.is_none(),
+            "start GPU graph replay from a CPU predictor"
+        );
+        self.graph = Some(std::sync::Arc::new(create(&self.net, fp16)?));
+        Ok(self)
     }
 
     /// Successful executions of the captured GPU graph, shared across threshold changes.

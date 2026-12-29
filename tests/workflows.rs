@@ -1451,6 +1451,10 @@ fn gpu_training_and_inference(backend: &str, device: waylon::Device, tolerance: 
     };
     let cpu = predict("cpu");
     let gpu = predict(backend);
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    if backend == "cuda" {
+        cuda_replay(&p)?;
+    }
     let path = p.path().join(MODEL);
     let options = PredictOptions::default();
     let file =
@@ -1470,6 +1474,46 @@ fn gpu_training_and_inference(backend: &str, device: waylon::Device, tolerance: 
             (other["confidence"].as_f64().unwrap() - item["confidence"].as_f64().unwrap()).abs()
                 < tolerance
         );
+    }
+    Ok(())
+}
+
+// The CLI owns its CUDA device. Keep replay isolated from the test process.
+#[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+fn cuda_replay(p: &Project) -> Result<()> {
+    let report = json(p.run(&[
+        "bench", "--model", MODEL, "--device", "cuda", "--graph", "--batch", "4", "--warmup", "1",
+        "--runs", "3", "--json",
+    ]));
+    assert!(report["graph_replays"].as_u64().unwrap() >= 2);
+
+    // Every batch must differ. A lazy read after reusing the output buffer
+    // can repeat the previous window even when every top class is correct.
+    let clip = Audio::from_file(p.path().join(CLASS))?;
+    let samples = (1..=17)
+        .flat_map(|i| clip.samples.iter().map(move |x| x * (i as f32 / 18.)))
+        .collect();
+    Audio::new(samples, clip.sample_rate)?.write_wav(p.path().join("sequence.wav"))?;
+    for (flag, field) in [("--scores", "scores"), ("--embeddings", "embedding")] {
+        let args = [
+            "predict",
+            "--model",
+            MODEL,
+            "--source",
+            "sequence.wav",
+            "--device",
+            "cuda",
+            "--batch",
+            "4",
+            "--json",
+            flag,
+        ];
+        let eager = json(p.run(&args));
+        let replay = json(p.run(&[&args[..], &["--graph"]].concat()));
+        let rows = eager["windows"].as_array().unwrap();
+        assert_eq!(rows.len(), 17);
+        assert_ne!(rows[4][field], rows[8][field]);
+        assert_eq!(eager, replay);
     }
     Ok(())
 }

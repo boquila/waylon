@@ -142,7 +142,7 @@ impl Case {
 
     fn validate(&self) -> Result<()> {
         ensure!(
-            !self.graph || (self.mode == Mode::Predict && self.device == DeviceSelection::Gpu),
+            !self.graph || (self.mode == Mode::Predict && self.device.is_gpu()),
             "--graph requires GPU prediction"
         );
         ensure!(

@@ -1,4 +1,4 @@
-//! Replay a repeated audio batch on a private Vulkan queue.
+//! Replay a repeated audio batch on a private Vulkan queue or an exclusive CUDA device.
 
 use std::sync::{Mutex, OnceLock};
 
@@ -9,7 +9,8 @@ use burn::{
     tensor::{DType, Tensor, TensorData},
 };
 use burn_fusion::custom::StreamId;
-use burn_wgpu::{CubeBackend, CubeTensor, Wgpu};
+// Both Burn backends use Fusion<CubeBackend> for the shared CubeCL dispatch.
+use burn_wgpu::{CubeBackend, CubeTensor, Wgpu as FusedCube};
 use cubecl::prelude::AddressType;
 
 use crate::{
@@ -18,8 +19,8 @@ use crate::{
     predictor::{activated_data, forward_activated},
 };
 
-// CubeCL retains registered devices. Reuse one private device across sessions,
-// serializing uploads, capture, replay, host readback and destruction.
+// CubeCL retains registered devices. Keep a single stream per backend and
+// serialize uploads, capture, replay, host readback and destruction.
 struct Runtime {
     device: Device,
     stream: StreamId,
@@ -37,16 +38,20 @@ impl Runtime {
         RUNTIME
             .get_or_init(|| {
                 private_device()
-                    .map(|device| Self {
-                        device,
-                        stream: StreamId::allocate(),
-                        fallback: OnceLock::new(),
-                        lock: Mutex::new(()),
-                    })
+                    .map(Self::new)
                     .map_err(|e| format!("{e:#}"))
             })
             .as_ref()
             .map_err(|e| anyhow::Error::msg(e.clone()))
+    }
+
+    fn new(device: Device) -> Self {
+        Self {
+            device,
+            stream: StreamId::allocate(),
+            fallback: OnceLock::new(),
+            lock: Mutex::new(()),
+        }
     }
 
     fn with<T>(&self, f: impl FnOnce(&Device) -> T) -> T {
@@ -104,7 +109,20 @@ struct State {
 
 impl Session {
     pub(crate) fn new(host: &AudioNet, fp16: bool) -> Result<Self> {
-        let runtime = Runtime::get()?;
+        Self::on(Runtime::get()?, host, fp16)
+    }
+
+    /// # Safety
+    /// The caller must prevent all other work on this CUDA device in the same
+    /// process until the session and every shared reference to it are dropped.
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    pub(crate) unsafe fn new_cuda(host: &AudioNet, fp16: bool) -> Result<Self> {
+        static RUNTIME: OnceLock<Runtime> = OnceLock::new();
+        let (device, _) = super::try_cuda_device()?;
+        Self::on(RUNTIME.get_or_init(|| Runtime::new(device)), host, fp16)
+    }
+
+    fn on(runtime: &'static Runtime, host: &AudioNet, fp16: bool) -> Result<Self> {
         let model = runtime.with(|device| -> Result<_> {
             let mut model = host.clone().to_device(device);
             if fp16 {
@@ -214,7 +232,7 @@ impl State {
 
         if repeated && self.failed != Some(key) {
             self.recording = None;
-            let tensor = Tensor::from_data(input.clone(), device);
+            let tensor = canvas_input(input.clone(), key.dims, device)?;
             let forward = || forward_activated(&self.model, tensor.clone(), key.task);
             if let Some(recording) = Recording::new(device, key, tensor.clone(), forward) {
                 // Recording does not execute the graph. The original feature
@@ -242,6 +260,19 @@ impl State {
     }
 }
 
+fn canvas_input(input: TensorData, dims: [usize; 4], device: &Device) -> Result<Tensor<4>> {
+    // CUDA can pad every row to a pitch. Flatten before upload so a single
+    // raw write can refresh the canvas. Recording::new verifies the layout.
+    #[cfg(all(feature = "cuda", any(target_os = "linux", target_os = "windows")))]
+    if super::backend(device) == Some("burn-cuda") {
+        let (bytes, _, dtype) = input.into_parts();
+        let flat = TensorData::try_from_bytes(bytes, [dims.iter().product::<usize>()], dtype)?;
+        return Ok(Tensor::<1>::from_data(flat, device).reshape(dims));
+    }
+    debug_assert_eq!(input.shape().as_slice(), dims);
+    Ok(Tensor::from_data(input, device))
+}
+
 struct Recording {
     graph: BackendGraph<Dispatch>,
     canvas: CubeTensor,
@@ -256,22 +287,36 @@ impl Recording {
         input: Tensor<4>,
         forward: impl Fn() -> Output,
     ) -> Option<Self> {
-        let x = input.try_into_primitive::<Wgpu>().ok()?;
-        let canvas = x
+        let x = input.try_into_primitive::<FusedCube>().ok()?;
+        let mut canvas = x
             .client
             .clone()
             .resolve_tensor_float::<CubeBackend>(x)
             .ok()?;
-        // Raw host bytes can only refresh an unpadded row-major F32 upload.
+        // Never issue a flat write across padded rows or tiled storage.
         if canvas.dtype != DType::F32
             || !canvas.is_contiguous()
-            || !canvas.is_contiguous_buffer()
             || canvas.meta.is_tiled()
             || !canvas.is_nonoverlapping()
             || canvas.required_address_type() != AddressType::U32
             || canvas.meta.shape().as_slice() != key.dims
         {
             return None;
+        }
+        // A flat CUDA upload can still carry alignment padding after the
+        // final value. Limit the write handle to its contiguous payload.
+        // Leave the full allocation and the graph's tensor views intact.
+        if !canvas.is_contiguous_buffer() {
+            if super::backend(device) != Some("burn-cuda") {
+                return None;
+            }
+            let size = canvas
+                .meta
+                .shape()
+                .num_elements()
+                .checked_mul(size_of::<f32>())?;
+            let padding = canvas.handle.size_in_used().checked_sub(size as u64)?;
+            canvas.handle = canvas.handle.offset_end(padding);
         }
         let (graph, output) = capture(device, &forward)?;
         Some(Self {
@@ -283,8 +328,9 @@ impl Recording {
     }
 
     fn replay(&self, device: &Device) -> Option<TensorData> {
-        // SAFETY: Runtime::with exclusively owns the private queue and stream
-        // until synchronous host readback completes. This recording pins the
+        // SAFETY: Runtime::with owns the stream through synchronous readback.
+        // Vulkan uses a private queue. Session::new_cuda requires exclusive
+        // use of the CUDA device in this process. This recording pins the
         // input and output, the graph owns its intermediate pages, and State
         // keeps the same immutable weights live for the recording's lifetime.
         unsafe { Dispatch::graph_replay(device.as_dispatch(), &self.graph) }.ok()?;
