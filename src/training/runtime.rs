@@ -634,7 +634,7 @@ fn train_inner(
                     let loss = if let Some(target) = &target {
                         target.loss(&model, batch.input)?
                     } else {
-                        loss::loss(&model, batch, &state.spec, options, teacher.as_ref(), epoch)?
+                        loss::loss(&model, batch, &state.spec, options, teacher.as_ref())?
                     };
                     // A transaction queues the GPU copy immediately. Single-tensor
                     // reads can defer the actual copy until the bytes are used.

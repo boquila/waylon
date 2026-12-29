@@ -3,8 +3,8 @@
 //! the run. The ordinary batch shuffler, optimizer and loss still apply.
 
 use super::{
-    AugmentConfig, Batch, Device, FrameLabels, Loader, ModelTask, Result, Storage, TensorData,
-    TrainOptions,
+    AugmentConfig, Batch, Device, FrameLabels, Loader, ModelTask, Result, Storage, Targets,
+    TensorData, TrainOptions,
 };
 use crate::{
     models::AudioNet,
@@ -17,7 +17,7 @@ use std::cmp::Reverse;
 pub(super) struct Features {
     shape: [usize; 3],
     rows: Vec<Vec<f32>>,
-    frames: Vec<FrameLabels>,
+    frames: Option<Vec<FrameLabels>>,
 }
 
 impl Features {
@@ -25,29 +25,23 @@ impl Features {
         let [c, h, w] = self.shape;
         let windows = ids.len() * loader.bag_size;
         let mut features = Vec::with_capacity(windows * c * h * w);
-        let classes = loader.spec.class_names.len();
-        let mut labels = Vec::new();
-        let mut frames = Vec::new();
-        if self.frames.is_empty() {
-            labels.resize(ids.len() * classes, 0.);
-        }
-        for (row, &id) in ids.iter().enumerate() {
+        for &id in ids {
             features.extend_from_slice(&self.rows[id]);
-            if self.frames.is_empty() {
-                for &label in &loader.records[id].labels {
-                    labels[row * classes + label] = 1.;
-                }
-            } else {
-                frames.push(self.frames[id].clone());
-            }
         }
+        let targets = if let Some(frames) = &self.frames {
+            Targets::Frames(ids.iter().map(|&id| frames[id].clone()).collect())
+        } else {
+            let classes = loader.spec.class_names.len();
+            let mut values = vec![0.; ids.len() * classes];
+            for (&id, row) in ids.iter().zip(values.chunks_exact_mut(classes)) {
+                loader.mark_labels(id, row);
+            }
+            Targets::Labels(values)
+        };
         Batch {
             input: TensorData::new(features, [windows, c, h, w]),
             encoded: true,
-            labels,
-            sources: Vec::new(),
-            events: Vec::new(),
-            frames,
+            targets,
         }
     }
 }
@@ -116,11 +110,7 @@ impl Loader<'_> {
             Reverse(resident[recording] / remaining[recording])
         });
         let mut rows = vec![Vec::new(); self.len()];
-        let mut frames = if temporal {
-            vec![FrameLabels::default(); self.len()]
-        } else {
-            Vec::new()
-        };
+        let mut frames = temporal.then(|| vec![FrameLabels::default(); self.len()]);
         // The entire encoder is frozen. Use the same folded convolutions and
         // attention kernels as inference, keeping the checkpoint graph intact.
         let mut encoder = model.valid();
@@ -159,8 +149,13 @@ impl Loader<'_> {
                 notify(TrainingEvent::Cache { seen, windows })?;
             }
             let batch = values(output)?;
-            for (&id, labels) in ids.iter().zip(prepared.frames) {
-                frames[id] = labels;
+            if let Some(frames) = &mut frames {
+                let Targets::Frames(rows) = prepared.targets else {
+                    anyhow::bail!("missing segmentation labels");
+                };
+                for (&id, labels) in ids.iter().zip(rows) {
+                    frames[id] = labels;
+                }
             }
             for (&id, values) in ids.iter().zip(batch.chunks_exact(width * self.bag_size)) {
                 let source = self.entries[id].recording;

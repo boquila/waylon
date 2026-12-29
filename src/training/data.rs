@@ -123,10 +123,21 @@ pub(super) struct Batch<T = Tensor<4>> {
     pub input: T,
     /// Input holds the frozen encoder output instead of a spectrogram.
     pub encoded: bool,
-    pub labels: Vec<f32>,
-    pub sources: Vec<Vec<usize>>,
-    pub events: Vec<Vec<Event>>,
-    pub frames: Vec<FrameLabels>,
+    pub targets: Targets,
+}
+
+/// One supervision format per batch, including cached encoder batches.
+pub(super) enum Targets {
+    Labels(Vec<f32>),
+    /// Class labels and recording IDs for both supervised warmup heads.
+    Warmup {
+        labels: Vec<f32>,
+        sources: Vec<Vec<usize>>,
+    },
+    Events(Vec<Vec<Event>>),
+    Frames(Vec<FrameLabels>),
+    /// Two adjacent views of the same crop.
+    Pairs,
 }
 
 /// Supervise only the portion of a window containing real source audio.
@@ -142,10 +153,7 @@ impl Batch<TensorData> {
         Batch {
             input: Tensor::from_data(self.input, device),
             encoded: self.encoded,
-            labels: self.labels,
-            sources: self.sources,
-            events: self.events,
-            frames: self.frames,
+            targets: self.targets,
         }
     }
 }
@@ -515,6 +523,16 @@ impl<'a> Loader<'a> {
         }
     }
 
+    fn warmup(&self, epoch: usize) -> bool {
+        self.self_distill_after.is_some_and(|end| epoch <= end)
+    }
+
+    fn mark_labels(&self, recording: usize, labels: &mut [f32]) {
+        for &id in &self.records[recording].labels {
+            labels[id] = 1.;
+        }
+    }
+
     #[cfg(test)]
     fn example(&self, index: usize, epoch: usize) -> Result<Example> {
         self.example_at(index, epoch, index)
@@ -524,7 +542,6 @@ impl<'a> Loader<'a> {
         let mut rng = rng(self.seed, epoch, stream as u64);
         let entry = &self.entries[index];
         let cfg = &self.spec.audio;
-        let warmup = self.self_distill_after.is_some_and(|end| epoch <= end);
         let starts_for = |item: &Index, rng: &mut ChaCha8Rng| {
             bag_starts(
                 self.storage[item.recording].len(),
@@ -553,16 +570,15 @@ impl<'a> Loader<'a> {
             .unwrap_or_default()
             .into_iter();
         let inputs = || std::iter::once(entry).chain(overlay.map(|(other, _)| other));
-        let mut labels = vec![0.; self.spec.class_names.len()];
+        let mut labels = Vec::new();
         let mut sources = vec![];
-        if matches!(self.spec.task, ModelTask::Classify | ModelTask::Tag) {
+        if self.spec.task.is_clip_classifier() {
+            labels.resize(self.spec.class_names.len(), 0.);
             for input in inputs() {
-                for &id in &self.records[input.recording].labels {
-                    labels[id] = 1.;
-                }
+                self.mark_labels(input.recording, &mut labels);
             }
         }
-        if warmup {
+        if self.warmup(epoch) {
             let mixture = if self.augment == &AugmentConfig::disabled() {
                 vec![(entry.recording, 1.)]
             } else {
@@ -584,9 +600,7 @@ impl<'a> Loader<'a> {
                     for (dst, src) in samples.iter_mut().zip(other) {
                         *dst += weight * src;
                     }
-                    for &id in &self.records[recording].labels {
-                        labels[id] = 1.;
-                    }
+                    self.mark_labels(recording, &mut labels);
                 }
             }
         }
@@ -768,29 +782,36 @@ impl<'a> Loader<'a> {
             };
         let shape = [count, 1, cfg.n_bins, cfg.frames()];
         let mut features = Vec::with_capacity(count * cfg.n_bins * cfg.frames());
-        let mut labels = Vec::with_capacity(ids.len() * self.spec.class_names.len());
-        let mut sources = Vec::new();
-        let mut events = Vec::with_capacity(ids.len());
-        let mut frames = Vec::new();
+        let labels = || Vec::with_capacity(ids.len() * self.spec.class_names.len());
+        let mut targets = match self.spec.task {
+            ModelTask::Classify if self.warmup(epoch) => Targets::Warmup {
+                labels: labels(),
+                sources: Vec::with_capacity(ids.len()),
+            },
+            ModelTask::Classify | ModelTask::Tag => Targets::Labels(labels()),
+            ModelTask::Detect => Targets::Events(Vec::with_capacity(ids.len())),
+            ModelTask::Segment => Targets::Frames(Vec::with_capacity(ids.len())),
+            ModelTask::Embeddings => Targets::Pairs,
+        };
         for example in rows {
             features.extend(example.features);
-            labels.extend(example.labels);
-            events.push(example.events);
-            if let Some(labels) = example.frames {
-                frames.push(labels);
-            }
-            if !example.sources.is_empty() {
-                sources.push(example.sources);
+            match &mut targets {
+                Targets::Labels(labels) => labels.extend(example.labels),
+                Targets::Warmup { labels, sources } => {
+                    labels.extend(example.labels);
+                    sources.push(example.sources);
+                }
+                Targets::Events(events) => events.push(example.events),
+                Targets::Frames(frames) => {
+                    frames.push(example.frames.context("missing segmentation labels")?);
+                }
+                Targets::Pairs => {}
             }
         }
-        let input = TensorData::new(features, shape);
         Ok(Batch {
-            sources,
-            input,
+            input: TensorData::new(features, shape),
             encoded: false,
-            labels,
-            events,
-            frames,
+            targets,
         })
     }
 }
@@ -836,6 +857,32 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn warmup_keeps_source_ids_only_through_the_last_supervised_epoch() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = crate::dataset::Dataset::load(crate::dataset::demo(
+            dir.path().join("clips"),
+            ModelTask::Classify,
+        )?)?;
+        let spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Classify, data.class_names);
+        let options = TrainOptions {
+            self_distill_after: Some(2),
+            augment: AugmentConfig::disabled(),
+            workers: 1,
+            ..Default::default()
+        };
+        let loader = Loader::new(&data.train[..2], &spec, &options)?;
+        let Targets::Warmup { labels, sources } = loader.prepare(&[1, 0], 2)?.targets else {
+            panic!("expected both warmup heads");
+        };
+        assert_eq!(sources, [vec![1], vec![0]]);
+        let Targets::Labels(after) = loader.prepare(&[1, 0], 3)?.targets else {
+            panic!("expected class labels after warmup");
+        };
+        assert_eq!(after, labels);
         Ok(())
     }
 
@@ -908,9 +955,11 @@ mod tests {
                     let batch = batch?;
                     let features = batch.input.try_to_vec::<f32>()?;
                     let width = spec.audio.n_bins * spec.audio.frames();
-                    for (row, &labels) in features
-                        .chunks_exact(width)
-                        .zip(batch.labels.as_chunks::<2>().0)
+                    let Targets::Labels(values) = batch.targets else {
+                        panic!("expected tags")
+                    };
+                    for (row, &labels) in
+                        features.chunks_exact(width).zip(values.as_chunks::<2>().0)
                     {
                         if ids.next() == Some(&0) {
                             assert_eq!(labels, [1., 1.]);

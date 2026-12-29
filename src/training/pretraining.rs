@@ -5,7 +5,7 @@
 //! directly for prototype matching. A low-rank source head is used only
 //! during warmup. See docs/TRAINING.md for the recipe and references.
 
-use super::data::Batch;
+use super::data::{Batch, Targets};
 use crate::{
     Device, ModelSpec, ModelTask, Result,
     models::{AudioNet, efficientnet::PrototypeHead},
@@ -52,13 +52,18 @@ impl AuxiliaryHeads {
         })
     }
 
-    pub(super) fn loss(&self, net: &AudioNet, batch: Batch, warmup: bool) -> Result<Tensor<1>> {
+    pub(super) fn loss(&self, net: &AudioNet, batch: Batch) -> Result<Tensor<1>> {
+        let (labels, warmup_sources) = match batch.targets {
+            Targets::Warmup { labels, sources } => (labels, Some(sources)),
+            Targets::Labels(labels) => (labels, None),
+            _ => anyhow::bail!("self-distillation requires classification labels"),
+        };
         let head = net
             .prototypes
             .as_ref()
             .context("missing prototype classifier")?;
         let (spatial, pooled) = net.encoder.encode(batch.input);
-        self.head_loss(head, spatial, pooled, batch.labels, &batch.sources, warmup)
+        self.head_loss(head, spatial, pooled, labels, warmup_sources.as_deref())
     }
 
     fn head_loss(
@@ -67,11 +72,10 @@ impl AuxiliaryHeads {
         spatial: Tensor<4>,
         pooled: Tensor<2>,
         labels: Vec<f32>,
-        sources: &[Vec<usize>],
-        warmup: bool,
+        warmup_sources: Option<&[Vec<usize>]>,
     ) -> Result<Tensor<1>> {
         let teacher = head.forward(spatial.detach());
-        let features = if warmup {
+        let features = if warmup_sources.is_some() {
             DropoutConfig::new(0.49).init().forward(pooled)
         } else {
             pooled
@@ -83,7 +87,7 @@ impl AuxiliaryHeads {
         let hard = -(normalized * (log_probs.clone() + log_softmax(teacher.clone(), 1)))
             .sum_dim(1)
             .mean();
-        let other = if warmup {
+        let other = if let Some(sources) = warmup_sources {
             let prediction = self.source.forward(self.projection.forward(features));
             recording_loss(prediction, sources)? * 0.11
         } else {
@@ -176,8 +180,7 @@ mod tests {
                 grid.clone(),
                 pooled.clone(),
                 vec![1., 0.],
-                &[vec![0, 2]],
-                warmup,
+                warmup.then_some(&[vec![0, 2]]),
             )?;
             let gradients = loss.backward();
             assert!(grid.grad(&gradients).is_none());

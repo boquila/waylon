@@ -1,14 +1,14 @@
 use super::{
     TrainOptions,
-    data::{Batch, FrameLabels},
+    data::{Batch, FrameLabels, Targets},
     distill::Teacher,
 };
 use crate::{
-    ModelSpec, ModelTask, Result,
+    ModelId, ModelSpec, ModelTask, Result,
     dataset::Event,
     models::{AudioNet, Output},
 };
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use burn::tensor::{
     Tensor, TensorData,
     activation::{log_sigmoid, log_softmax, sigmoid},
@@ -22,16 +22,15 @@ pub(super) fn loss(
     spec: &ModelSpec,
     options: &TrainOptions,
     teacher: Option<&Teacher>,
-    epoch: usize,
 ) -> Result<Tensor<1>> {
-    if let Some(warmup) = options.self_distill_after {
+    if options.self_distill_after.is_some() {
         let aux = net
             .auxiliary
             .as_ref()
-            .ok_or_else(|| anyhow::anyhow!("missing auxiliary training heads"))?;
-        return aux.loss(net, batch, epoch <= warmup);
+            .context("missing auxiliary training heads")?;
+        return aux.loss(net, batch);
     }
-    let teacher_input = teacher.map(|_| batch.input.clone());
+    let teacher_input = teacher.map(|model| (model, batch.input.clone()));
     // Attention heads each need their own supervision. Fuse the logits once
     // for the teacher and deployment, while keeping each branch in the graph.
     let (output, branches) = if let Some(head) = &net.multihead {
@@ -49,7 +48,7 @@ pub(super) fn loss(
     } else {
         (net.forward(batch.input), None)
     };
-    let additional = if let (Some(teacher), Some(input)) = (teacher, teacher_input) {
+    let additional = if let Some((teacher, input)) = teacher_input {
         let (Output::Logits(v) | Output::Embeddings(v)) = &output else {
             anyhow::bail!("distillation does not support dense outputs");
         };
@@ -57,11 +56,11 @@ pub(super) fn loss(
     } else {
         None
     };
-    let objective = match output {
-        Output::Logits(logits) => {
+    let objective = match (output, batch.targets) {
+        (Output::Logits(logits), Targets::Labels(values)) => {
             let [windows, classes] = logits.dims();
             let target = Tensor::from_data(
-                TensorData::new(batch.labels, [windows / options.bag_size, classes]),
+                TensorData::new(values, [windows / options.bag_size, classes]),
                 &logits.device(),
             );
             let criterion = |logits: Tensor<2>| {
@@ -90,18 +89,19 @@ pub(super) fn loss(
             }
             Ok(value)
         }
-        Output::Frames(raw) => {
+        (Output::Frames(raw), Targets::Frames(frames)) => {
             let duration = spec.audio.window_samples() as f64 / f64::from(spec.audio.sample_rate);
-            frame_loss(raw, &batch.frames, duration, options.asymmetric)
+            frame_loss(raw, &frames, duration, options.asymmetric)
         }
-        Output::Dense(raw) if spec.architecture.is_yolo11() => {
-            yolo11::loss(raw, &batch.events, spec)
+        (Output::Dense(raw), Targets::Events(events)) => match spec.architecture {
+            ModelId::Net2d => onset(raw, &events, spec),
+            id if id.is_yolo11() => yolo11::loss(raw, &events, spec),
+            _ => dense(raw, &events, spec),
+        },
+        (Output::Embeddings(embedding), Targets::Pairs) => {
+            contrastive(net.project(embedding)?, options.temperature)
         }
-        Output::Dense(raw) if spec.architecture == crate::ModelId::Net2d => {
-            onset(raw, &batch.events, spec)
-        }
-        Output::Dense(raw) => dense(raw, &batch.events, spec),
-        Output::Embeddings(embedding) => contrastive(net.project(embedding)?, options.temperature),
+        _ => anyhow::bail!("training targets do not match {} output", spec.task),
     }?;
     Ok(if let Some(kd) = additional {
         let weight = options.teacher_weight;
@@ -402,7 +402,7 @@ fn onset(raw: Tensor<4>, events: &[Vec<Event>], spec: &ModelSpec) -> Result<Tens
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Device, ModelId};
+    use crate::Device;
 
     #[test]
     fn temporal_targets_preserve_overlaps_and_ignore_padding() -> Result<()> {
