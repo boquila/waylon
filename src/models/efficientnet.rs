@@ -14,7 +14,7 @@ use burn::{
         conv::{Conv2d, Conv2dConfig},
     },
     tensor::{
-        Device, Tensor,
+        DType, Device, Tensor,
         activation::{sigmoid, silu},
     },
 };
@@ -315,13 +315,13 @@ impl PrototypeHead {
         } else {
             (self.weight.val(), self.scale.val())
         };
-        let scores = Self::normalize(features, 1).matmul(weight).reshape([
-            batch,
-            freq * time,
-            classes * prototypes,
-        ]);
+        let scores = Self::normalize(features, 1)
+            .cast(weight.dtype())
+            .matmul(weight)
+            .reshape([batch, freq * time, classes * prototypes]);
         let peaks = cpu::spatial_max(&scores)
             .unwrap_or_else(|| scores.max_dim(1))
+            .cast(DType::F32)
             .reshape([batch, classes, prototypes]);
         let logits = (peaks * scale.reshape([1, classes, prototypes]))
             .sum_dim(2)

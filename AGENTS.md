@@ -111,7 +111,7 @@ cargo test --locked --release --test mobile -- --include-ignored --test-threads 
 cargo test --locked --release --test workflows two_phase -- --ignored --test-threads 1
 cargo test --locked --release --test onnx -- --ignored --test-threads 1
 cargo test --locked --release --features gpu --test workflows wgpu_ -- --ignored --test-threads 1
-cargo test --locked --release --features gpu --lib training::loss::yolo11::tests::wgpu_ -- --ignored --test-threads 1
+cargo test --locked --release --features gpu --lib wgpu_ -- --ignored --test-threads 1
 ```
 
 Real training, hardware smoke tests and latency measurements use `--release`. Single-recording

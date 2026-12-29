@@ -134,8 +134,8 @@ impl Case {
             !self.fp16
                 || (self.mode == Mode::Predict
                     && self.device == DeviceSelection::Gpu
-                    && self.model == ModelId::AstBase),
-            "--fp16 requires ast-base prediction on a supported GPU"
+                    && self.model.supports_fp16()),
+            "--fp16 requires GPU prediction with a supported model"
         );
         ensure!(
             self.device != DeviceSelection::Auto,

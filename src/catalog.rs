@@ -128,6 +128,15 @@ impl ModelId {
         matches!(self, Self::Yolo11n | Self::Yolo11s)
     }
 
+    /// Architectures with mixed-precision WGPU inference. EfficientNet
+    /// requires a prototype or multi-head classifier in the loaded model.
+    pub const fn supports_fp16(self) -> bool {
+        matches!(
+            self,
+            Self::AstBase | Self::EfficientNetB0 | Self::EfficientNetB3 | Self::EfficientNetV2S
+        )
+    }
+
     pub const fn supports(self, task: ModelTask) -> bool {
         match self {
             Self::Net2d | Self::Yolo11n | Self::Yolo11s => matches!(task, ModelTask::Detect),

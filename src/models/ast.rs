@@ -89,15 +89,8 @@ impl Block {
         }
     }
 
-    fn forward(&self, x: Tensor<3>, queries: usize, prepared: bool, fp16: bool) -> Tensor<3> {
-        let project = |layer: &Linear, input: Tensor<3>| {
-            if fp16 {
-                layer.forward(input.cast(DType::F16)).cast(DType::F32)
-            } else {
-                layer.forward(input)
-            }
-        };
-        let qkv = project(&self.qkv, self.norm1.forward(x.clone()));
+    fn forward(&self, x: Tensor<3>, queries: usize, prepared: bool, dtype: DType) -> Tensor<3> {
+        let qkv = self.qkv.forward(self.norm1.forward(x.clone()).cast(dtype));
         let context = if prepared {
             cpu::tiled_attention(&qkv, queries)
         } else {
@@ -109,9 +102,9 @@ impl Block {
         } else {
             x
         };
-        let x = x + project(&self.projection, context);
-        let hidden = gelu(project(&self.fc1, self.norm2.forward(x.clone())));
-        x + project(&self.fc2, hidden)
+        let x = x + self.projection.forward(context).cast(DType::F32);
+        let hidden = gelu(self.fc1.forward(self.norm2.forward(x.clone()).cast(dtype)));
+        x + self.fc2.forward(hidden).cast(DType::F32)
     }
 }
 
@@ -167,27 +160,9 @@ impl Ast {
 
     #[cfg(feature = "gpu")]
     pub(super) fn prepare_fp16(&mut self) -> crate::Result<()> {
+        use super::mixed::half;
         anyhow::ensure!(self.prepared, "FP16 requires a prepared inference graph");
-        let device = self.patch.weight.val().device();
-        anyhow::ensure!(
-            self.wgpu_base(&device),
-            "FP16 inference requires ast-base on WGPU"
-        );
-        anyhow::ensure!(
-            device.supports_dtype(DType::F16),
-            "this WGPU device does not support FP16 arithmetic"
-        );
-        if self.patch.weight.val().dtype() == DType::F16 {
-            return Ok(());
-        }
-        fn cast<const D: usize>(
-            weight: &mut Param<Tensor<D>>,
-            bias: &mut Option<Param<Tensor<1>>>,
-        ) {
-            *weight = weight.clone().map(|x| x.cast(DType::F16));
-            *bias = bias.take().map(|b| b.map(|x| x.cast(DType::F16)));
-        }
-        cast(&mut self.patch.weight, &mut self.patch.bias);
+        half(&mut self.patch);
         for block in &mut self.blocks {
             for layer in [
                 &mut block.qkv,
@@ -195,7 +170,7 @@ impl Ast {
                 &mut block.fc1,
                 &mut block.fc2,
             ] {
-                cast(&mut layer.weight, &mut layer.bias);
+                half(layer);
             }
         }
         Ok(())
@@ -261,7 +236,7 @@ impl Ast {
 
     fn tokens(&self, x: Tensor<4>, pooled_only: bool) -> (Tensor<3>, usize, usize) {
         let prepared = self.prepared && !x.device().is_autodiff();
-        let fp16 = prepared && self.patch.weight.val().dtype() == DType::F16;
+        let dtype = self.patch.weight.lazy_dtype();
         let [batch, _, bins, frames] = x.dims();
         let (rows, columns) = (patch_count(bins), patch_count(frames));
         let patches = self.patches(x);
@@ -283,7 +258,7 @@ impl Ast {
             } else {
                 tokens.dims()[1]
             };
-            tokens = block.forward(tokens, queries, prepared, fp16);
+            tokens = block.forward(tokens, queries, prepared, dtype);
         }
         (self.norm.forward(tokens), rows, columns)
     }
@@ -321,6 +296,28 @@ mod tests {
     use super::*;
     use crate::models::fold::Fold;
     use burn::tensor::Distribution;
+
+    #[cfg(feature = "gpu")]
+    #[test]
+    #[ignore = "requires a WGPU device"]
+    fn wgpu_ast_mixed_precision_preserves_the_pooled_embedding() -> crate::Result<()> {
+        let (device, _) = crate::try_wgpu_device()?;
+        if !device.supports_dtype(DType::F16) {
+            return Ok(());
+        }
+        let mut model = Ast::new(Variant::Base, 36, 56, &device);
+        model.blocks.truncate(2);
+        model.fold();
+        let input = Tensor::random([1, 1, 36, 56], Distribution::Default, &device);
+        let reference = model.pooled(input.clone());
+        model.prepare_fp16()?;
+        assert_eq!(model.blocks[0].qkv.weight.lazy_dtype(), DType::F16);
+        let actual = model.pooled(input);
+        assert_eq!(actual.dtype(), DType::F32);
+        let mse = (reference - actual).square().mean().into_scalar::<f32>();
+        assert!(mse < 1e-4, "{mse}");
+        Ok(())
+    }
 
     #[test]
     fn projected_windows_match_the_patch_convolution() {

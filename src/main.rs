@@ -34,7 +34,7 @@ struct InferenceDevice {
     /// Defaults to CPU. Use auto to select an available hardware GPU.
     #[arg(long, value_enum)]
     device: Option<DeviceSelection>,
-    /// Run AST Base with mixed FP16 on a supported GPU.
+    /// Use FP16 on GPU for AST Base or an EfficientNet prototype or multi-head classifier.
     #[arg(long, alias = "half", hide_short_help = true)]
     fp16: bool,
 }

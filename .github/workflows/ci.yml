@@ -128,5 +128,5 @@ jobs:
       - name: Train on WGPU and compare CPU and GPU predictions
         run: |
           cargo test --locked --release --features gpu --test workflows wgpu_ -- --ignored --test-threads 1
-          cargo test --locked --release --features gpu --lib training::loss::yolo11::tests::wgpu_ -- --ignored --test-threads 1
+          cargo test --locked --release --features gpu --lib wgpu_ -- --ignored --test-threads 1
           target/release/waylon check-gpu --json

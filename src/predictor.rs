@@ -314,20 +314,22 @@ impl Predictor {
         self.spec.architecture
     }
 
-    /// Run the AST-Base patch projection and transformer linears in FP16.
-    /// Requires WGPU with half-precision arithmetic. Attention, normalization
-    /// and public outputs stay in FP32. The Burnpack is unchanged.
+    /// Use FP16 for AST-Base attention and projections, or the large
+    /// EfficientNet prototype and multi-head classifiers. Convolutions,
+    /// normalization, residuals and public outputs stay in FP32.
+    /// Requires WGPU with FP16 arithmetic. The Burnpack is unchanged.
     pub fn with_fp16(self) -> Result<Self> {
         ensure!(
-            self.model_id() == ModelId::AstBase,
-            "FP16 inference requires ast-base"
+            self.model_id().supports_fp16(),
+            "FP16 inference is unavailable for {}",
+            self.model_id()
         );
         #[cfg(not(feature = "gpu"))]
         anyhow::bail!("FP16 inference requires WGPU, build with --features gpu");
         #[cfg(feature = "gpu")]
         {
             let mut predictor = self;
-            predictor.net.prepare_ast_fp16()?;
+            predictor.net.prepare_fp16(&predictor.device)?;
             Ok(predictor)
         }
     }
@@ -1247,8 +1249,12 @@ mod tests {
     }
 
     #[test]
-    fn fp16_requires_ast_base_and_wgpu() -> Result<()> {
-        for (id, message) in [(ModelId::AstTiny, "ast-base"), (ModelId::AstBase, "WGPU")] {
+    fn fp16_requires_a_supported_architecture_and_wgpu() -> Result<()> {
+        for (id, message) in [
+            (ModelId::TinyCnn, "tiny-cnn"),
+            (ModelId::AstBase, "WGPU"),
+            (ModelId::EfficientNetB3, "WGPU"),
+        ] {
             let device = Device::flex();
             let spec = ModelSpec::new(id, ModelTask::Embeddings, vec![]);
             let net = spec.init(&device)?;

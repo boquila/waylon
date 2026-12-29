@@ -14,7 +14,7 @@ use burn::{
         pool::{AvgPool1d, AvgPool1dConfig, MaxPool1d, MaxPool1dConfig},
     },
     tensor::{
-        Device, Tensor,
+        DType, Device, Tensor,
         activation::{relu, silu, softmax},
     },
 };
@@ -219,9 +219,16 @@ impl AxisHead {
         let pooled = self.pool.forward(spatial, &[axis]).flatten(2, 3);
         let context = self.maximum.forward(pooled.clone()) + self.average.forward(pooled);
         let x = self.dropout.forward(context).swap_dims(1, 2);
+        let x = x.cast(self.projection.weight.lazy_dtype());
         let x = self.dropout.forward(relu(self.projection.forward(x)));
-        let weights = softmax(self.attention.forward(x.clone()).clamp(-10., 10.), 1);
-        (weights * self.classifier.forward(x))
+        let weights = softmax(
+            self.attention
+                .forward(x.clone())
+                .cast(DType::F32)
+                .clamp(-10., 10.),
+            1,
+        );
+        (weights * self.classifier.forward(x).cast(DType::F32))
             .sum_dim(1)
             .squeeze_dim(1)
     }
@@ -237,6 +244,17 @@ pub struct MultiHead {
 }
 
 impl MultiHead {
+    #[cfg(feature = "gpu")]
+    pub(super) fn prepare_fp16(&mut self) {
+        use super::mixed::half;
+        half(&mut self.global);
+        for layer in [&mut self.time_pool, &mut self.frequency_pool] {
+            half(&mut layer.projection);
+            half(&mut layer.attention);
+            half(&mut layer.classifier);
+        }
+    }
+
     /// Create three classifiers with the same label order.
     pub fn new(classes: usize, device: &Device) -> Self {
         Self::with_widths(CHANNELS, HIDDEN, classes, device)
@@ -267,7 +285,9 @@ impl MultiHead {
             embedding
         };
         [
-            self.global.forward(x),
+            self.global
+                .forward(x.cast(self.global.weight.lazy_dtype()))
+                .cast(DType::F32),
             self.time_pool.forward(spatial.clone(), 3),
             self.frequency_pool.forward(spatial, 2),
         ]
@@ -319,6 +339,36 @@ impl MultiHead {
                 .map(|b| b.map(|x| x.select(0, ids.clone())));
         }
     }
+}
+
+#[cfg(all(test, feature = "gpu"))]
+#[test]
+#[ignore = "requires a WGPU device"]
+fn wgpu_mixed_classifiers_keep_reductions_and_logits_in_fp32() -> crate::Result<()> {
+    use super::{efficientnet::PrototypeHead, mixed::half};
+    use burn::tensor::Distribution;
+    let (device, _) = crate::try_wgpu_device()?;
+    if !device.supports_dtype(DType::F16) {
+        return Ok(());
+    }
+    let grid = Tensor::random([2, 32, 4, 5], Distribution::Default, &device);
+    let pooled = grid.clone().mean_dims(&[2, 3]).flatten(1, 3);
+    let mut head = MultiHead::with_widths(32, 16, 23, &device);
+    let mut prototypes = PrototypeHead::new(32, 23, 4, &device);
+    prototypes.prepare_for_inference();
+    let a = head.forward(grid.clone(), pooled.clone());
+    let b = prototypes.forward(grid.clone());
+    head.prepare_fp16();
+    half(&mut prototypes.weight);
+    for (reference, actual) in [
+        (a, head.forward(grid.clone(), pooled)),
+        (b, prototypes.forward(grid)),
+    ] {
+        assert_eq!(actual.dtype(), DType::F32);
+        let error = (reference - actual).abs().max().into_scalar::<f32>();
+        assert!(error < 0.02, "{error}");
+    }
+    Ok(())
 }
 
 #[cfg(test)]
