@@ -242,7 +242,7 @@ fn index_refuses_mismatched_weights_corruption_and_incomplete_writes() -> Result
 }
 
 #[test]
-fn cli_index_keeps_relative_paths_and_ties_and_rejects_source_overrides() -> Result<()> {
+fn cli_index_paths_survive_directory_changes_and_reject_source_overrides() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     model(root)?;
@@ -275,9 +275,34 @@ fn cli_index_keeps_relative_paths_and_ties_and_rejects_source_overrides() -> Res
         "{}",
         String::from_utf8_lossy(&indexed.stderr)
     );
-    assert_eq!(direct.stdout, indexed.stdout);
+    let direct: Vec<SearchMatch> = serde_json::from_slice(&direct.stdout)?;
     let hits: Vec<SearchMatch> = serde_json::from_slice(&indexed.stdout)?;
-    assert_eq!(hits[0].source, Path::new("audio").join("a.wav"));
+    assert_eq!(direct[0].source, Path::new("audio").join("a.wav"));
+    assert_eq!(hits.len(), direct.len());
+    for (hit, mut expected) in hits.iter().zip(direct) {
+        assert!(hit.source.is_absolute());
+        assert_eq!(
+            hit.source.canonicalize()?,
+            root.join(&expected.source).canonicalize()?
+        );
+        expected.source.clone_from(&hit.source);
+        assert_eq!(hit, &expected);
+    }
+    let moved = Command::new(env!("CARGO_BIN_EXE_waylon"))
+        .current_dir(&folder)
+        .args([
+            "search",
+            "--model",
+            "../model.bpk",
+            "--query",
+            "../query.wav",
+            "--index",
+            "../audio.wli",
+            "--json",
+        ])
+        .output()?;
+    assert!(moved.status.success());
+    assert_eq!(moved.stdout, indexed.stdout);
     for (flag, value) in [("--source", "audio"), ("--stride", "0.16")] {
         assert!(
             !run(
@@ -289,5 +314,38 @@ fn cli_index_keeps_relative_paths_and_ties_and_rejects_source_overrides() -> Res
         );
     }
     assert!(!run("search", &["--query", "query.wav"])?.status.success());
+    Ok(())
+}
+
+#[test]
+fn nested_inputs_keep_the_first_path_and_all_distinct_windows() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let model = model(root)?;
+    let folder = root.join("audio");
+    let nested = folder.join("nested");
+    fs::create_dir_all(&nested)?;
+    let clip = nested.join("tone.wav");
+    let first = nested.join("../nested/tone.wav");
+    let query = Audio::new(tone(0.25), RATE)?;
+    Audio::new(query.samples.repeat(2), RATE)?.write_wav(&clip)?;
+    let sources = [&first, &folder, &clip, &nested];
+    let opts = SearchOptions::default();
+    let hits = model.search(&query, sources, opts)?;
+    assert_eq!(hits.len(), 2);
+    assert!(
+        hits.iter()
+            .all(|hit| hit.source.as_os_str() == first.as_os_str())
+    );
+    assert_eq!((hits[0].start_time, hits[1].start_time), (0., 0.32));
+    let path = root.join("audio.wli");
+    assert_eq!(model.index(sources, &path, opts)?, 2);
+    let indexed = model.open_index(path)?.search(&query, opts)?;
+    assert_eq!(indexed.len(), 2);
+    for (stored, direct) in indexed.iter().zip(hits) {
+        assert_eq!(stored.source.canonicalize()?, clip.canonicalize()?);
+        assert_eq!(stored.start_time, direct.start_time);
+        assert_eq!(stored.similarity, direct.similarity);
+    }
     Ok(())
 }

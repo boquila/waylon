@@ -2,6 +2,7 @@ use crate::{AudioSource, Predictor, Result, WindowEmbedding, WindowOptions, audi
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -83,7 +84,8 @@ impl Ranking {
 
 impl Predictor {
     /// Find windows whose pooled embeddings are closest to the mean query embedding.
-    /// Search files and folders in input order. Overlapping matches are allowed.
+    /// Search each recording once, using its first supplied path. Overlapping
+    /// windows within the same recording are allowed.
     /// Equal scores retain the earliest visited match. Zero vectors are skipped.
     pub fn search<'a>(
         &self,
@@ -151,8 +153,15 @@ impl Predictor {
         };
         // Fill a forward pass even when each recording contains just one window.
         let mut group = Vec::new();
+        let mut seen = HashSet::new();
         for source in sources {
             for path in recording_paths(source)? {
+                let identity = path
+                    .canonicalize()
+                    .with_context(|| format!("locating recording {}", path.display()))?;
+                if !seen.insert(identity) {
+                    continue;
+                }
                 group.push(path);
                 if group.len() == options.batch {
                     scan(&group)?;

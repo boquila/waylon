@@ -45,6 +45,7 @@ impl Predictor {
     }
 
     /// Stream every source window into a new index and return the window count.
+    /// Each recording appears once, with its first path made absolute.
     /// Uses `batch` and `stride` from the options. `top_k` applies only at search time.
     pub fn index(
         &self,
@@ -81,7 +82,8 @@ impl Predictor {
                 if source.as_os_str() == previous.as_os_str() {
                     row.extend_from_slice(&0u32.to_le_bytes());
                 } else {
-                    let name = source.to_str().context("index paths must be UTF-8")?;
+                    let absolute = std::path::absolute(source)?;
+                    let name = absolute.to_str().context("index paths must be UTF-8")?;
                     ensure!(name.len() <= MAX_PATH, "index path too long");
                     row.extend_from_slice(&(name.len() as u32).to_le_bytes());
                     row.extend_from_slice(name.as_bytes());
@@ -198,6 +200,8 @@ impl SearchIndex<'_> {
                 ensure!(len <= MAX_PATH, "invalid index path length");
                 let mut name = vec![0; len];
                 self.file.read_exact(&mut name)?;
+                // Older v1 indexes lack the original working directory.
+                // Return their relative paths verbatim, even for offline audio.
                 source = PathBuf::from(String::from_utf8(name)?);
             }
             ensure!(!source.as_os_str().is_empty(), "missing index path");
