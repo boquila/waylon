@@ -21,20 +21,45 @@ const RAVEN: [&str; 9] = [
     "Confidence",
 ];
 
-impl Prediction {
-    /// Write one CSV row per classification, tag or detection. The source path
-    /// is stored as supplied. Times are in seconds and frequencies in Hz.
-    pub fn write_csv(&self, source: impl AsRef<Path>, writer: impl Write) -> Result<()> {
+/// Stream predictions from multiple recordings into one CSV table.
+/// Call [`Self::finish`] to flush the writer and check for errors.
+pub struct PredictionCsv<W: Write> {
+    out: csv::Writer<W>,
+    header: Option<&'static [&'static str]>,
+}
+
+impl<W: Write> PredictionCsv<W> {
+    pub fn new(writer: W) -> Self {
+        Self {
+            out: csv::Writer::from_writer(writer),
+            header: None,
+        }
+    }
+
+    fn header(&mut self, columns: &'static [&'static str]) -> Result<()> {
+        if let Some(header) = self.header {
+            ensure!(
+                header == columns,
+                "use separate CSVs for detections and labels"
+            );
+        } else {
+            self.out.write_record(columns)?;
+            self.header = Some(columns);
+        }
+        Ok(())
+    }
+
+    /// Append one recording. The first prediction sets the columns, even if empty.
+    pub fn write(&mut self, source: impl AsRef<Path>, prediction: &Prediction) -> Result<()> {
         let path = source
             .as_ref()
             .to_str()
             .context("CSV source paths must be UTF-8")?;
-        let mut out = csv::Writer::from_writer(writer);
-        match self {
-            Self::Classifications(rows) | Self::Tags(rows) => {
-                out.write_record(["path", "label", "start_time", "end_time", "confidence"])?;
+        match prediction {
+            Prediction::Classifications(rows) | Prediction::Tags(rows) => {
+                self.header(&["path", "label", "start_time", "end_time", "confidence"])?;
                 for row in rows {
-                    out.serialize((
+                    self.out.serialize((
                         path,
                         &row.class_name,
                         row.start_time,
@@ -43,8 +68,8 @@ impl Prediction {
                     ))?;
                 }
             }
-            Self::Detections(rows) => {
-                out.write_record([
+            Prediction::Detections(rows) => {
+                self.header(&[
                     "path",
                     "label",
                     "start_time",
@@ -54,7 +79,7 @@ impl Prediction {
                     "confidence",
                 ])?;
                 for row in rows {
-                    out.serialize((
+                    self.out.serialize((
                         path,
                         &row.class_name,
                         row.start_time,
@@ -65,9 +90,26 @@ impl Prediction {
                     ))?;
                 }
             }
-            Self::Embeddings(_) => anyhow::bail!("use JSON for embeddings"),
+            Prediction::Embeddings(_) => anyhow::bail!("use JSON for embeddings"),
         }
-        out.flush()?;
+        Ok(())
+    }
+
+    /// Flush buffered rows and return the underlying writer.
+    pub fn finish(self) -> Result<W> {
+        self.out
+            .into_inner()
+            .map_err(|error| error.into_error().into())
+    }
+}
+
+impl Prediction {
+    /// Write one CSV row per classification, tag or detection. The source path
+    /// is stored as supplied. Times are in seconds and frequencies in Hz.
+    pub fn write_csv(&self, source: impl AsRef<Path>, writer: impl Write) -> Result<()> {
+        let mut table = PredictionCsv::new(writer);
+        table.write(source, self)?;
+        table.finish()?;
         Ok(())
     }
 

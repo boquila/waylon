@@ -2,7 +2,7 @@ use burn_store::{ModuleSnapshot, SafetensorsStore};
 use std::{fs, path::Path, process::Command};
 use waylon::{
     Audio, Classification, Detection, Device, Embeddings, ModelId, ModelSpec, ModelTask,
-    Prediction, Result, dataset::Dataset, pack_weights_to,
+    Prediction, Result, dataset::Dataset, pack_weights_to, tables::PredictionCsv,
 };
 
 fn clip(path: &Path) -> Result<()> {
@@ -125,6 +125,115 @@ fn csv_quotes_labels_and_empty_tables_keep_their_header() -> Result<()> {
         windows: vec![],
     });
     assert!(embeddings.write_csv("x.wav", Vec::new()).is_err());
+    let mut table = PredictionCsv::new(Vec::new());
+    let no_hits = Prediction::Tags(Vec::new());
+    let hits = Prediction::Tags(vec![label.clone()]);
+    table.write("no.wav", &no_hits)?;
+    table.write("first.wav", &hits)?;
+    table.write("still-none.wav", &no_hits)?;
+    table.write("last.wav", &hits)?;
+    assert!(table.write("wrong.wav", &empty).is_err());
+    assert!(table.write("wrong.wav", &embeddings).is_err());
+    let bytes = table.finish()?;
+    let records = csv::Reader::from_reader(bytes.as_slice())
+        .into_records()
+        .collect::<csv::Result<Vec<_>>>()?;
+    assert_eq!(records.len(), 2);
+    assert_eq!(&records[0][0], "first.wav");
+    assert_eq!(&records[1][0], "last.wav");
+    assert_eq!(&records[1][1], label.class_name);
+    Ok(())
+}
+
+fn model(root: &Path, task: ModelTask) -> Result<()> {
+    let weights = root.join("weights.safetensors");
+    let manifest = root.join("model.json");
+    let mut spec = ModelSpec::new(ModelId::TinyCnn, task, vec!["call".into()]);
+    spec.audio.window_size = 0.32;
+    spec.audio.stride = 0.16;
+    spec.audio.n_bins = 32;
+    spec.init(&Device::flex())?
+        .save_into(&mut SafetensorsStore::from_file(&weights))?;
+    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
+    pack_weights_to(spec.architecture, weights, manifest, root.join("best.bpk"))?;
+    Ok(())
+}
+
+#[test]
+fn cli_combined_csv_is_atomic_across_batches_and_skips_bad_audio_on_request() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    model(root, ModelTask::Tag)?;
+    fs::create_dir_all(root.join("audio/trip"))?;
+    clip(&root.join("audio/a.wav"))?;
+    fs::write(root.join("audio/b.wav"), b"broken")?;
+    clip(&root.join("audio/trip/c.wav"))?;
+    let predict = |file: &str, flags: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(root)
+            .args([
+                "predict", "--model", "best.bpk", "--source", "audio", "--csv", file,
+            ])
+            .args(flags)
+            .output()
+    };
+    let path = root.join("joined.csv");
+    // The second batch fails after the first has written a valid row.
+    assert!(
+        !predict("joined.csv", &["--batch", "1", "--confidence", "0"])?
+            .status
+            .success()
+    );
+    assert!(!path.exists());
+    let flags = [
+        "--skip-errors",
+        "--aggregate",
+        "--confidence",
+        "0",
+        "--plot",
+        "plots",
+        "--quiet",
+    ];
+    let run = predict("joined.csv", &flags)?;
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert!(run.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&run.stderr).contains("b.wav"));
+    assert!(root.join("plots/trip/c.wav.svg").is_file());
+    let before = fs::read(&path)?;
+    let records = csv::Reader::from_reader(before.as_slice())
+        .into_records()
+        .collect::<csv::Result<Vec<_>>>()?;
+    assert_eq!(records.len(), 2);
+    for (row, name) in records.iter().zip(["audio/a.wav", "audio/trip/c.wav"]) {
+        assert!(Path::new(&row[0]).is_absolute() && Path::new(&row[0]).ends_with(name));
+        assert_eq!(&row[1], "call");
+        assert_eq!(row[2].parse::<f32>()?, 0.0);
+        assert_eq!(row[3].parse::<f32>()?, 7654. / 16000.);
+    }
+    assert!(!predict("joined.csv", &["--skip-errors"])?.status.success());
+    assert_eq!(fs::read(path)?, before);
+    for flags in [
+        &["--output", "out"][..],
+        &["--format", "csv"],
+        &["--skip-existing"],
+        &["--embeddings"],
+        &["--patch-embeddings"],
+    ] {
+        assert_eq!(predict("unused.csv", flags)?.status.code(), Some(2));
+    }
+    assert!(!root.join("unused.csv").exists());
+    for collision in ["new", "new/trip/c.wav.svg", "new/sub/../trip/c.wav.svg"] {
+        assert!(
+            !predict(collision, &["--plot", "new", "--skip-errors"])?
+                .status
+                .success()
+        );
+        assert!(!root.join("new").exists());
+    }
     Ok(())
 }
 
@@ -135,16 +244,7 @@ fn cli_exports_nested_recordings_and_converts_reviewed_raven_tables() -> Result<
     fs::create_dir_all(root.join("audio/trip"))?;
     clip(&root.join("audio/trip/a.wav"))?;
     clip(&root.join("audio/b.wav"))?;
-    let weights = root.join("weights.safetensors");
-    let manifest = root.join("model.json");
-    let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Detect, vec!["call".into()]);
-    spec.audio.window_size = 0.32;
-    spec.audio.stride = 0.16;
-    spec.audio.n_bins = 32;
-    spec.init(&Device::flex())?
-        .save_into(&mut SafetensorsStore::from_file(&weights))?;
-    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
-    pack_weights_to(spec.architecture, weights, manifest, root.join("best.bpk"))?;
+    model(root, ModelTask::Detect)?;
     let cmd = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_waylon"))
             .current_dir(root)
@@ -187,6 +287,34 @@ fn cli_exports_nested_recordings_and_converts_reviewed_raven_tables() -> Result<
     assert!(!predict("raven", "tables")?.status.success());
     assert_eq!(fs::read(&path)?, before);
     assert!(predict("csv", "csv")?.status.success());
+    for (source, csv) in [("audio", "all.csv"), ("audio/b.wav", "one.csv")] {
+        let run = cmd(&[
+            "predict",
+            "--model",
+            "best.bpk",
+            "--source",
+            source,
+            "--confidence",
+            "0",
+            "--max-detections",
+            "3",
+            "--csv",
+            csv,
+            "--quiet",
+        ])?;
+        assert!(
+            run.status.success(),
+            "{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+    let first = fs::read_to_string(root.join("csv/b.wav.csv"))?;
+    let second = fs::read_to_string(root.join("csv/trip/a.wav.csv"))?;
+    assert_eq!(fs::read_to_string(root.join("one.csv"))?, first);
+    assert_eq!(
+        fs::read_to_string(root.join("all.csv"))?,
+        first + second.split_once('\n').unwrap().1
+    );
     fs::write(
         root.join("data.yaml"),
         "task: detect\ntrain: csv/trip/a.wav.csv\n",
