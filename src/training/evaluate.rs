@@ -225,8 +225,7 @@ pub(super) fn evaluate_with_cache(
         options.split
     );
     retrieval(&loader.order(0), options.batch, |ids| {
-        let batch = loader.prepare(ids, 0)?.into_device(&predictor.device);
-        Ok(predictor.net.encoder.forward(batch.input))
+        predictor.embedding_tensor(loader.prepare(ids, 0)?.input)
     })
 }
 

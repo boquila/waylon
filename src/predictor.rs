@@ -979,6 +979,21 @@ impl Predictor {
         activated_data(forward_activated(&self.net, tensor, task))
     }
 
+    // Retrieval uses the same precision and graph as embedding inference.
+    // Eager WGPU can keep the vectors on device for the similarity matrix.
+    #[cfg(feature = "training")]
+    pub(crate) fn embedding_tensor(&self, input: TensorData) -> Result<Tensor<2>> {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        if let Some(graph) = &self.graph {
+            let features = graph.forward(input, ModelTask::Embeddings)?;
+            return Ok(Tensor::from_data(features, &self.device));
+        }
+        Ok(self
+            .net
+            .encoder
+            .forward(Tensor::from_data(input, &self.device)))
+    }
+
     fn patches_data(&self, input: TensorData) -> Result<(TensorData, TensorData)> {
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
         if let Some(graph) = &self.graph {

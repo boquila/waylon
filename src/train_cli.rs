@@ -3,7 +3,7 @@ use anyhow::{Context, ensure};
 use clap::{ArgGroup, Args};
 use std::path::PathBuf;
 use waylon::{
-    ModelId, ModelSpec, ModelTask, Result,
+    ModelId, ModelTask, Result,
     augmentation::AugmentConfig,
     training::{
         AudioOverrides, BackboneTuning, PretrainObjective, RuntimeOverrides, SelectionMetric,
@@ -405,8 +405,8 @@ pub struct ValArgs {
     /// Training checkpoint directory. Uses its saved dataset and defaults.
     #[arg(long)]
     checkpoint: Option<PathBuf>,
-    #[arg(long, value_enum, default_value = "cpu")]
-    device: DeviceSelection,
+    #[command(flatten)]
+    compute: crate::InferenceDevice,
     /// Defaults to the checkpoint setting or 8 for an inference artifact.
     #[arg(long)]
     batch: Option<usize>,
@@ -449,14 +449,9 @@ pub struct ValArgs {
 }
 
 impl ValArgs {
-    pub fn run(self) -> Result<()> {
-        let (source, task, defaults) = if let Some(path) = self.checkpoint {
-            let (task, defaults) = if self.best_f1 {
-                runtime::checkpoint_best_f1_settings(&path)?
-            } else {
-                runtime::checkpoint_validation_settings(&path)?
-            };
-            (ValidationSource::Checkpoint(path), task, defaults)
+    pub fn run(self, auto_threads: bool) -> Result<()> {
+        let source = if let Some(path) = self.checkpoint {
+            ValidationSource::Checkpoint(path)
         } else {
             let data = self.data.context("missing --data")?;
             crate::require_input(&data, "dataset")?;
@@ -465,21 +460,9 @@ impl ValArgs {
                 pretrained: self.pretrained,
             }
             .resolve(!self.json)?;
-            let spec = ModelSpec::from_burnpack(&model)?;
-            let defaults = if self.best_f1 {
-                spec.best_f1_settings()?
-            } else {
-                ValidationOptions::default()
-            };
-            (
-                ValidationSource::Model { model, data },
-                spec.task,
-                ValidationOptions {
-                    batch: 8,
-                    ..defaults
-                },
-            )
+            ValidationSource::Model { model, data }
         };
+        let (id, task, defaults) = source.settings(self.best_f1)?;
         ensure!(
             self.confidence.is_none()
                 || matches!(
@@ -492,16 +475,21 @@ impl ValArgs {
             task == ModelTask::Detect || (self.iou.is_none() && self.max_detections.is_none()),
             "--iou and --max-detections require a detector"
         );
-        let result = runtime::validate_with_options(
-            source,
-            self.device.resolve()?,
+        if auto_threads {
+            crate::set_threads(crate::inference_threads(id, self.compute.selected()))?;
+        }
+        let (model, dataset) = source.load_on_device(self.compute.prepare()?)?;
+        let predictor = self.compute.configure(model)?;
+        let result = waylon::training::evaluate(
+            &predictor,
+            &dataset,
             ValidationOptions {
                 confidence: self.confidence.unwrap_or(defaults.confidence),
                 median_frames: self.median_frames.unwrap_or(defaults.median_frames),
                 hysteresis: self.hysteresis.unwrap_or(defaults.hysteresis),
                 iou: self.iou.unwrap_or(defaults.iou),
                 max_detections: self.max_detections.or(defaults.max_detections),
-                rolling_floor: self.rolling_floor,
+                rolling_floor: self.rolling_floor || defaults.rolling_floor,
                 trim_overlap: self.trim_overlap || defaults.trim_overlap,
                 batch: self.batch.unwrap_or(defaults.batch),
                 stride: self.stride.or(defaults.stride),

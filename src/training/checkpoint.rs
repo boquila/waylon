@@ -371,14 +371,14 @@ fn read_manifest(path: &Path) -> Result<Manifest> {
 pub(super) fn read_validation(
     path: &Path,
     best_f1: bool,
-) -> Result<(crate::ModelTask, ValidationOptions)> {
+) -> Result<(crate::ModelId, crate::ModelTask, ValidationOptions)> {
     let state = read_manifest(path)?.state;
     let options = if best_f1 {
         state.export_spec().best_f1_settings()?
     } else {
         state.options.validation_options()
     };
-    Ok((state.spec.task, options))
+    Ok((state.spec.architecture, state.spec.task, options))
 }
 
 fn read_payload(path: &Path, expected: &str, name: &str) -> Result<burn_pack::Bytes> {

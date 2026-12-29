@@ -170,6 +170,10 @@ impl InferenceDevice {
         } else {
             waylon::Predictor::with_options_on_device(path, device, options)?
         };
+        self.configure(model)
+    }
+
+    fn configure(self, model: waylon::Predictor) -> Result<waylon::Predictor> {
         if self.graph {
             model.with_gpu_graph(self.fp16)
         } else if self.fp16 {
@@ -387,7 +391,7 @@ fn run(Args { command, threads }: Args) -> Result<()> {
         #[cfg(feature = "training")]
         Command::Distill(args) => args.run()?,
         #[cfg(feature = "training")]
-        Command::Val(args) => args.run()?,
+        Command::Val(args) => args.run(auto_threads)?,
         #[cfg(feature = "training")]
         Command::ExportCheckpoint { checkpoint, output } => {
             let path = waylon::training::export(checkpoint, output)?;

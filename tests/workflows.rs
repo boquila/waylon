@@ -100,6 +100,20 @@ fn classification_resume_matches_uninterrupted_training() -> Result<()> {
     ] {
         assert!(p.path().join("runs/train").join(filename).is_file());
     }
+    for flag in ["--fp16", "--graph"] {
+        reject(
+            &p,
+            &["val", "--checkpoint", CHECKPOINT, "--device", "cpu", flag],
+            flag,
+        );
+        reject(
+            &p,
+            &[
+                "val", "--model", MODEL, "--data", DATA, "--device", "cpu", flag,
+            ],
+            flag,
+        );
+    }
     let val = json(p.run(&["val", "--checkpoint", CHECKPOINT, "--json"]));
     assert_eq!(val["task"], "classify");
     assert_eq!(val["recordings"], 8);
@@ -1344,6 +1358,28 @@ fn wgpu_byol_targets_can_resume_on_cpu() -> Result<()> {
     ]);
     let last = p.path().join(CHECKPOINT);
     assert!(last.join("target.bpk").is_file());
+    if waylon::try_wgpu_device()?.1.backend == "Vulkan" {
+        use waylon::training::{ValidationSource, evaluate};
+        let source = ValidationSource::Checkpoint(last);
+        let (id, task, mut options) = source.settings(false)?;
+        assert_eq!((id, task), (ModelId::TinyCnn, ModelTask::Embeddings));
+        options.batch = 2;
+        let (predictor, data) = source.load_on_device(waylon::Device::flex())?;
+        let predictor = predictor.with_gpu_graph(false)?;
+        let result = evaluate(&predictor, &data, options)?;
+        assert!(predictor.graph_replays() > 0);
+        let reported = json(p.run(&[
+            "val", "--model", MODEL, "--data", DATA, "--batch", "2", "--graph", "--json",
+        ]));
+        let expected = serde_json::to_value(result)?;
+        assert_eq!(expected["pairs"], reported["pairs"]);
+        assert!(
+            (expected["mean_pair_cosine"].as_f64().unwrap()
+                - reported["mean_pair_cosine"].as_f64().unwrap())
+            .abs()
+                < 1e-4
+        );
+    }
     let model = Model::new(p.path().join(MODEL))?;
     assert_eq!(model.task(), ModelTask::Embeddings);
     Ok(())

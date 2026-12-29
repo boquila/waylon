@@ -13,7 +13,7 @@ use super::{
     loss, report, transfer,
 };
 use crate::{
-    Device, ModelSpec, ModelTask, PredictOptions, Predictor, Result, artifact,
+    Device, ModelId, ModelSpec, ModelTask, PredictOptions, Predictor, Result, artifact,
     dataset::{Dataset, recording_id},
     models::AudioNet,
     validation::ValidationOptions,
@@ -839,6 +839,55 @@ pub enum ValidationSource {
     Model { model: PathBuf, data: PathBuf },
 }
 
+impl ValidationSource {
+    /// Read the architecture, task and validation defaults without loading
+    /// weights. Set `best_f1` to reuse the epoch's saved operating point.
+    pub fn settings(&self, best_f1: bool) -> Result<(ModelId, ModelTask, ValidationOptions)> {
+        match self {
+            Self::Checkpoint(path) => checkpoint::read_validation(path, best_f1),
+            Self::Model { model, .. } => {
+                let spec = ModelSpec::from_burnpack(model)?;
+                let defaults = if best_f1 {
+                    spec.best_f1_settings()?
+                } else {
+                    ValidationOptions::default()
+                };
+                Ok((
+                    spec.architecture,
+                    spec.task,
+                    ValidationOptions {
+                        batch: 8,
+                        ..defaults
+                    },
+                ))
+            }
+        }
+    }
+
+    /// Load a predictor and its evaluation data. Configure the predictor's
+    /// precision or GPU graph before calling [`super::evaluate()`].
+    pub fn load_on_device(self, device: Device) -> Result<(Predictor, Dataset)> {
+        match self {
+            Self::Model { model, data } => {
+                let model = Predictor::new_on_device(model, device)?;
+                let dataset = Dataset::for_validation(data, model.task())?;
+                Ok((model, dataset))
+            }
+            Self::Checkpoint(path) => {
+                let (state, net) = checkpoint::load_for_inference(&path, &device)?;
+                let dataset = checkpoint_dataset(&state)?;
+                let predictor = Predictor::from_parts(
+                    state.export_spec(),
+                    net,
+                    PredictOptions::default(),
+                    device,
+                )?;
+                Ok((predictor, dataset))
+            }
+        }
+    }
+}
+
 /// Read the held-out evaluation settings used when this checkpoint was saved.
 pub fn checkpoint_validation_options(path: impl AsRef<Path>) -> Result<ValidationOptions> {
     Ok(checkpoint_validation_settings(path)?.1)
@@ -848,14 +897,16 @@ pub fn checkpoint_validation_options(path: impl AsRef<Path>) -> Result<Validatio
 pub fn checkpoint_validation_settings(
     path: impl AsRef<Path>,
 ) -> Result<(ModelTask, ValidationOptions)> {
-    checkpoint::read_validation(path.as_ref(), false)
+    let (_, task, options) = checkpoint::read_validation(path.as_ref(), false)?;
+    Ok((task, options))
 }
 
 /// Read the task and the settings at this epoch's peak validation F1.
 pub fn checkpoint_best_f1_settings(
     path: impl AsRef<Path>,
 ) -> Result<(ModelTask, ValidationOptions)> {
-    checkpoint::read_validation(path.as_ref(), true)
+    let (_, task, options) = checkpoint::read_validation(path.as_ref(), true)?;
+    Ok((task, options))
 }
 
 pub fn validate(checkpoint: PathBuf) -> Result<ValidationSummary> {
@@ -872,20 +923,6 @@ pub fn validate_with_options(
     device: Device,
     options: ValidationOptions,
 ) -> Result<ValidationSummary> {
-    let (model, ds) = match source {
-        ValidationSource::Model { model, data } => {
-            let model = Predictor::new_on_device(model, device)?;
-            let dataset = Dataset::for_validation(data, model.task())?;
-            (model, dataset)
-        }
-        ValidationSource::Checkpoint(path) => {
-            let (state, net) = checkpoint::load_for_inference(&path, &device)?;
-            let dataset = checkpoint_dataset(&state)?;
-            (
-                Predictor::from_parts(state.spec, net, PredictOptions::default(), device)?,
-                dataset,
-            )
-        }
-    };
+    let (model, ds) = source.load_on_device(device)?;
     evaluate(&model, &ds, options)
 }
