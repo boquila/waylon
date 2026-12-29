@@ -4,7 +4,10 @@ use burn_store::{ModuleSnapshot, SafetensorsStore};
 use common::Project;
 use serde_json::Value;
 use std::fs;
-use waylon::{Device, ModelId, ModelSpec, ModelTask, Result, pack_weights_to};
+use waylon::{
+    Audio, BenchmarkOptions, Device, ModelId, ModelSpec, ModelTask, Predictor, Result,
+    pack_weights_to,
+};
 
 fn with_weights() -> Result<Project> {
     let p = Project::demo("classify");
@@ -59,6 +62,7 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
         "--json",
     ]))?;
     assert_eq!(prediction["timed_runs"], 1);
+    assert_eq!(prediction["input"]["fixture"], Predictor::BENCHMARK_FIXTURE);
     assert_eq!(prediction["warmup_runs"], 0);
     assert!(prediction["mean_ms"].as_f64().unwrap() > 0.);
     assert_eq!(prediction["p95_ms"], prediction["mean_ms"]);
@@ -135,10 +139,97 @@ fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
 }
 
 #[test]
+fn recording_benchmarks_resample_once_and_reject_changed_pcm() -> Result<()> {
+    let p = with_weights()?;
+    let model = Predictor::new_on_device(p.path().join("model.bpk"), Device::flex())?;
+    let options = BenchmarkOptions {
+        warmup_runs: 0,
+        timed_runs: 1,
+    };
+    let mut source = Audio::new([-0.2, 0.1, 0.25, 0.0].repeat(200), 8_000)?;
+    let path = p.path().join("example.wav");
+    source.write_wav(&path)?;
+    assert!(model.benchmark_audio(&source, options, 2).is_err());
+    let audio = source.resample(model.audio_config().sample_rate)?;
+    let timing = model.benchmark_audio(&audio, options, 2)?;
+    assert!((timing.mean_ms * timing.inferences_per_second - 2_000.).abs() < 1e-8);
+
+    p.run(&[
+        "bench",
+        "--model",
+        "model.bpk",
+        "--source",
+        "example.wav",
+        "--batch",
+        "2",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+        "--save",
+        "audio.json",
+    ]);
+    let saved = report(&p, "audio.json");
+    let row = &saved["rows"][0];
+    assert_eq!(row["case"]["source"], "example.wav");
+    let input = &row["measurement"]["predict"]["input"];
+    assert_eq!(input["pcm_sha256"].as_str().unwrap().len(), 64);
+    p.run(&["bench", "--compare", "audio.json"]);
+
+    source.samples[0] = 0.3;
+    source.write_wav(path)?;
+    let output = p.invoke(&["bench", "--compare", "audio.json", "--json"]);
+    assert!(!output.status.success());
+    let rejected: Value = serde_json::from_slice(&output.stdout)?;
+    assert!(
+        rejected["failures"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("source audio")
+    );
+    Ok(())
+}
+
+#[test]
+fn replay_rejects_legacy_silence_and_changed_fixture_versions() -> Result<()> {
+    let p = with_weights()?;
+    p.run(&[
+        "bench",
+        "--model",
+        "model.bpk",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+        "--save",
+        "base.json",
+    ]);
+    let mut base = report(&p, "base.json");
+    base["rows"][0]["measurement"]["predict"]["input"]["fixture"] = "old-fixture".into();
+    let path = p.path().join("old.json");
+    fs::write(&path, serde_json::to_vec(&base)?)?;
+    let output = p.invoke(&["bench", "--compare", "old.json"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("fixture version"));
+
+    base["rows"][0]["measurement"]["predict"]
+        .as_object_mut()
+        .unwrap()
+        .remove("input");
+    fs::write(path, serde_json::to_vec(&base)?)?;
+    let output = p.invoke(&["bench", "--compare", "old.json"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no audio fingerprint"));
+    Ok(())
+}
+
+#[test]
 fn benchmark_rejects_ambiguous_or_empty_workloads() -> Result<()> {
     let p = with_weights()?;
     for args in [
         &["--compare", "base.json", "--model", "model.bpk"][..],
+        &["--compare", "base.json", "--source", "demo/val/low/000.wav"],
+        &["train", "--source", "demo/val/low/000.wav"],
         &["--compare", "base.json", "--fail-on-regression", "101"],
         &["--compare", "base.json", "--fp16"],
         &["--model", "model.bpk", "--device", "cpu", "--fp16"],

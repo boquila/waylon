@@ -13,7 +13,8 @@ use std::{
     time::Instant,
 };
 use waylon::{
-    BenchmarkOptions, InferenceBenchmark, ModelId, ModelSpec, ModelTask, Predictor, Result,
+    Audio, AudioSource, BenchmarkOptions, InferenceBenchmark, ModelId, ModelSpec, ModelTask,
+    Predictor, Result,
 };
 
 #[cfg(feature = "training")]
@@ -42,6 +43,10 @@ pub struct BenchArgs {
     /// Burnpacks or directories of .bpk files. Repeat or separate with commas.
     #[arg(long, value_delimiter = ',', conflicts_with = "architecture")]
     model: Vec<PathBuf>,
+    /// Predict on the first batch of a recording, looping short input.
+    /// Decoding and resampling are untimed. Defaults to a chirp with quiet noise.
+    #[arg(long, value_name = "FILE")]
+    source: Option<PathBuf>,
     /// Train from scratch. See 'waylon models'. Defaults to tiny-cnn.
     #[arg(long, value_delimiter = ',', hide_possible_values = true)]
     architecture: Vec<ModelId>,
@@ -86,7 +91,7 @@ pub struct BenchArgs {
         long,
         value_name = "FILE",
         conflicts_with_all = [
-            "mode", "model", "architecture", "suite", "device", "fp16", "batch",
+            "mode", "model", "source", "architecture", "suite", "device", "fp16", "batch",
             "data", "task", "steps", "workers", "prefetch", "warmup", "runs"
         ]
     )]
@@ -104,6 +109,8 @@ struct Case {
     mode: Mode,
     model: ModelId,
     weights: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<PathBuf>,
     device: DeviceSelection,
     #[serde(default)]
     fp16: bool,
@@ -152,6 +159,7 @@ impl Case {
                 "prediction needs --model"
             ),
             Mode::Train => {
+                ensure!(self.source.is_none(), "--source is for prediction only");
                 ensure!(
                     cfg!(feature = "training"),
                     "training benchmarks require --features training"
@@ -261,6 +269,7 @@ impl BenchArgs {
                     mode,
                     model,
                     weights: weights.clone(),
+                    source: self.source.clone(),
                     device: self.compute.selected(),
                     fp16: self.compute.fp16,
                     threads: std::num::NonZeroUsize::new(rayon::current_num_threads()),
@@ -279,6 +288,13 @@ impl BenchArgs {
     }
 }
 
+#[derive(Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum PredictionInput {
+    Fixture(String),
+    PcmSha256(String),
+}
+
 #[derive(Serialize, Deserialize)]
 struct PredictionTiming {
     model: ModelId,
@@ -292,11 +308,35 @@ struct PredictionTiming {
     input_size: [usize; 2],
     sample_rate: u32,
     window_samples: usize,
+    // Prediction reports predating this field timed silence.
+    #[serde(default)]
+    input: Option<PredictionInput>,
     device_setup_ms: f64,
     model_load_host_ms: f64,
     cold_start_ms: f64,
     #[serde(flatten)]
     inference: InferenceBenchmark,
+}
+
+// Fingerprint all decoded mono samples at the model rate, independently of
+// the container and packet boundaries. Retain at most one batch in memory.
+fn source_audio(path: &Path, rate: u32, limit: usize) -> Result<(Audio, PredictionInput)> {
+    let mut samples = Vec::new();
+    let mut hash = Sha256::new();
+    hash.update(rate.to_le_bytes());
+    AudioSource::from(path)
+        .visit_samples(rate, |block| {
+            for sample in block {
+                hash.update(sample.to_le_bytes());
+            }
+            let take = block.len().min(limit - samples.len());
+            samples.try_reserve(take)?;
+            samples.extend_from_slice(&block[..take]);
+            Ok(())
+        })
+        .with_context(|| format!("reading benchmark source {}", path.display()))?;
+    let input = PredictionInput::PcmSha256(format!("{:x}", hash.finalize()));
+    Ok((Audio::new(samples, rate)?, input))
 }
 
 fn predict(case: &Case) -> Result<PredictionTiming> {
@@ -316,14 +356,27 @@ fn predict(case: &Case) -> Result<PredictionTiming> {
         predictor.model_id() == case.model,
         "model architecture changed"
     );
-    let inference = predictor.benchmark_batch(
-        BenchmarkOptions {
-            warmup_runs: case.warmup,
-            timed_runs: case.runs,
-        },
-        case.batch,
-    )?;
     let cfg = predictor.audio_config();
+    let options = BenchmarkOptions {
+        warmup_runs: case.warmup,
+        timed_runs: case.runs,
+    };
+    let (inference, input) = if let Some(path) = &case.source {
+        let limit = cfg
+            .window_samples()
+            .checked_mul(case.batch)
+            .context("batch is too large")?;
+        let (audio, input) = source_audio(path, cfg.sample_rate, limit)?;
+        (
+            predictor.benchmark_audio(&audio, options, case.batch)?,
+            input,
+        )
+    } else {
+        (
+            predictor.benchmark_batch(options, case.batch)?,
+            PredictionInput::Fixture(Predictor::BENCHMARK_FIXTURE.into()),
+        )
+    };
     Ok(PredictionTiming {
         model: case.model,
         task: predictor.task(),
@@ -334,6 +387,7 @@ fn predict(case: &Case) -> Result<PredictionTiming> {
         input_size: predictor.input_size(),
         sample_rate: cfg.sample_rate,
         window_samples: cfg.window_samples(),
+        input: Some(input),
         device_setup_ms,
         model_load_host_ms,
         cold_start_ms: device_setup_ms + model_load_host_ms + inference.first_inference_ms,
@@ -569,6 +623,11 @@ impl Row {
     fn compare(&mut self, old: &Self) -> Result<()> {
         let same = match (&self.measurement, &old.measurement) {
             (Measurement::Predict(p), Measurement::Predict(b)) => {
+                ensure!(
+                    p.input == b.input,
+                    "{} benchmark source audio or fixture version differs from the baseline",
+                    self.case.model
+                );
                 p.model == b.model
                     && p.task == b.task
                     && p.input_size == b.input_size
@@ -692,6 +751,13 @@ impl BenchArgs {
                     && old.release == report.release
                     && !old.rows.is_empty(),
                 "comparison requires a nonempty report of the same format and build profile"
+            );
+            ensure!(
+                !old.rows.iter().any(|row| matches!(
+                    &row.measurement,
+                    Measurement::Predict(p) if p.input.is_none()
+                )),
+                "legacy prediction baseline has no audio fingerprint. Save a new baseline with --save"
             );
             Some(old)
         } else {
