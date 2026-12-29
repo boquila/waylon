@@ -1,0 +1,174 @@
+use crate::DeviceSelection;
+use std::io::{self, IsTerminal, Write};
+use waylon::{ModelTask, Result, training::TrainingEvent};
+
+/// Keep terminal updates off pipelines. JSON output is one complete record
+/// per line and never depends on the terminal refresh interval.
+pub(super) struct Output {
+    json: bool,
+    quiet: bool,
+    terminal: bool,
+    device: DeviceSelection,
+    metric: &'static str,
+    last_refresh: f64,
+}
+
+fn duration(seconds: f64) -> String {
+    if seconds < 60. {
+        return format!("{seconds:.1}s");
+    }
+    let s = seconds.round() as u64;
+    if s < 3600 {
+        format!("{}m {:02}s", s / 60, s % 60)
+    } else {
+        format!("{}h {:02}m", s / 3600, s / 60 % 60)
+    }
+}
+
+impl Output {
+    pub fn new(json: bool, quiet: bool, device: DeviceSelection) -> Self {
+        Self {
+            json,
+            quiet,
+            device,
+            terminal: io::stderr().is_terminal(),
+            metric: "",
+            last_refresh: 0.,
+        }
+    }
+
+    fn clear(&mut self) {
+        if self.last_refresh > 0. {
+            eprint!("\r{:78}\r", "");
+            self.last_refresh = 0.;
+        }
+    }
+
+    pub fn update(&mut self, event: TrainingEvent<'_>) -> Result<()> {
+        use TrainingEvent::*;
+        if self.json {
+            if !matches!(event, Step { .. }) {
+                let mut out = io::stdout().lock();
+                serde_json::to_writer(&mut out, &event)?;
+                writeln!(out)?;
+            }
+            return Ok(());
+        }
+        if self.quiet {
+            if let Finish {
+                run_dir,
+                best_model,
+                ..
+            } = event
+            {
+                println!("{}", best_model.unwrap_or(run_dir).display());
+            }
+            return Ok(());
+        }
+        match event {
+            Notice { message } => eprintln!("{message}"),
+            Start {
+                architecture,
+                task,
+                windows,
+                batch_size,
+                parameters,
+                ..
+            } => {
+                self.metric = match task {
+                    ModelTask::Classify => "top1",
+                    ModelTask::Detect => "mAP50-95",
+                    ModelTask::Tag => "mAP",
+                    ModelTask::Embeddings => "retrieval top1",
+                };
+                let device = match self.device {
+                    DeviceSelection::Cpu => "CPU",
+                    DeviceSelection::Gpu => "WGPU",
+                };
+                eprintln!(
+                    "{architecture}  {task}  {device}  {parameters} parameters  {windows} windows  batch {batch_size}"
+                );
+            }
+            Step {
+                epoch,
+                epochs,
+                seen,
+                windows,
+                loss,
+                elapsed_seconds,
+                ..
+            } if self.terminal && elapsed_seconds - self.last_refresh >= 0.35 => {
+                let rate = seen as f64 / elapsed_seconds;
+                let eta = duration((windows - seen) as f64 / rate);
+                let status = if seen == windows {
+                    "finishing epoch".to_owned()
+                } else {
+                    format!("ETA {eta}")
+                };
+                let line = format!(
+                    "Epoch {epoch}/{epochs}  {seen}/{windows}  loss {loss:.4}  {rate:.0} win/s  {status}"
+                );
+                eprint!("\r{line:<78}");
+                self.last_refresh = elapsed_seconds;
+            }
+            Epoch {
+                stats,
+                epochs,
+                best_epoch,
+                metrics,
+                windows_per_second,
+                elapsed_seconds,
+            } => {
+                self.clear();
+                let score = metrics
+                    .map(|m| format!("  {} {:.4}", self.metric, m.fitness()))
+                    .unwrap_or_default();
+                let best = if stats.epoch == best_epoch {
+                    "  best"
+                } else {
+                    ""
+                };
+                eprintln!(
+                    "Epoch {:>3}/{epochs}  loss {:.5}{score}  {windows_per_second:.0} win/s  {}{best}",
+                    stats.epoch,
+                    stats.loss,
+                    duration(elapsed_seconds),
+                );
+            }
+            DryRun { loss } => {
+                eprintln!("Dry run passed. Loss {loss:.6}. No training files written.")
+            }
+            Finish {
+                run_dir,
+                best_model,
+                best_epoch,
+                early_stopped,
+                elapsed_seconds,
+                ..
+            } => {
+                let status = if early_stopped {
+                    "Stopped early"
+                } else {
+                    "Finished"
+                };
+                eprintln!(
+                    "{status} in {}  best epoch {best_epoch}",
+                    duration(elapsed_seconds)
+                );
+                if let Some(model) = best_model {
+                    println!("Best model  {}", model.display());
+                } else {
+                    println!("Results saved to {}", run_dir.display());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Output {
+    fn drop(&mut self) {
+        self.clear();
+    }
+}

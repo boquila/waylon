@@ -1,8 +1,8 @@
 //! High-level train, resume, validation and checkpoint export entry points.
 
 pub use super::{
-    BackboneTuning, RuntimeOverrides, TrainOptions, TrainingInitialization, TrainingRequest,
-    ValidationSummary,
+    BackboneTuning, RuntimeOverrides, TrainOptions, TrainingEvent, TrainingInitialization,
+    TrainingRequest, ValidationSummary,
 };
 use super::{
     checkpoint::{self, Epoch, State},
@@ -162,7 +162,12 @@ fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Ru
     })
 }
 
-fn initialize(request: &TrainingRequest, device: &Device, benchmark: bool) -> Result<Run> {
+fn initialize(
+    request: &TrainingRequest,
+    device: &Device,
+    benchmark: bool,
+    notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
+) -> Result<Run> {
     if let TrainingInitialization::Resume(path) = &request.initialization {
         return restore(path, request, device);
     }
@@ -187,7 +192,9 @@ fn initialize(request: &TrainingRequest, device: &Device, benchmark: bool) -> Re
     };
     options.validate(task)?;
     if options.validation_enabled && dataset.val.is_empty() {
-        eprintln!("No validation split. Selecting checkpoints by training loss.");
+        notify(TrainingEvent::Notice {
+            message: "No validation split. Selecting checkpoints by training loss.",
+        })?;
         options.validation_enabled = false;
     }
     let names = if task == ModelTask::Embeddings {
@@ -219,9 +226,9 @@ fn initialize(request: &TrainingRequest, device: &Device, benchmark: bool) -> Re
         TrainingInitialization::Pretrained(path) => {
             let (old, net) = artifact::load(path, device)?;
             if dataset.audio.as_ref().is_some_and(|cfg| cfg != &old.audio) {
-                eprintln!(
-                    "Using the pretrained model's audio configuration in place of the dataset settings."
-                );
+                notify(TrainingEvent::Notice {
+                    message: "Using the pretrained model's audio configuration in place of the dataset settings.",
+                })?;
             }
             let mut spec = ModelSpec::new(old.architecture, task, names);
             spec.audio = old.audio.clone();
@@ -261,6 +268,10 @@ fn initialize(request: &TrainingRequest, device: &Device, benchmark: bool) -> Re
     // full byte scans used to verify a resumable run or replay a report.
     let state = State {
         source_classes: dataset.train.len(),
+        pretrained: match &request.initialization {
+            TrainingInitialization::Pretrained(path) => Some(fs::canonicalize(path)?),
+            _ => None,
+        },
         spec,
         dataset_fingerprint: if benchmark {
             String::new()
@@ -306,7 +317,29 @@ pub fn train(request: TrainingRequest) -> Result<PathBuf> {
 
 /// Train on a selected Burn inference device. Autodiff is enabled internally.
 pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathBuf> {
-    train_inner(request, device, None).map(|(root, _)| root)
+    train_with(request, device, |_| Ok(()))
+}
+
+/// Train with a synchronous event callback. Returning an error stops training.
+/// Completed checkpoints can still be resumed.
+///
+/// ```no_run
+/// # use waylon::{Device, Result, training::*};
+/// # fn run(request: TrainingRequest) -> Result<()> {
+/// let run = train_with(request, Device::flex(), |event| {
+///     if let TrainingEvent::Epoch { stats, .. } = event {
+///         println!("epoch {}  loss {:.4}", stats.epoch, stats.loss);
+///     }
+///     Ok(())
+/// })?;
+/// # Ok(()) }
+/// ```
+pub fn train_with(
+    request: TrainingRequest,
+    device: Device,
+    mut notify: impl FnMut(TrainingEvent<'_>) -> Result<()>,
+) -> Result<PathBuf> {
+    train_inner(request, device, None, &mut notify).map(|(root, _)| root)
 }
 
 /// Measurements from native training, excluding setup, validation and disk reports.
@@ -352,7 +385,7 @@ pub fn benchmark_training(
             && !matches!(request.initialization, TrainingInitialization::Resume(_)),
         "benchmark requires a fresh run and a positive step count"
     );
-    train_inner(request, device, Some(steps))?
+    train_inner(request, device, Some(steps), &mut |_| Ok(()))?
         .1
         .context("missing training measurements")
 }
@@ -361,11 +394,13 @@ fn train_inner(
     request: TrainingRequest,
     device: Device,
     step_limit: Option<usize>,
+    notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
 ) -> Result<(PathBuf, Option<TrainingBenchmark>)> {
     ensure!(
         !device.is_autodiff(),
         "pass an inference device to train_on_device"
     );
+    let started = Instant::now();
     let ad = device.clone().autodiff();
     let Run {
         mut state,
@@ -374,7 +409,7 @@ fn train_inner(
         mut ema,
         mut optimizer,
         root,
-    } = initialize(&request, &ad, step_limit.is_some())?;
+    } = initialize(&request, &ad, step_limit.is_some(), notify)?;
     let options = &state.options;
     let teacher = options
         .teacher
@@ -400,21 +435,25 @@ fn train_inner(
             losses: Vec::new(),
         }
     });
-    eprintln!(
-        "{}  {}  {} windows  batch {}  {} parameters",
-        state.spec.architecture,
-        task,
-        loader.len(),
-        options.batch_size,
-        model.num_params()
-    );
+    if benchmark.is_none() {
+        notify(TrainingEvent::Start {
+            architecture: state.spec.architecture,
+            task,
+            windows: loader.len(),
+            batch_size: options.batch_size,
+            parameters: model.num_params(),
+            completed: state.history.len(),
+            epochs: options.epochs,
+            run_dir: &root,
+        })?;
+    }
     if !request.dry_run && benchmark.is_none() {
         report::begin(&root, &state)?;
         if state.best_epoch > 0 && !root.join("checkpoints/best").exists() {
             if state.best_epoch != state.history.len() {
-                eprintln!(
-                    "Previous best checkpoint missing. Using the restored epoch as the new baseline."
-                );
+                notify(TrainingEvent::Notice {
+                    message: "Previous best checkpoint missing. Using the restored epoch as the new baseline.",
+                })?;
                 state.best_epoch = state.history.len();
             }
             checkpoint::save(
@@ -440,7 +479,7 @@ fn train_inner(
         device.sync()?;
     }
     for epoch in state.history.len() + 1..=options.epochs {
-        let timer = step_limit.map(|_| Instant::now());
+        let timer = Instant::now();
         let first_step = steps;
         let mut order = loader.order(epoch);
         if let Some(limit) = step_limit {
@@ -479,7 +518,7 @@ fn train_inner(
                         "training objective produced no gradients"
                     );
                     if request.dry_run {
-                        eprintln!("Dry run passed. Loss {value:.6}. No training files written.");
+                        notify(TrainingEvent::DryRun { loss: value })?;
                         return Ok(model);
                     }
                     accum.accumulate(&model, gradients);
@@ -492,6 +531,17 @@ fn train_inner(
                 if let Some(ema) = &mut ema {
                     ema.update(&model, steps)?;
                 }
+                if benchmark.is_none() {
+                    notify(TrainingEvent::Step {
+                        epoch,
+                        epochs: options.epochs,
+                        optimizer_steps: steps,
+                        seen,
+                        windows: order.len(),
+                        loss: loss_sum / seen as f64,
+                        elapsed_seconds: timer.elapsed().as_secs_f64(),
+                    })?;
+                }
             }
             Ok(model)
         })?;
@@ -499,7 +549,7 @@ fn train_inner(
             return Ok((root, None));
         }
         let mean = loss_sum / seen as f64;
-        if let (Some(stats), Some(timer)) = (&mut benchmark, timer) {
+        if let Some(stats) = &mut benchmark {
             device.sync()?;
             stats.epoch_ms.push(timer.elapsed().as_secs_f64() * 1000.);
             stats.losses.push(mean);
@@ -508,6 +558,7 @@ fn train_inner(
             stats.optimizer_steps_per_epoch = steps - first_step;
             continue;
         }
+        let training_seconds = timer.elapsed().as_secs_f64();
         let snapshot = ema::snapshot(&model, ema.as_ref());
         let metrics = if options.validation_enabled {
             let predictor = Predictor::from_parts(
@@ -551,14 +602,6 @@ fn train_inner(
         let stop = options.patience > 0 && epoch - state.best_epoch >= options.patience;
         let end = epoch == options.epochs || stop;
         let save = improved || end || epoch % options.checkpoint_interval == 0;
-        let detail = metrics
-            .as_ref()
-            .map(ToString::to_string)
-            .unwrap_or_default();
-        eprintln!(
-            "Epoch {epoch:>3}/{}  loss {mean:.5}  {detail}",
-            options.epochs
-        );
         report::epoch(&root, &state, metrics.as_ref())?;
         if save {
             let checkpoints = root.join("checkpoints");
@@ -588,9 +631,29 @@ fn train_inner(
                 }
             }
         }
+        notify(TrainingEvent::Epoch {
+            stats: &state.history[epoch - 1],
+            epochs: options.epochs,
+            best_epoch: state.best_epoch,
+            metrics: metrics.as_ref(),
+            windows_per_second: seen as f64 / training_seconds.max(1e-9),
+            elapsed_seconds: timer.elapsed().as_secs_f64(),
+        })?;
         if stop {
             break;
         }
+    }
+    if benchmark.is_none() {
+        let best_model = root.join("exports/best.bpk");
+        notify(TrainingEvent::Finish {
+            run_dir: &root,
+            epochs: state.history.len(),
+            best_epoch: state.best_epoch,
+            best_fitness: state.history[state.best_epoch - 1].fitness,
+            best_model: options.export_artifacts.then_some(best_model.as_path()),
+            early_stopped: state.history.len() < options.epochs,
+            elapsed_seconds: started.elapsed().as_secs_f64(),
+        })?;
     }
     Ok((root, benchmark))
 }

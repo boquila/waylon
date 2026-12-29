@@ -133,7 +133,7 @@ fn search(
     Ok(selected)
 }
 
-pub fn select(request: &TrainingRequest, device: DeviceSelection) -> Result<usize> {
+pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool) -> Result<usize> {
     let data = request.data.clone().context("missing dataset")?;
     let dataset = Dataset::load(&data)?;
     let task = if request.options.pretrain {
@@ -176,10 +176,16 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection) -> Result<usiz
     };
     let selected = search(views, cap, |batch| {
         probe.options.batch_size = batch;
-        eprintln!("AutoBatch probing {batch} windows");
+        if verbose {
+            eprintln!("AutoBatch probing {batch} windows");
+        }
         measure(&probe)
     })?;
-    eprintln!("AutoBatch selected {selected} windows after reserving 20% headroom where possible");
+    if verbose {
+        eprintln!(
+            "AutoBatch selected {selected} windows after reserving 20% headroom where possible"
+        );
+    }
     Ok(selected)
 }
 

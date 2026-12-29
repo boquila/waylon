@@ -1,0 +1,155 @@
+#![cfg(feature = "training")]
+
+mod common;
+
+use common::Project;
+use serde_json::Value;
+use std::{fs, path::Path};
+use waylon::{
+    Device, ModelId, Result,
+    training::{self, TrainingEvent, TrainingInitialization, TrainingRequest},
+};
+
+fn records(output: &str) -> Vec<Value> {
+    output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn config_replay_and_machine_output_are_reproducible() -> Result<()> {
+    let p = Project::demo("classify");
+    let config = p.path().join("settings/experiment.yaml");
+    fs::create_dir(config.parent().unwrap())?;
+    fs::write(
+        &config,
+        "architecture: tiny-cnn\ndata: ../demo\ntraining:\n  epochs: 99\n  seed: 11\n  augment:\n    speed: 0.1\n",
+    )?;
+    let events = records(&p.run(&[
+        "train",
+        "--config",
+        "settings/experiment.yaml",
+        "--epochs",
+        "2",
+        "--batch",
+        "6",
+        "--json",
+    ]));
+    let names = events
+        .iter()
+        .map(|event| event["event"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(names, ["start", "epoch", "epoch", "finish"]);
+    assert_eq!(events[0]["batch_size"], 6);
+    assert_eq!(events[0]["epochs"], 2);
+    assert_eq!(events[1]["epoch"], 1);
+    assert_eq!(events[1]["optimizer_steps"], 4);
+    assert!(events[1]["windows_per_second"].as_f64().unwrap() > 0.);
+    assert!(events[2]["metrics"]["top1"].is_number());
+    assert_eq!(events[3]["early_stopped"], false);
+    assert!(
+        p.path()
+            .join(events[3]["best_model"].as_str().unwrap())
+            .is_file()
+    );
+
+    let saved = p.path().join("runs/train/args.yaml");
+    let options = TrainingRequest::from_config(saved)?.options;
+    assert_eq!(options.seed, 11);
+    assert_eq!(options.augment.speed, 0.1);
+    let output = p.invoke(&["train", "--config", "runs/train/args.yaml", "--quiet"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    assert_eq!(
+        Path::new(String::from_utf8_lossy(&output.stdout).trim()),
+        Path::new("runs/train2/exports/best.bpk")
+    );
+    let results = |dir: &str| fs::read(p.path().join("runs").join(dir).join("results.csv"));
+    assert_eq!(results("train")?, results("train2")?);
+
+    let resumed = records(&p.run(&[
+        "train",
+        "--resume",
+        "runs/train/checkpoints/last",
+        "--epochs",
+        "3",
+        "--json",
+    ]));
+    assert_eq!(resumed[0]["completed"], 2);
+    assert_eq!(resumed[1]["epoch"], 3);
+    assert_eq!(resumed[2]["epochs"], 3);
+    Ok(())
+}
+
+#[test]
+fn dry_run_reports_loss_and_invalid_config_never_starts_training() -> Result<()> {
+    let p = Project::demo("tag");
+    let output = p.run(&[
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--dry-run",
+        "--json",
+    ]);
+    let events = records(&output);
+    assert_eq!(events.last().unwrap()["event"], "dry_run");
+    assert!(events.last().unwrap()["loss"].as_f64().unwrap().is_finite());
+    for (fields, message) in [
+        (
+            "architecture: tiny-cnn\ntraining:\n  batches: 8",
+            "unknown field",
+        ),
+        ("model: bad.bpk\narchitecture: tiny-cnn", "exactly one"),
+        ("task: detect", "unknown field"),
+    ] {
+        fs::write(p.path().join("bad.yaml"), format!("data: demo\n{fields}\n"))?;
+        let output = p.invoke(&["train", "--config", "bad.yaml"]);
+        assert!(!output.status.success());
+        let error = String::from_utf8_lossy(&output.stderr);
+        assert!(error.contains(message), "{error}");
+    }
+    assert!(!p.path().join("runs").exists());
+    Ok(())
+}
+
+#[test]
+fn callback_can_stop_after_a_durable_checkpoint_and_resume() -> Result<()> {
+    let p = Project::demo("classify");
+    let mut request = TrainingRequest::new(
+        TrainingInitialization::Scratch(ModelId::DsCnn),
+        p.path().join("demo"),
+    );
+    request.run_root = p.path().join("jobs");
+    request.options.epochs = 2;
+    request.options.accumulation = 2;
+    let checkpoint = request.run_root.join("train/checkpoints/last");
+    let mut steps = vec![];
+    let result = training::train_with(request, Device::flex(), |event| {
+        match event {
+            TrainingEvent::Step { seen, .. } => steps.push(seen),
+            TrainingEvent::Epoch { .. } => {
+                assert!(checkpoint.join("manifest.json").exists());
+                anyhow::bail!("stop after one epoch");
+            }
+            _ => {}
+        }
+        Ok(())
+    });
+    assert_eq!(result.unwrap_err().to_string(), "stop after one epoch");
+    assert_eq!(steps, [16, 24]);
+    let root = training::train(TrainingRequest::resume(checkpoint))?;
+    assert_eq!(
+        fs::read_to_string(root.join("results.csv"))?
+            .lines()
+            .count(),
+        3
+    );
+    Ok(())
+}

@@ -19,7 +19,16 @@ fn replace(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Resu
 }
 
 pub(super) fn begin(root: &Path, state: &State) -> Result<()> {
-    let config = serde_json::json!({"model":state.spec,"data":state.data,"training":state.options});
+    let mut config = serde_json::json!({
+        "data": state.data,
+        "training": state.options,
+        "spec": state.spec,
+    });
+    if let Some(path) = &state.pretrained {
+        config["model"] = serde_json::to_value(path)?;
+    } else {
+        config["architecture"] = serde_json::to_value(state.spec.architecture)?;
+    }
     replace(&root.join("args.yaml"), |file| {
         serde_yaml::to_writer(file, &config)?;
         Ok(())

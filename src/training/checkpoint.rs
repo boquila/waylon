@@ -30,6 +30,9 @@ pub struct Epoch {
 pub(super) struct State {
     pub spec: ModelSpec,
     pub data: PathBuf,
+    /// Original initialization for replay. Resume uses the checkpoint's own weights.
+    #[serde(default)]
+    pub pretrained: Option<PathBuf>,
     pub dataset_fingerprint: String,
     #[serde(default)]
     pub source_classes: usize,

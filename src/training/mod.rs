@@ -4,10 +4,12 @@
 //! artifacts can initialize a new training run with a different class table.
 
 mod checkpoint;
+mod config;
 mod data;
 pub mod distill;
 mod ema;
 mod evaluate;
+mod events;
 mod loss;
 pub(crate) mod pretraining;
 mod report;
@@ -16,7 +18,8 @@ mod transfer;
 pub use checkpoint::Epoch;
 pub use distill::{DistillOptions, Method as DistillMethod, distill};
 pub use evaluate::{ValidationSummary, evaluate};
-pub use runtime::{export, train, train_on_device, validate, validate_with_options};
+pub use events::TrainingEvent;
+pub use runtime::{export, train, train_on_device, train_with, validate, validate_with_options};
 pub(crate) use transfer::linear as transfer_linear;
 
 use crate::{ModelId, ModelTask, Result, augmentation::AugmentConfig};
