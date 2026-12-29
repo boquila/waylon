@@ -372,7 +372,7 @@ impl RawSplit {
             if path.is_dir() {
                 ensure!(
                     task != ModelTask::Detect,
-                    "detection needs a CSV with time-frequency annotations"
+                    "detection needs a CSV or paired audio and Raven tables"
                 );
                 split.directories.push(fs::canonicalize(&path)?);
                 split.directory(&path, task, None)?;
@@ -439,6 +439,7 @@ impl RawSplit {
     }
 
     fn raven(&mut self, path: PathBuf, table: &Path) -> Result<()> {
+        // resolve() merges identical events from Raven's waveform and spectrogram views.
         let mut empty = true;
         crate::tables::read_raven(table, |label, [start, end, low, high]| {
             empty = false;
