@@ -26,7 +26,15 @@ waylon train --architecture tiny-cnn --data events/data.yaml --epochs 60 --learn
 waylon predict --model runs/detector/exports/best.bpk --source events/val/002.wav --plot detection.svg
 ```
 
-Training and inference run natively on CPU. Add `--features gpu` at install time and `--device gpu` at runtime for WGPU.
+## Backends
+
+| Training and inference | Add to `cargo install` | Select at runtime |
+| --- | --- | --- |
+| CPU (default) | — | `--device cpu` |
+| WGPU | `--features gpu` | `--device gpu` |
+| CUDA + WGPU | `--features cuda` | `--device cuda` or `--device gpu` |
+
+CUDA needs the NVIDIA toolkit on Linux or Windows. `--device auto` tries hardware WGPU, then CPU.
 
 ## Rust API
 

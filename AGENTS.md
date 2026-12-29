@@ -5,7 +5,7 @@
 Keep the README and docs extremely short and simple. Use the fewest words possible.
 
 - Lead with a working command or example. Add only what the reader needs to run it.
-- Keep the README to the logo, example image, quickstart, short Rust example and model table.
+- Keep the README to the logo, example image, quickstart, backend table, short Rust example and model table.
   Link to the docs once.
 - Keep each guide short enough to skim. Delete repetition. Leave flag lists in `--help`,
   API details in rustdoc and implementation notes beside the code.

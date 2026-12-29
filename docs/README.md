@@ -38,9 +38,10 @@ Use `Model::pretrained(ModelId::MobileNetV1)?` or `Model::new("best.bpk")?`. Pas
 
 ## GPU
 
-Install with `--features gpu` for `--device gpu` (WGPU). For NVIDIA on Linux or Windows, use `--features cuda`, the CUDA toolkit and `--device cuda`. The first run compiles kernels.
+The first run compiles kernels. Check the installed [backends](../README.md#backends).
 
 ```console
+waylon check-gpu
 waylon check-gpu --device cuda
 ```
 
@@ -66,4 +67,4 @@ waylon bench train --architecture tiny-cnn,ds-cnn --steps 2
 
 Compare windows per second on identical hardware. The check fails if throughput drops more than 5%.
 
-On Vulkan, try `--graph` for repeated batches. Add `--fp16` for AST Base or large EfficientNet heads.
+On Vulkan or CUDA, try `--graph` for repeated batches. Add `--fp16` for AST Base or large EfficientNet heads.
