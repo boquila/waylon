@@ -82,7 +82,13 @@ pub fn split(
     };
     if !options.dry_run {
         transform::write_output(output, |stage| {
-            transform::write_dataset(stage, &index, report.task, options.copy, 0.0)
+            transform::write_dataset(
+                stage,
+                &index,
+                report.task,
+                options.copy,
+                transform::Clips::Whole,
+            )
         })?;
     }
     Ok(report)

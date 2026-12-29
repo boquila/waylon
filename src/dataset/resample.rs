@@ -78,7 +78,13 @@ pub fn resample(
                 report.process(record, frontend, Some(&stage.join(&file)))?;
                 Ok(file)
             };
-            transform::write_mapped(stage, &index, data.task, 0.0, Some(write))
+            transform::write_mapped(
+                stage,
+                &index,
+                data.task,
+                transform::Clips::Whole,
+                Some(write),
+            )
         })?;
     }
     Ok(report)

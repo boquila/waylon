@@ -11,6 +11,7 @@ use waylon::{ModelTask, Result, dataset};
   waylon data inspect --path sounds/data.yaml --verify-audio --check
   waylon data split --path clips --val 0.2 --test 0.1 --out-dir splits
   waylon data convert --path events/data.yaml --to classify --out-dir clips
+  waylon data convert --path events/data.yaml --to tag --window-size 3 --out-dir tags
   waylon data resample --path clips/data.yaml --sample-rate 32000 --out-dir resampled")]
 pub struct DataArgs {
     /// Print machine-readable results.
@@ -117,7 +118,10 @@ enum DataCommand {
         /// Seconds of context to add on both sides of classification clips.
         #[arg(long, default_value_t = 0.0)]
         padding: f32,
-        /// Compute output counts without decoding or writing recordings.
+        /// Split detections into non-overlapping tag clips of this many seconds.
+        #[arg(long, value_name = "SECONDS")]
+        window_size: Option<f32>,
+        /// Preview counts without writing files. Windowed tags decode each recording.
         #[arg(long)]
         dry_run: bool,
     },
@@ -263,9 +267,15 @@ pub fn run(args: DataArgs) -> Result<()> {
             to,
             out_dir,
             padding,
+            window_size,
             dry_run,
         } => {
-            let report = dataset::convert(path(source)?, to, out_dir, padding, dry_run)?;
+            let options = dataset::ConvertOptions {
+                padding,
+                window_size,
+                dry_run,
+            };
+            let report = dataset::convert_with_options(path(source)?, to, out_dir, options)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

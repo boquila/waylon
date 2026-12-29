@@ -54,8 +54,8 @@ For `task: tag`, keep `path,label,group`. Repeat paths for multiple tags.
 ```console
 waylon data split --path raw --val 0.2 --test 0.1 --seed 42 --out-dir splits
 waylon data convert --path events --to classify --padding 0.02 --out-dir clips
-waylon data convert --path events --to tag --out-dir tags
+waylon data convert --path events --to tag --window-size 3 --out-dir tags
 waylon data resample --path events --sample-rate 32000 --out-dir mono
 ```
 
-`classify` crops events. `tag` keeps whole recordings. Preview with `--dry-run`.
+`classify` crops events. `tag` labels each three-second clip by overlap. Omit `--window-size` for whole recordings. Preview with `--dry-run`.

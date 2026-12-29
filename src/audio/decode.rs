@@ -17,7 +17,7 @@ use symphonia::core::{
 use super::{AudioSource, Result};
 
 impl AudioSource<'_> {
-    pub(super) fn decode_chunks(
+    pub(crate) fn decode_chunks(
         self,
         mut emit: impl FnMut(&[f32], u32) -> Result<()>,
     ) -> Result<()> {

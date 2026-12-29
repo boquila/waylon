@@ -14,7 +14,7 @@ pub use demo::demo;
 pub use inspect::{ClassCount, DatasetReport, Issue, SplitReport, default_workers, inspect};
 pub use resample::{ResampleReport, resample};
 pub use split::{PartitionReport, SplitOptions, split};
-pub use transform::{TransformReport, convert};
+pub use transform::{ConvertOptions, TransformReport, convert, convert_with_options};
 
 use crate::{
     ModelTask, Result,

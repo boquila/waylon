@@ -1,12 +1,29 @@
 use super::{Dataset, Recording, manifest};
-use crate::{ModelTask, Result, audio::Audio};
+use crate::{
+    ModelTask, Result,
+    audio::{Audio, AudioSource, MAX_WAV_SAMPLES},
+    features::AudioConfig,
+};
 use anyhow::{Context, bail, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{BufWriter, Write},
     path::{Path, PathBuf},
 };
+
+/// Options for [`convert_with_options`]. By default tags span whole recordings.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ConvertOptions {
+    /// Seconds on each side of a classification event.
+    pub padding: f32,
+    /// Non-overlapping clip duration in seconds for detection to tagging.
+    pub window_size: Option<f32>,
+    /// Count outputs without writing files.
+    pub dry_run: bool,
+}
 
 /// Record counts and destination of a dataset conversion.
 #[derive(Debug, Serialize)]
@@ -33,6 +50,31 @@ pub fn convert(
     padding: f32,
     dry_run: bool,
 ) -> Result<TransformReport> {
+    convert_with_options(
+        path,
+        to,
+        out_dir,
+        ConvertOptions {
+            padding,
+            dry_run,
+            ..Default::default()
+        },
+    )
+}
+
+/// Like [`convert`], optionally splitting detections into native-rate tag clips.
+/// A tag requires positive time overlap. Keep negatives and the unpadded tail.
+pub fn convert_with_options(
+    path: impl AsRef<Path>,
+    to: ModelTask,
+    out_dir: impl AsRef<Path>,
+    options: ConvertOptions,
+) -> Result<TransformReport> {
+    let ConvertOptions {
+        padding,
+        window_size,
+        dry_run,
+    } = options;
     let index = manifest::load(path.as_ref())?.disjoint()?;
     let dataset = &index.dataset;
     let out_dir = out_dir.as_ref();
@@ -44,6 +86,16 @@ pub fn convert(
         padding == 0.0 || to == ModelTask::Classify,
         "--padding only applies to event crops"
     );
+    if let Some(seconds) = window_size {
+        ensure!(
+            dataset.task == ModelTask::Detect && to == ModelTask::Tag,
+            "--window-size only applies to detect to tag conversion"
+        );
+        ensure!(
+            seconds.is_finite() && seconds > 0.0,
+            "--window-size must be positive and finite"
+        );
+    }
     match (dataset.task, to) {
         (ModelTask::Detect, ModelTask::Classify | ModelTask::Tag)
         | (ModelTask::Classify, ModelTask::Tag)
@@ -63,12 +115,25 @@ pub fn convert(
         dry_run,
     };
     for (name, split) in dataset.splits() {
+        report.input_recordings += split.len();
+        if let Some(seconds) = window_size {
+            if dry_run {
+                for record in split {
+                    report.tag_windows(
+                        record,
+                        dataset.audio.as_ref(),
+                        seconds,
+                        |_, _, _| Ok(()),
+                    )?;
+                }
+            }
+            continue;
+        }
         let count = output_count(split, to);
         ensure!(
             name != "train" || count > 0,
             "conversion would leave the training split empty"
         );
-        report.input_recordings += split.len();
         report.output_recordings += count;
         if to == ModelTask::Classify {
             report.output_labels += count;
@@ -79,10 +144,93 @@ pub fn convert(
     }
     if !dry_run {
         write_output(out_dir, |stage| {
-            write_dataset(stage, &index, to, true, padding)
+            let clips = match window_size {
+                Some(seconds) => Clips::Tags {
+                    seconds,
+                    report: &mut report,
+                },
+                None if to == ModelTask::Classify => Clips::Events(padding),
+                None => Clips::Whole,
+            };
+            write_dataset(stage, &index, to, true, clips)
         })?;
     }
     Ok(report)
+}
+
+pub(super) enum Clips<'a> {
+    Whole,
+    Events(f32),
+    Tags {
+        seconds: f32,
+        report: &'a mut TransformReport,
+    },
+}
+
+impl TransformReport {
+    fn tag_windows(
+        &mut self,
+        record: &Recording,
+        frontend: Option<&AudioConfig>,
+        seconds: f32,
+        mut visit: impl FnMut(&Audio, [usize; 2], &BTreeMap<usize, f32>) -> Result<()>,
+    ) -> Result<()> {
+        let mut start = 0usize;
+        let mut events = record.events.iter().peekable();
+        let mut active = BTreeMap::<usize, f32>::new();
+        let mut emit = |clip: &Audio| -> Result<()> {
+            let end = start
+                .checked_add(clip.samples.len())
+                .context("audio is too long")?;
+            let time = |i: usize| (i as f64 / f64::from(clip.sample_rate)) as f32;
+            // Events are sorted by onset. Keep the latest end per active class
+            // so overlapping occurrences produce a single tag per clip.
+            active.retain(|_, until| *until > time(start));
+            while let Some(event) = events.next_if(|e| e.start_time < time(end)) {
+                let until = active.entry(event.class_id).or_default();
+                *until = until.max(event.end_time);
+            }
+            visit(clip, [start, end], &active)?;
+            self.output_recordings += 1;
+            self.output_labels += active.len();
+            start = end;
+            Ok(())
+        };
+        let mut clip = Audio {
+            samples: Vec::new(),
+            sample_rate: 0,
+        };
+        let mut width = 0;
+        AudioSource::from(&record.path).decode_chunks(|mut samples, rate| {
+            if width == 0 {
+                clip.sample_rate = rate;
+                width = (f64::from(seconds) * f64::from(rate)).round() as usize;
+                ensure!(
+                    width > 0,
+                    "--window-size must span at least one sample at {rate} Hz"
+                );
+                ensure!(
+                    width <= MAX_WAV_SAMPLES && rate <= u32::MAX / 4,
+                    "clip exceeds WAV size limit"
+                );
+            }
+            while !samples.is_empty() {
+                let count = samples.len().min(width - clip.samples.len());
+                clip.samples.try_reserve(count)?;
+                clip.samples.extend_from_slice(&samples[..count]);
+                samples = &samples[count..];
+                if clip.samples.len() == width {
+                    emit(&clip)?;
+                    clip.samples.clear();
+                }
+            }
+            Ok(())
+        })?;
+        if !clip.samples.is_empty() {
+            emit(&clip)?;
+        }
+        record.check_bounds(start, clip.sample_rate, frontend)
+    }
 }
 
 fn output_count(records: &[Recording], to: ModelTask) -> usize {
@@ -157,9 +305,9 @@ pub(super) fn write_dataset(
     index: &manifest::Index,
     to: ModelTask,
     copy: bool,
-    padding: f32,
+    clips: Clips<'_>,
 ) -> Result<()> {
-    write_mapped(stage, index, to, padding, copy.then_some(copy_audio))
+    write_mapped(stage, index, to, clips, copy.then_some(copy_audio))
 }
 
 fn copy_audio(record: &Recording, stage: &Path, id: &str) -> Result<String> {
@@ -178,12 +326,17 @@ pub(super) fn write_mapped(
     stage: &Path,
     index: &manifest::Index,
     to: ModelTask,
-    padding: f32,
+    mut clips: Clips<'_>,
     mut write_audio: Option<impl FnMut(&Recording, &Path, &str) -> Result<String>>,
 ) -> Result<()> {
     let dataset = &index.dataset;
     let stage = &fs::canonicalize(stage)?;
-    let crop = dataset.task == ModelTask::Detect && to == ModelTask::Classify;
+    let root = fs::canonicalize(&index.root)?;
+    let crop = matches!(clips, Clips::Events(_));
+    let mut groups = BTreeSet::new();
+    if !matches!(clips, Clips::Whole) {
+        groups.extend(index.groups.values());
+    }
     let mut provenance = if write_audio.is_some() {
         Some(BufWriter::new(fs::File::create(
             stage.join("sources.jsonl"),
@@ -214,29 +367,50 @@ pub(super) fn write_mapped(
         }
         for (i, record) in records.iter().enumerate() {
             let id = format!("{split}/{i:06}");
-            let group = index
-                .groups
-                .get(&record.path)
-                .map(String::as_str)
-                .unwrap_or(if crop { &id } else { "" });
+            // Generated recording groups must not alias an explicit group in any split.
+            let mut fallback = String::new();
+            if !matches!(clips, Clips::Whole) && !index.groups.contains_key(&record.path) {
+                fallback.clone_from(&id);
+                while groups.contains(&fallback) {
+                    fallback.push('_');
+                }
+            }
+            let group = index.groups.get(&record.path).unwrap_or(&fallback).as_str();
+            // Referenced split CSVs can point outside the manifest directory.
+            let original = relative_path(&root, &record.path).unwrap_or_else(|_| {
+                record
+                    .path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            });
             let mut source = |file: &str, samples: Option<[usize; 2]>| -> Result<()> {
                 let Some(provenance) = &mut provenance else {
                     return Ok(());
                 };
-                let relative = record
-                    .path
-                    .strip_prefix(&index.root)
-                    .unwrap_or_else(|_| Path::new(record.path.file_name().unwrap_or_default()));
                 let row = serde_json::json!({
                     "file": file,
-                    "source": relative.to_string_lossy(),
+                    "source": original,
                     "samples": samples,
                 });
                 serde_json::to_writer(&mut *provenance, &row)?;
                 writeln!(provenance)?;
                 Ok(())
             };
-            if crop {
+            if let Clips::Tags { seconds, report } = &mut clips {
+                report.tag_windows(
+                    record,
+                    dataset.audio.as_ref(),
+                    *seconds,
+                    |audio, samples, labels| {
+                        let file = format!("{id}-{:010}.wav", samples[0]);
+                        audio.write_wav(stage.join(&file))?;
+                        write_tags(&mut csv, &file, group, &dataset.class_names, labels.keys())?;
+                        source(&file, Some(samples))
+                    },
+                )?;
+            } else if let Clips::Events(padding) = clips {
                 if record.events.is_empty() {
                     continue;
                 }
@@ -281,12 +455,14 @@ pub(super) fn write_mapped(
                             event.high_freq,
                         ))?;
                     }
-                } else if record.labels.is_empty() {
-                    csv.write_record([file.as_str(), group, ""])?;
                 } else {
-                    for &id in &record.labels {
-                        csv.write_record([file.as_str(), group, &dataset.class_names[id]])?;
-                    }
+                    write_tags(
+                        &mut csv,
+                        &file,
+                        group,
+                        &dataset.class_names,
+                        record.labels.iter(),
+                    )?;
                 }
                 source(&file, None)?;
             }
@@ -302,4 +478,20 @@ pub(super) fn write_mapped(
         &dataset.class_names
     };
     manifest::write(stage, to, names, dataset.audio.clone(), true)
+}
+
+fn write_tags<'a>(
+    csv: &mut csv::Writer<fs::File>,
+    file: &str,
+    group: &str,
+    names: &[String],
+    labels: impl ExactSizeIterator<Item = &'a usize>,
+) -> Result<()> {
+    if labels.len() == 0 {
+        csv.write_record([file, group, ""])?;
+    }
+    for &id in labels {
+        csv.write_record([file, group, &names[id]])?;
+    }
+    Ok(())
 }
