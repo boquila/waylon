@@ -17,6 +17,7 @@ mod denoise;
 mod dual;
 mod floor;
 mod inferno;
+mod stft;
 mod v2;
 
 pub(crate) use batch::FeatureBatch;
@@ -584,6 +585,12 @@ pub struct Frontend {
     transform: Transform,
 }
 
+// Most windows are entirely finite. A non-short-circuiting reduction lets
+// the compiler check several samples together on the common path.
+fn all_finite(values: &[f32]) -> bool {
+    values.iter().fold(true, |ok, x| ok & x.is_finite())
+}
+
 impl Frontend {
     pub fn new(config: AudioConfig) -> Result<Self> {
         config.validate()?;
@@ -639,10 +646,7 @@ impl Frontend {
             window.len() <= self.config.window_samples(),
             "audio exceeds one model window"
         );
-        ensure!(
-            window.iter().all(|v| v.is_finite()),
-            "non-finite sample in model input"
-        );
+        ensure!(all_finite(window), "non-finite sample in model input");
         self.transform_window(self.pad(window))
     }
 
@@ -650,8 +654,11 @@ impl Frontend {
         let config = &self.config;
         let samples = config.window_samples();
         let [left, right] = config.padding();
-        let mut padded = vec![0.0; left + samples + right];
-        padded[left..left + window.len()].copy_from_slice(window);
+        let total = left + samples + right;
+        let mut padded = Vec::with_capacity(total);
+        padded.resize(left, 0.);
+        padded.extend_from_slice(window);
+        padded.resize(total, 0.);
         if config.framing == Framing::Clip {
             // The first frame starts 250 samples before the clip. The source
             // grid prepends a copy of the first half-second before framing.
@@ -660,8 +667,15 @@ impl Frontend {
         padded
     }
 
-    fn transform_window(&self, mut padded: Vec<f32>) -> Result<Vec<f32>> {
+    fn transform_window(&self, padded: Vec<f32>) -> Result<Vec<f32>> {
+        let mut result = vec![0.; self.config.n_bins * self.config.frames()];
+        self.transform_window_into(padded, &mut result)?;
+        Ok(result)
+    }
+
+    fn transform_window_into(&self, mut padded: Vec<f32>, result: &mut [f32]) -> Result<()> {
         let config = &self.config;
+        debug_assert_eq!(result.len(), config.n_bins * config.frames());
         if config.framing == Framing::Reflect {
             let mut samples = config.window_samples();
             let [left, _] = config.padding();
@@ -681,20 +695,63 @@ impl Frontend {
         let fft = match &self.transform {
             Transform::Single(fft) => fft,
             Transform::LogFloor(fft) => {
-                return floor::extract(config, &self.primary, fft.as_ref(), &padded);
+                return floor::extract(config, &self.primary, fft.as_ref(), &padded, result);
             }
-            Transform::Dual(plan) => return plan.extract(&self.primary, padded),
+            Transform::Dual(plan) => return plan.extract(&self.primary, padded, result),
         };
 
         let frames = config.stft_frames();
-        let mut result = vec![0.0; frames * self.primary.filters.len()];
+        let project = |dst: &mut [f32]| {
+            self.primary
+                .project(&padded, frames, dst, |samples, width, values| {
+                    self.transform_frames(fft.as_ref(), samples, width, values)
+                })
+        };
+        // Only a change of grid needs a separate projection buffer.
+        let intermediate = || -> Result<Vec<f32>> {
+            let mut raw = vec![0.; self.primary.filters.len() * frames];
+            project(&mut raw)?;
+            Ok(raw)
+        };
+        match config.compression {
+            Compression::Pcen => {
+                project(result)?;
+                let gain = config.pcen_coefficient();
+                stft::each_band(result, frames, |band| {
+                    let mut smooth = band[0];
+                    for x in band {
+                        smooth += gain * (*x - smooth);
+                        *x = (2.0 + *x / (1e-6 + smooth).powf(0.98)).sqrt()
+                            - std::f32::consts::SQRT_2;
+                    }
+                });
+            }
+            Compression::PcenDenoise => denoise::process(config, intermediate()?, result),
+            Compression::DbImage => v2::normalize(config, intermediate()?, result),
+            Compression::Kaldi => ast::pad(config, &intermediate()?, result),
+            _ => project(result)?,
+        }
+        ensure!(all_finite(result), "non-finite spectrogram");
+        Ok(())
+    }
+
+    // Pointwise compression is independent across tiles. PCEN and clip-wide
+    // normalization above must instead see the complete, ordered signal.
+    fn transform_frames(
+        &self,
+        fft: &dyn RealToComplex<f32>,
+        samples: &[f32],
+        frames: usize,
+        result: &mut [f32],
+    ) -> Result<()> {
+        let config = &self.config;
         let mut input = fft.make_input_vec();
         let mut spectrum = fft.make_output_vec();
         let mut scratch = fft.make_scratch_vec();
         let mut energy = vec![0.0; fft.complex_len()];
         for t in 0..frames {
             let start = t * config.hop_length;
-            let block = &padded[start..start + config.n_fft];
+            let block = &samples[start..start + config.n_fft];
             if config.compression == Compression::Kaldi {
                 ast::frame(block, &self.primary.window, &mut input);
             } else {
@@ -704,6 +761,15 @@ impl Frontend {
                 }
             }
             fft.process_with_scratch(&mut input, &mut spectrum, &mut scratch)?;
+            // Denoising selects contiguous FFT bins with unit weights.
+            if config.compression == Compression::PcenDenoise {
+                let first = self.primary.filters[0].start;
+                let crop = &spectrum[first..first + self.primary.filters.len()];
+                for (f, bin) in crop.iter().enumerate() {
+                    result[f * frames + t] = bin.norm_sqr().sqrt();
+                }
+                continue;
+            }
             for (dst, bin) in energy.iter_mut().zip(&spectrum) {
                 *dst = match config.compression {
                     Compression::Decibels
@@ -721,57 +787,33 @@ impl Frontend {
                     .sum();
             }
         }
-        ensure!(
-            result.iter().all(|v| v.is_finite()),
-            "non-finite FFT energy"
-        );
+        ensure!(all_finite(result), "non-finite FFT energy");
         match config.compression {
             Compression::DualPower | Compression::LogFloor => unreachable!("separate FFT plans"),
             Compression::Log => {
-                for x in &mut result {
+                for x in result {
                     *x = 0.1 * x.max(1e-5).ln();
                 }
             }
             Compression::LogOffset => {
-                for x in &mut result {
+                for x in result {
                     *x = (*x + 0.001).ln();
                 }
             }
             Compression::Decibels => {
-                for x in &mut result {
+                for x in result {
                     *x = 10.0 * x.max(1e-10).log10();
                 }
             }
-            Compression::Pcen => {
-                let gain = config.pcen_coefficient();
-                for band in result.chunks_exact_mut(frames) {
-                    let mut smooth = band[0];
-                    for x in band {
-                        smooth += gain * (*x - smooth);
-                        *x = (2.0 + *x / (1e-6 + smooth).powf(0.98)).sqrt()
-                            - std::f32::consts::SQRT_2;
-                    }
-                }
-            }
-            Compression::PcenDenoise => {
-                result = denoise::process(config, result);
-            }
-            Compression::DbImage => {
-                result = v2::process(config, result);
-            }
-            Compression::Kaldi => {
-                result = ast::process(config, result);
-            }
+            Compression::Kaldi => ast::normalize(result),
+            Compression::DbImage => v2::decibels(result),
             Compression::FrameMel => {
-                for x in &mut result {
+                for x in result {
                     *x = (x.max(1e-7).ln() + 4.5) / 5.;
                 }
             }
+            Compression::Pcen | Compression::PcenDenoise => {}
         }
-        ensure!(
-            result.iter().all(|v| v.is_finite()),
-            "non-finite spectrogram"
-        );
-        Ok(result)
+        Ok(())
     }
 }

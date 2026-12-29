@@ -54,16 +54,18 @@ pub(super) fn frames(config: &AudioConfig) -> usize {
         .unwrap_or_default()
 }
 
-pub(super) fn process(config: &AudioConfig, mut input: Vec<f32>) -> Vec<f32> {
+pub(super) fn decibels(power: &mut [f32]) {
+    for x in power {
+        *x = 10.0 * (x.max(1e-10).ln() / std::f32::consts::LN_10);
+    }
+}
+
+pub(super) fn normalize(config: &AudioConfig, mut input: Vec<f32>, output: &mut [f32]) {
     let frames = config.stft_frames();
     debug_assert_eq!(input.len(), MEL_BANDS * frames);
 
     // The clipping threshold is per clip and includes all 128 mel bands.
-    let mut peak = f32::NEG_INFINITY;
-    for x in &mut input {
-        *x = 10.0 * (x.max(1e-10).ln() / std::f32::consts::LN_10);
-        peak = peak.max(*x);
-    }
+    let peak = input.iter().copied().fold(f32::NEG_INFINITY, f32::max);
 
     // Drop one band at the bottom and two at the top. Normalize over the
     // retained bands only. Silence must produce a finite all-zero image.
@@ -82,7 +84,7 @@ pub(super) fn process(config: &AudioConfig, mut input: Vec<f32>) -> Vec<f32> {
 
     // Keep frequency ascending. The encoder converts this single-channel
     // input to its internal descending, three-channel layout.
-    denoise::resize(retained, frames, config.n_bins, config.frames())
+    denoise::resize_into(retained, frames, config.n_bins, output);
 }
 
 #[cfg(test)]
@@ -100,7 +102,9 @@ mod tests {
         power[(MEL_BANDS - 2) * width..].fill(1e-9);
         // The discarded first band sets the floor at -50 dB. The retained
         // maximum is 0 dB. Interior bands at -30 dB therefore map to 0.6.
-        let image = process(&config, power);
+        decibels(&mut power);
+        let mut image = vec![0.; config.n_bins * config.frames()];
+        normalize(&config, power, &mut image);
         assert_eq!(image[0], 1.);
         assert!((image[image.len() / 2] - 0.6).abs() < 1e-6);
         assert_eq!(image[image.len() - 1], 0.);

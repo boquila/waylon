@@ -2,10 +2,10 @@
 
 use super::AudioConfig;
 
-pub(super) fn process(config: &AudioConfig, mut input: Vec<f32>) -> Vec<f32> {
+pub(super) fn process(config: &AudioConfig, mut input: Vec<f32>, output: &mut [f32]) {
     let frames = config.stft_frames();
     let gain = config.pcen_coefficient();
-    for band in input.chunks_exact_mut(frames) {
+    super::stft::each_band(&mut input, frames, |band| {
         // The reference frontend expects a 32-bit full-scale magnitude and
         // a zero initial state, so even the first frame receives gain control.
         let mut smooth = 0.0;
@@ -19,31 +19,35 @@ pub(super) fn process(config: &AudioConfig, mut input: Vec<f32>) -> Vec<f32> {
         for value in band {
             *value = (*value - mean).max(0.0);
         }
-    }
+    });
 
-    resize(&input, frames, config.n_bins, config.frames())
+    resize_into(&input, frames, config.n_bins, output);
 }
 
 /// Bilinear resampling on pixel centers with edge replication.
-pub(super) fn resize(
-    input: &[f32],
-    frames: usize,
-    target_rows: usize,
-    target_cols: usize,
-) -> Vec<f32> {
+pub(super) fn resize_into(input: &[f32], frames: usize, target_rows: usize, output: &mut [f32]) {
+    let target_cols = output.len() / target_rows;
     let rows = axis(input.len() / frames, target_rows);
     let cols = axis(frames, target_cols);
-    let mut output = Vec::with_capacity(rows.len() * cols.len());
-    for (lo, hi, y) in rows {
-        for &(left, right, x) in &cols {
-            let interpolate = |row: usize| {
-                let i = row * frames;
-                (1.0 - x) * input[i + left] + x * input[i + right]
-            };
-            output.push((1.0 - y) * interpolate(lo) + y * interpolate(hi));
+    // Neighboring source rows have opposite parity. Keep their horizontal
+    // interpolations so adjacent target rows can reuse them.
+    let mut cache = [vec![0.; target_cols], vec![0.; target_cols]];
+    let mut indices = [usize::MAX; 2];
+    for (dst, (lo, hi, y)) in output.chunks_exact_mut(target_cols).zip(rows) {
+        for i in [lo, hi] {
+            let slot = i % 2;
+            if indices[slot] != i {
+                let src = &input[i * frames..(i + 1) * frames];
+                for (value, &(left, right, x)) in cache[slot].iter_mut().zip(&cols) {
+                    *value = (1. - x) * src[left] + x * src[right];
+                }
+                indices[slot] = i;
+            }
+        }
+        for ((value, &a), &b) in dst.iter_mut().zip(&cache[lo % 2]).zip(&cache[hi % 2]) {
+            *value = (1. - y) * a + y * b;
         }
     }
-    output
 }
 
 fn axis(source: usize, target: usize) -> Vec<(usize, usize, f32)> {
@@ -63,6 +67,12 @@ fn axis(source: usize, target: usize) -> Vec<(usize, usize, f32)> {
 mod tests {
     use super::*;
 
+    fn resize(input: &[f32], frames: usize, rows: usize, cols: usize) -> Vec<f32> {
+        let mut output = vec![0.; rows * cols];
+        resize_into(input, frames, rows, &mut output);
+        output
+    }
+
     #[test]
     fn pixel_centers_clamp_to_source_edges_during_expansion() {
         assert_eq!(
@@ -71,6 +81,27 @@ mod tests {
                 1., 1.25, 1.75, 2., 1.5, 1.75, 2.25, 2.5, 2.5, 2.75, 3.25, 3.5, 3., 3.25, 3.75, 4.
             ]
         );
+    }
+
+    #[test]
+    fn cached_rows_match_direct_bilinear_interpolation() {
+        for (height, width, rows, cols) in [(7, 11, 3, 5), (4, 3, 9, 8), (1, 5, 6, 9)] {
+            let input: Vec<_> = (0..height * width)
+                .map(|i| (i as f32 * 0.317).cos())
+                .collect();
+            let output = resize(&input, width, rows, cols);
+            let mut values = output.into_iter();
+            for (lo, hi, y) in axis(height, rows) {
+                for (left, right, x) in axis(width, cols) {
+                    let at = |i: usize| {
+                        (1. - x) * input[i * width + left] + x * input[i * width + right]
+                    };
+                    let expected = (1. - y) * at(lo) + y * at(hi);
+                    assert_eq!(values.next().unwrap().to_bits(), expected.to_bits());
+                }
+            }
+            assert!(values.next().is_none());
+        }
     }
 
     #[test]

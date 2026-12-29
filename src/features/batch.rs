@@ -58,7 +58,7 @@ impl<'a> FeatureBatch<'a> {
     fn flush(&mut self) -> Result<()> {
         match self.pending.len() {
             0 => return Ok(()),
-            1 => {
+            1 if self.output.is_empty() => {
                 let values = self
                     .frontend
                     .transform_window(self.pending.pop().unwrap())?;
@@ -74,13 +74,15 @@ impl<'a> FeatureBatch<'a> {
         let start = self.output.len();
         self.output.try_reserve(count)?;
         self.output.resize(start + count, 0.);
+        if self.pending.len() == 1 {
+            return self
+                .frontend
+                .transform_window_into(self.pending.pop().unwrap(), &mut self.output[start..]);
+        }
         self.output[start..]
             .par_chunks_exact_mut(width)
             .zip(self.pending.par_drain(..))
-            .try_for_each(|(dst, pcm)| -> Result<()> {
-                dst.copy_from_slice(&self.frontend.transform_window(pcm)?);
-                Ok(())
-            })
+            .try_for_each(|(dst, pcm)| self.frontend.transform_window_into(pcm, dst))
     }
 
     pub fn take(&mut self) -> Result<Vec<f32>> {
@@ -98,23 +100,30 @@ mod tests {
     #[test]
     fn batch_matches_serial_for_all_feature_layouts_and_partial_groups() -> Result<()> {
         let pool = rayon::ThreadPoolBuilder::new().num_threads(2).build()?;
-        pool.install(|| {
-            for &id in ModelId::value_variants() {
-                let cfg = id.audio_config();
-                let frontend = Frontend::new(cfg.clone())?;
-                let mut batch = FeatureBatch::new(&frontend, 5);
-                let mut expected = Vec::new();
-                for shift in 0..3 {
-                    let pcm = (0..cfg.window_samples())
-                        .map(|i| ((i * (3 + shift) % 97) as f32 - 40.) / 64.)
-                        .collect::<Vec<_>>();
-                    batch.push(&pcm)?;
-                    expected.extend(frontend.extract(&pcm)?);
+        for &id in ModelId::value_variants() {
+            let cfg = id.audio_config();
+            let frontend = Frontend::new(cfg.clone())?;
+            let mut batch = pool.install(|| FeatureBatch::new(&frontend, 5));
+            let mut expected = Vec::new();
+            for shift in 0..3 {
+                let mut pcm = (0..cfg.window_samples())
+                    .map(|i| ((i * (3 + shift) % 97) as f32 - 40.) / 64.)
+                    .collect::<Vec<_>>();
+                if shift == 1 {
+                    pcm[cfg.window_samples() / 3..].fill(0.);
                 }
-                assert!(expected == batch.take()?, "{id}");
-                assert!(batch.take()?.is_empty());
+                // A batch worker uses a serial FFT. Single-window inference
+                // may distribute frames across threads.
+                pool.install(|| batch.push(&pcm))?;
+                expected.extend(frontend.extract(&pcm)?);
             }
-            Ok(())
-        })
+            let actual = pool.install(|| batch.take())?;
+            assert_eq!(expected.len(), actual.len(), "{id}");
+            for (a, b) in actual.iter().zip(expected) {
+                assert_eq!(a.to_bits(), b.to_bits(), "{id}");
+            }
+            assert!(batch.take()?.is_empty());
+        }
+        Ok(())
     }
 }

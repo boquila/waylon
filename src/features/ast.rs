@@ -78,19 +78,21 @@ pub(super) fn frame(block: &[f32], window: &[f32], output: &mut [f32]) {
     output[LENGTH..].fill(0.);
 }
 
-pub(super) fn process(config: &AudioConfig, energy: Vec<f32>) -> Vec<f32> {
+pub(super) fn normalize(energy: &mut [f32]) {
+    for x in energy {
+        *x = (x.max(f32::EPSILON).ln() - MEAN) / (2. * STD);
+    }
+}
+
+pub(super) fn pad(config: &AudioConfig, input: &[f32], output: &mut [f32]) {
     let source = config.stft_frames();
     let width = config.frames();
-    // Pad the log filterbanks with zero before normalizing. This makes the
-    // extra 26 columns of the 10 s preset distinct from acoustic silence.
-    let mut output = vec![-MEAN / (2. * STD); config.n_bins * width];
+    // The padding is a normalized zero log value, distinct from silence.
     for (row, band) in output
         .chunks_exact_mut(width)
-        .zip(energy.chunks_exact(source))
+        .zip(input.chunks_exact(source))
     {
-        for (x, &value) in row.iter_mut().zip(band) {
-            *x = (value.max(f32::EPSILON).ln() - MEAN) / (2. * STD);
-        }
+        row[..source].copy_from_slice(band);
+        row[source..].fill(-MEAN / (2. * STD));
     }
-    output
 }

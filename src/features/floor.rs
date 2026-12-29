@@ -70,11 +70,13 @@ pub(super) fn extract(
     band: &Band,
     fft: &dyn RealToComplex<f64>,
     samples: &[f32],
-) -> Result<Vec<f32>> {
+    output: &mut [f32],
+) -> Result<()> {
     let frames = config.stft_frames();
     let mut history = History::new(config.n_bins, frames);
     history.append(band, fft, samples, 0..frames)?;
-    Ok(history.image(config, frames))
+    history.image(config, frames, output);
+    Ok(())
 }
 
 /// A 60-second, per-band noise floor for a single recording.
@@ -116,7 +118,7 @@ impl RollingFloor<'_> {
         let size = cfg.window_samples();
         ensure!(samples.len() <= size, "audio exceeds one model window");
         ensure!(
-            samples.iter().all(|v| v.is_finite()),
+            super::all_finite(samples),
             "non-finite sample in model input"
         );
         ensure!(
@@ -153,7 +155,9 @@ impl RollingFloor<'_> {
         self.pending
             .drain(..(end - self.next_frame) * cfg.hop_length);
         self.next_frame = end;
-        Ok(self.history.image(cfg, end))
+        let mut output = vec![0.; cfg.frames() * cfg.n_bins];
+        self.history.image(cfg, end, &mut output);
+        Ok(output)
     }
 }
 
@@ -215,14 +219,16 @@ impl History {
         Ok(())
     }
 
-    fn image(&self, config: &AudioConfig, end: usize) -> Vec<f32> {
+    fn image(&self, config: &AudioConfig, end: usize, output: &mut [f32]) {
         let capacity = self.audible.len();
         let valid = &self.audible[..end.min(capacity)];
         let frames = config.stft_frames();
         let width = config.frames();
-        let mut image = Vec::with_capacity(width * config.n_bins);
         let mut active = Vec::with_capacity(valid.len());
-        for row in self.db.chunks_exact(capacity) {
+        for (dst, row) in output
+            .chunks_exact_mut(width)
+            .zip(self.db.chunks_exact(capacity))
+        {
             active.clear();
             active.extend(
                 row.iter()
@@ -236,16 +242,15 @@ impl History {
             };
             // Map pixel centers to source columns. On the clip grid this
             // repeats four columns and keeps the original frequency order.
-            for x in 0..width {
+            for (x, pixel) in dst.iter_mut().enumerate() {
                 let col = if frames == width {
                     x
                 } else {
                     (2 * x + 1) * frames / (2 * width)
                 };
                 let db = row[(end - frames + col) % capacity];
-                image.push(((db - floor + 3.) / 48.).clamp(0., 1.) as f32);
+                *pixel = ((db - floor + 3.) / 48.).clamp(0., 1.) as f32;
             }
         }
-        image
     }
 }

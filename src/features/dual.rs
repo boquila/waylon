@@ -109,42 +109,52 @@ impl Dual {
         ))
     }
 
-    pub(super) fn extract(&self, lower: &Band, mut pcm: Vec<f32>) -> Result<Vec<f32>> {
-        let min = pcm.iter().copied().fold(f32::INFINITY, f32::min);
-        let max = pcm.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    pub(super) fn extract(
+        &self,
+        lower: &Band,
+        mut pcm: Vec<f32>,
+        output: &mut [f32],
+    ) -> Result<()> {
+        let (min, max) = pcm
+            .iter()
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(lo, hi), &x| {
+                (lo.min(x), hi.max(x))
+            });
         let range = max - min + 1e-6;
         ensure!(range.is_finite(), "waveform range exceeds f32");
         for x in &mut pcm {
             *x = ((*x - min) / range - 0.5) * 2.;
         }
 
-        let mut features = Vec::new();
-        for (index, band) in [lower, &self.upper].into_iter().enumerate() {
+        let frames = 1 + (pcm.len() - lower.window.len()) / lower.hop;
+        let (low, high) = output.split_at_mut(lower.filters.len() * frames);
+        for (index, (band, dst)) in [(lower, low), (&self.upper, high)].into_iter().enumerate() {
             let fft = &self.fft[index];
-            let mut input = fft.make_input_vec();
-            let mut bins = fft.make_output_vec();
-            let mut scratch = fft.make_scratch_vec();
             let n = band.window.len();
-            let frames = 1 + (pcm.len() - n) / band.hop;
-            let base = features.len();
-            features.resize(base + band.filters.len() * frames, 0.);
-            for (t, block) in pcm.windows(n).step_by(band.hop).enumerate() {
-                // Fractional powers amplify roundoff near zero. Round the
-                // window product to f32, then use a double-precision FFT.
-                for ((dst, &x), &w) in input.iter_mut().zip(block).zip(&band.window) {
-                    *dst = f64::from(x * w);
+            debug_assert_eq!(frames, 1 + (pcm.len() - n) / band.hop);
+            band.project(&pcm, frames, dst, |samples, width, result| {
+                let mut input = fft.make_input_vec();
+                let mut bins = fft.make_output_vec();
+                let mut scratch = fft.make_scratch_vec();
+                for (t, block) in samples.windows(n).step_by(band.hop).enumerate() {
+                    // Fractional powers amplify roundoff near zero. Round the
+                    // window product to f32, then use a double-precision FFT.
+                    for ((dst, &x), &w) in input.iter_mut().zip(block).zip(&band.window) {
+                        *dst = f64::from(x * w);
+                    }
+                    fft.process_with_scratch(&mut input, &mut bins, &mut scratch)?;
+                    for (f, filter) in band.filters.iter().enumerate() {
+                        let projection: f32 = bins[filter.start..]
+                            .iter()
+                            .zip(&filter.weights)
+                            .map(|(z, &w)| z.re as f32 * w)
+                            .sum();
+                        result[f * width + t] = projection * projection;
+                    }
                 }
-                fft.process_with_scratch(&mut input, &mut bins, &mut scratch)?;
-                for (f, filter) in band.filters.iter().enumerate() {
-                    let projection: f32 = bins[filter.start..]
-                        .iter()
-                        .zip(&filter.weights)
-                        .map(|(z, &w)| z.re as f32 * w)
-                        .sum();
-                    features[base + f * frames + t] = projection * projection;
-                }
-            }
+                Ok(())
+            })?;
         }
-        Ok(features)
+        Ok(())
     }
 }
