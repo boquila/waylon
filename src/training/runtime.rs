@@ -80,6 +80,10 @@ fn check_background(options: &TrainOptions, dataset: &Dataset) -> Result<()> {
 }
 
 fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Run> {
+    ensure!(
+        request.options.audio.is_empty(),
+        "resume uses the checkpoint's audio settings"
+    );
     ensure!(request.data.is_none(), "resume uses the saved data path");
     let checkpoint::Restored {
         mut state,
@@ -241,6 +245,7 @@ fn initialize(
         }
         TrainingInitialization::Resume(_) => unreachable!(),
     };
+    spec.audio = options.audio.resolve(&spec.audio, source.is_some())?;
     if let Some(n) = options.prototypes {
         spec.prototypes = n;
     } else if options.self_distill_after.is_some() && spec.prototypes == 0 {

@@ -18,6 +18,78 @@ fn records(output: &str) -> Vec<Value> {
 }
 
 #[test]
+fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
+    let p = Project::demo("classify");
+    let config = p.path().join("input.yaml");
+    fs::write(
+        &config,
+        "architecture: ds-cnn\ndata: demo\ntraining:\n  audio:\n    n_bins: 48\n    compression: pcen\n",
+    )?;
+    p.run(&[
+        "train",
+        "--config",
+        "input.yaml",
+        "--epochs",
+        "1",
+        "--sample-rate",
+        "8000",
+        "--window-size",
+        "0.4",
+        "--hop-length",
+        "80",
+        "--n-fft",
+        "256",
+        "--batch",
+        "-1",
+        "--workers",
+        "2",
+    ]);
+    let artifact = "runs/train/exports/best.bpk";
+    let spec = waylon::ModelSpec::from_burnpack(p.path().join(artifact))?;
+    assert_eq!(spec.audio.sample_rate, 8_000);
+    assert_eq!(spec.audio.n_fft, 256);
+    assert_eq!(spec.audio.frames(), 40);
+    assert_eq!(spec.audio.n_bins, 48);
+    assert_eq!(spec.audio.window_size, 0.4);
+    assert_eq!(spec.audio.stride, 0.4);
+    assert_eq!(spec.audio.compression, waylon::features::Compression::Pcen);
+    p.run(&["train", "--config", "runs/train/args.yaml"]);
+    assert_eq!(
+        waylon::ModelSpec::from_burnpack(p.path().join("runs/train2/exports/best.bpk"))?,
+        spec
+    );
+    let transfer = ["train", "--model", artifact, "--data", "demo", "--dry-run"];
+    p.run(&[&transfer[..], &["--stride", "0.2"]].concat());
+    let err = p.invoke(&[&transfer[..], &["--n-bins", "32"]].concat());
+    assert!(!err.status.success());
+    assert!(String::from_utf8_lossy(&err.stderr).contains("original audio settings"));
+    let err = p.invoke(&[
+        "train",
+        "--resume",
+        "runs/train/checkpoints/last",
+        "--stride",
+        "0.2",
+    ]);
+    assert_eq!(err.status.code(), Some(2));
+    let err = p.invoke(&[
+        "train",
+        "--config",
+        "input.yaml",
+        "--n-bins",
+        "0",
+        "--batch",
+        "-1",
+    ]);
+    assert!(!err.status.success());
+    let error = String::from_utf8_lossy(&err.stderr);
+    assert!(
+        error.contains("n_bins") && !error.contains("panic"),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
 fn config_replay_and_machine_output_are_reproducible() -> Result<()> {
     let p = Project::demo("classify");
     let config = p.path().join("settings/experiment.yaml");
@@ -55,6 +127,8 @@ fn config_replay_and_machine_output_are_reproducible() -> Result<()> {
     );
 
     let saved = p.path().join("runs/train/args.yaml");
+    let yaml = fs::read_to_string(&saved)?;
+    assert!(yaml.lines().any(|line| line.trim() == "speed: 0.1"));
     let options = TrainingRequest::from_config(saved)?.options;
     assert_eq!(options.seed, 11);
     assert_eq!(options.augment.speed, 0.1);
@@ -71,6 +145,25 @@ fn config_replay_and_machine_output_are_reproducible() -> Result<()> {
     );
     let results = |dir: &str| fs::read(p.path().join("runs").join(dir).join("results.csv"));
     assert_eq!(results("train")?, results("train2")?);
+
+    p.run(&[
+        "train",
+        "--model",
+        "runs/train/exports/best.bpk",
+        "--train-backbone",
+        "1",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+        "--name",
+        "last_stage",
+    ]);
+    let replay = TrainingRequest::from_config(p.path().join("runs/last_stage/args.yaml"))?;
+    assert_eq!(
+        replay.options.train_backbone,
+        training::BackboneTuning::Last(1)
+    );
 
     let resumed = records(&p.run(&[
         "train",

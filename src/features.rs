@@ -20,7 +20,7 @@ mod v2;
 pub(crate) use batch::FeatureBatch;
 
 /// Spacing and shape of analysis filters.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum FrequencyScale {
     /// Triangles in HTK mel coordinates.
@@ -52,7 +52,7 @@ impl FrequencyScale {
 }
 
 /// Dynamic range compression applied after pooling FFT bins.
-#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum Compression {
     /// Scaled natural logarithm of band magnitude with a floor at 1e-5.

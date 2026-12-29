@@ -10,6 +10,7 @@ pub mod distill;
 mod ema;
 mod evaluate;
 mod events;
+mod input;
 mod loss;
 pub(crate) mod pretraining;
 mod report;
@@ -19,6 +20,7 @@ pub use checkpoint::Epoch;
 pub use distill::{DistillOptions, Method as DistillMethod, distill};
 pub use evaluate::{ValidationSummary, evaluate};
 pub use events::TrainingEvent;
+pub use input::AudioOverrides;
 pub use runtime::{export, train, train_on_device, train_with, validate, validate_with_options};
 pub(crate) use transfer::linear as transfer_linear;
 
@@ -71,6 +73,9 @@ impl std::str::FromStr for BackboneTuning {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrainOptions {
+    /// Settings to override on the architecture or dataset's audio frontend.
+    #[serde(skip_serializing_if = "AudioOverrides::is_empty")]
+    pub audio: AudioOverrides,
     pub epochs: usize,
     pub batch_size: usize,
     pub accumulation: usize,
@@ -111,6 +116,7 @@ pub struct TrainOptions {
 impl Default for TrainOptions {
     fn default() -> Self {
         Self {
+            audio: AudioOverrides::default(),
             epochs: 100,
             batch_size: 8,
             accumulation: 1,

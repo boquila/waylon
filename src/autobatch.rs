@@ -160,6 +160,13 @@ pub fn select(request: &TrainingRequest, device: DeviceSelection, verbose: bool)
         }
         TrainingInitialization::Resume(_) => bail!("resume retains the saved batch size"),
     };
+    let config = request.options.audio.resolve(
+        &config,
+        matches!(
+            request.initialization,
+            TrainingInitialization::Pretrained(_)
+        ),
+    )?;
     let views = if task == ModelTask::Embeddings { 2 } else { 1 };
     // Bound the initial request even on hosts where the OS kills processes
     // outright on memory exhaustion. Probe the actual graph on this device.

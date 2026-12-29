@@ -2,7 +2,7 @@ use super::{
     checkpoint::{Epoch, State},
     evaluate::ValidationSummary,
 };
-use crate::Result;
+use crate::{ModelId, ModelSpec, Result};
 use anyhow::{Context, ensure};
 use std::{
     fs,
@@ -19,16 +19,29 @@ fn replace(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Resu
 }
 
 pub(super) fn begin(root: &Path, state: &State) -> Result<()> {
-    let mut config = serde_json::json!({
-        "data": state.data,
-        "training": state.options,
-        "spec": state.spec,
-    });
-    if let Some(path) = &state.pretrained {
-        config["model"] = serde_json::to_value(path)?;
-    } else {
-        config["architecture"] = serde_json::to_value(state.spec.architecture)?;
+    // Serialize the original f32 fields directly, keeping short user-entered
+    // decimals. A one-key map for {last: N} works in JSON as well as YAML.
+    #[derive(serde::Serialize)]
+    struct Settings<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        architecture: Option<ModelId>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        model: Option<&'a Path>,
+        data: &'a Path,
+        #[serde(serialize_with = "serde_yaml::with::singleton_map_recursive::serialize")]
+        training: &'a super::TrainOptions,
+        spec: &'a ModelSpec,
     }
+    let config = Settings {
+        architecture: state
+            .pretrained
+            .is_none()
+            .then_some(state.spec.architecture),
+        model: state.pretrained.as_deref(),
+        data: &state.data,
+        training: &state.options,
+        spec: &state.spec,
+    };
     replace(&root.join("args.yaml"), |file| {
         serde_yaml::to_writer(file, &config)?;
         Ok(())

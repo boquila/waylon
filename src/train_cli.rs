@@ -6,7 +6,8 @@ use waylon::{
     ModelId, Result,
     augmentation::AugmentConfig,
     training::{
-        BackboneTuning, RuntimeOverrides, TrainOptions, TrainingInitialization, TrainingRequest,
+        AudioOverrides, BackboneTuning, RuntimeOverrides, TrainOptions, TrainingInitialization,
+        TrainingRequest,
         runtime::{self, ValidationSource},
     },
     validation::{Split, ValidationOptions},
@@ -28,7 +29,7 @@ pub struct TrainArgs {
     #[arg(long, value_name = "YAML")]
     config: Option<PathBuf>,
     /// Resume a checkpoint directory.
-    #[arg(long, value_name = "DIR")]
+    #[arg(long, value_name = "DIR", conflicts_with = "audio_input")]
     resume: Option<PathBuf>,
     /// Dataset YAML or audio folders.
     #[arg(long, required_unless_present_any = ["resume", "config"], conflicts_with = "resume")]
@@ -72,6 +73,8 @@ pub struct TrainArgs {
     settings: Settings,
     #[command(flatten)]
     runtime: RuntimeOverrides,
+    #[command(flatten, next_help_heading = "Audio input")]
+    audio: AudioOverrides,
 }
 
 #[derive(Debug, Args)]
@@ -274,6 +277,7 @@ impl TrainArgs {
             };
             let auto = self.settings.batch == Some(-1);
             request.options.pretrain |= pretrain;
+            request.options.audio.update(self.audio);
             self.settings.apply(&mut request.options)?;
             self.runtime.apply(&mut request.options);
             if let Some(epochs) = self.epochs {

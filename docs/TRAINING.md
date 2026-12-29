@@ -9,6 +9,8 @@ waylon train --resume runs/demo/checkpoints/last --epochs 40
 
 Expect `low`. Resume to 40 total epochs. Use `--batch -1` for AutoBatch or `--json` for live metrics.
 
+For scratch training, try `--window-size 2 --n-bins 96 --compression pcen`. Pretrained models keep their audio settings.
+
 `best.bpk` includes labels, audio settings and weights. To repeat a run from scratch, use `waylon train --config runs/demo/args.yaml`.
 
 ## Augmentation
