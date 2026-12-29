@@ -463,7 +463,7 @@ fn train_inner(
         })?;
     }
     if !request.dry_run && benchmark.is_none() {
-        loader.cache_frozen(&model, &ad, options, notify)?;
+        loader.cache_frozen(&model, &device, options, notify)?;
         report::begin(&root, &state)?;
         if state.best_epoch > 0 && !root.join("checkpoints/best").exists() {
             if state.best_epoch != state.history.len() {

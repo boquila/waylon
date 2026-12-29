@@ -10,6 +10,7 @@ use crate::{
     predictor::values,
     training::{BackboneTuning, TrainingEvent},
 };
+use burn::module::Module;
 use std::cmp::Reverse;
 
 pub(super) struct Features {
@@ -89,11 +90,15 @@ impl Loader<'_> {
             })
         });
         let mut rows = vec![Vec::new(); windows];
+        // The entire encoder is frozen. Use the same folded convolutions and
+        // attention kernels as inference, keeping the checkpoint graph intact.
+        let mut encoder = model.valid();
+        encoder.prepare_for_inference();
         let mut shape = [0; 3];
         let mut seen = 0;
         for ids in order.chunks(options.batch_size) {
             let input = self.prepare(ids, 0)?.into_device(device).input;
-            let output = model.frozen_features(input);
+            let output = encoder.frozen_features(input);
             let [_, c, h, w] = output.dims();
             let width = c * h * w;
             if seen == 0 {
