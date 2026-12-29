@@ -2,7 +2,7 @@ use burn_store::{ModuleSnapshot, SafetensorsStore};
 use std::{fs, path::Path, process::Command};
 use waylon::{
     Audio, Device, Model, ModelId, ModelSpec, ModelTask, Predictor, Result, SearchMatch,
-    SearchOptions, features::Compression, pack_weights_to, recording_paths,
+    SearchOptions, SearchQuery, features::Compression, pack_weights_to, recording_paths,
 };
 
 const RATE: u32 = 16000;
@@ -113,6 +113,118 @@ fn cli_ranks_across_folders_and_keeps_earlier_ties() -> Result<()> {
             .search(&silence, [&first], SearchOptions::default())
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn feedback_balances_unequal_clips_and_recovers_diverse_matches() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let model = model(root)?;
+    let first = Audio::new(tone(0.13).repeat(5), RATE)?;
+    let second = Audio::new(tone(0.32), RATE)?;
+    let negative = Audio::new(tone(1.42), RATE)?;
+    first.write_wav(root.join("a.wav"))?;
+    second.write_wav(root.join("b.wav"))?;
+    negative.write_wav(root.join("wind.wav"))?;
+    let folder = root.join("source");
+    fs::create_dir(&folder)?;
+    let long = folder.join("long.wav");
+    let other = folder.join("other.wav");
+    Audio::new(
+        [negative.samples.clone(), first.samples.clone()].concat(),
+        RATE,
+    )?
+    .write_wav(&long)?;
+    second.write_wav(&other)?;
+
+    let normalized = |audio: &Audio| -> Result<_> {
+        let v = model.predict_embeddings(audio, false)?.audio_embedding;
+        let length = v.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+        Ok(v.into_iter()
+            .map(|x| f64::from(x) / length)
+            .collect::<Vec<_>>())
+    };
+    let a = normalized(&first)?;
+    let b = normalized(&second)?;
+    let n = normalized(&negative)?;
+    let direction: Vec<_> = (0..a.len()).map(|i| (a[i] + b[i]) / 2. - n[i]).collect();
+    let length = direction.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let cosine = |x: &[f64]| x.iter().zip(&direction).map(|(x, q)| x * q).sum::<f64>() / length;
+    let query = || {
+        SearchQuery::new(&first)
+            .positive(&second)
+            .negative(&negative)
+    };
+    let options = SearchOptions {
+        top_k: 2,
+        ..Default::default()
+    };
+    let hits = model.search(query().per_recording(1), [&folder], options)?;
+    assert_eq!(hits.len(), 2);
+    let x = hits.iter().find(|h| h.source == long).unwrap();
+    let y = hits.iter().find(|h| h.source == other).unwrap();
+    assert_eq!(x.start_time, 0.32); // A later match replaces the first. Ties stay chronological.
+    assert!((x.similarity - cosine(&a)).abs() < 1e-5);
+    assert!((y.similarity - cosine(&b)).abs() < 1e-5);
+    let mut skipped = Vec::new();
+    let recovered = model.search_with_errors(
+        query().per_recording(1),
+        [root.join("missing.wav"), folder.clone()],
+        options,
+        Some(&mut |path, _| skipped.push(path.to_owned())),
+    )?;
+    assert_eq!(skipped, [root.join("missing.wav")]);
+    assert_eq!(recovered, hits);
+
+    let index = root.join("sounds.wli");
+    model.index([&folder], &index, options)?;
+    let mut store = model.open_index(index)?;
+    assert_eq!(store.search(query().per_recording(1), options)?, hits);
+    let more = SearchOptions {
+        top_k: 5,
+        batch: 3,
+        ..options
+    };
+    let batched = store.search(query().per_recording(2), more)?;
+    assert_eq!(batched.len(), 3);
+    assert_eq!(batched.iter().filter(|h| h.source == long).count(), 2);
+    assert!(store.search(query().per_recording(0), more).is_err());
+    let cancel = SearchQuery::new(&negative).negative(&negative);
+    assert!(store.search(cancel, options).is_err());
+
+    let output = Command::new(env!("CARGO_BIN_EXE_waylon"))
+        .current_dir(root)
+        .args([
+            "search",
+            "--model",
+            "model.bpk",
+            "--index",
+            "sounds.wli",
+            "--query",
+            "a.wav",
+            "b.wav",
+            "--negative",
+            "wind.wav",
+            "--per-recording",
+            "1",
+            "--top-k",
+            "2",
+            "--json",
+        ])
+        .output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let actual: Vec<SearchMatch> = serde_json::from_slice(&output.stdout)?;
+    for (row, expected) in actual.iter().zip(&hits) {
+        assert_eq!(row.source, expected.source);
+        assert_eq!(row.start_time, expected.start_time);
+        assert!((row.similarity - expected.similarity).abs() < 1e-5);
+    }
+    assert_eq!(actual.len(), 2);
     Ok(())
 }
 

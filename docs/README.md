@@ -21,7 +21,7 @@ waylon index --model best.bpk --source recordings -o audio.wli
 waylon search --model best.bpk --query clip.wav --index audio.wli
 ```
 
-Reuse the index for new queries. For one search, replace `--index audio.wli` with `--source recordings`.
+Try `--query a.wav b.wav --negative wind.wav --per-recording 1`. For a single search, replace `--index audio.wli` with `--source recordings`.
 
 ## Rust
 

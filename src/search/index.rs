@@ -2,8 +2,8 @@
 //! length repeats the previous path. The file ends with the number of rows
 //! and the SHA-256 digest of all preceding bytes, including that count.
 
-use super::{SearchMatch, SearchOptions, SearchSink, Skip};
-use crate::{AudioSource, Predictor, Result, WindowEmbedding};
+use super::{SearchMatch, SearchOptions, SearchQuery, SearchSink, Skip};
+use crate::{Predictor, Result, WindowEmbedding};
 use anyhow::{Context, ensure};
 use burn_store::ModuleSnapshot;
 use sha2::{Digest, Sha256};
@@ -236,7 +236,7 @@ impl SearchIndex<'_> {
     /// unset because the source grid was chosen when building the index.
     pub fn search<'a>(
         &mut self,
-        query: impl Into<AudioSource<'a>>,
+        query: impl Into<SearchQuery<'a>>,
         options: SearchOptions,
     ) -> Result<Vec<SearchMatch>> {
         ensure!(

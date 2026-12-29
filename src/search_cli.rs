@@ -4,7 +4,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
-use waylon::{Result, SearchOptions};
+use waylon::{Result, SearchOptions, SearchQuery};
 
 fn warn(path: &Path, error: &anyhow::Error) {
     eprintln!("warning: skipping {} ({error:#})", path.display());
@@ -102,9 +102,15 @@ impl IndexArgs {
 pub struct SearchArgs {
     #[command(flatten)]
     embed: EmbeddingArgs,
-    /// Clip to match.
+    /// One or more clips to match. Each clip has equal weight.
+    #[arg(long, required = true, num_args = 1..)]
+    query: Vec<PathBuf>,
+    /// Example sounds to avoid. Subtract their mean direction from the query.
+    #[arg(long, num_args = 1..)]
+    negative: Vec<PathBuf>,
+    /// Maximum hits from any one recording.
     #[arg(long)]
-    query: PathBuf,
+    per_recording: Option<NonZeroUsize>,
     /// Recordings or folders to search recursively.
     #[arg(long, num_args = 1..)]
     source: Vec<PathBuf>,
@@ -121,7 +127,21 @@ pub struct SearchArgs {
 
 impl SearchArgs {
     pub fn run(self, auto_threads: bool) -> Result<()> {
-        crate::require_input(&self.query, "query recording")?;
+        for path in self.query.iter().chain(&self.negative) {
+            crate::require_input(path, "query recording")?;
+            anyhow::ensure!(
+                path.is_file(),
+                "expected a query recording, got {}",
+                path.display()
+            );
+        }
+        let mut clips = self.query.into_iter();
+        let first = clips.next().expect("required query");
+        let mut query = clips.fold(SearchQuery::new(first), SearchQuery::positive);
+        query = self.negative.into_iter().fold(query, SearchQuery::negative);
+        if let Some(cap) = self.per_recording {
+            query = query.per_recording(cap.get());
+        }
         if let Some(path) = &self.index {
             crate::require_input(path, "search index")?;
         }
@@ -129,13 +149,10 @@ impl SearchArgs {
         let (model, mut options) = self.embed.load(&self.source, !self.json, auto_threads)?;
         options.top_k = self.top_k.get();
         let matches = match self.index {
-            Some(path) => model.open_index(path)?.search(self.query, options)?,
-            None => model.search_with_errors(
-                self.query,
-                self.source,
-                options,
-                skip.then_some(&mut warn),
-            )?,
+            Some(path) => model.open_index(path)?.search(query, options)?,
+            None => {
+                model.search_with_errors(query, self.source, options, skip.then_some(&mut warn))?
+            }
         };
         crate::stdout(|out| {
             if self.json {

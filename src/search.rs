@@ -13,6 +13,65 @@ use std::{
 mod index;
 pub use index::SearchIndex;
 
+/// A search by one or more example recordings. A single path or PCM source
+/// can still be passed directly to [`Predictor::search`] or [`SearchIndex::search`].
+///
+/// Each example has equal weight regardless of duration. We normalize its
+/// mean embedding, then subtract the negative centroid from the positive
+/// centroid before cosine scoring. This is a form of
+/// [relevance feedback](https://nlp.stanford.edu/IR-book/html/htmledition/the-rocchio71-algorithm-1.html)
+/// for signed embeddings.
+///
+/// ```no_run
+/// # fn example(model: &waylon::Model) -> waylon::Result<()> {
+/// let query = waylon::SearchQuery::new("one.wav")
+///     .positive("two.wav")
+///     .negative("wind.wav")
+///     .per_recording(1);
+/// let hits = model.search(query, ["recordings"], Default::default())?;
+/// # Ok(()) }
+/// ```
+pub struct SearchQuery<'a> {
+    positive: Vec<AudioSource<'a>>,
+    negative: Vec<AudioSource<'a>>,
+    per_recording: Option<usize>,
+}
+
+impl<'a> SearchQuery<'a> {
+    /// Start with a clip like the sound you want.
+    pub fn new(clip: impl Into<AudioSource<'a>>) -> Self {
+        Self {
+            positive: vec![clip.into()],
+            negative: Vec::new(),
+            per_recording: None,
+        }
+    }
+
+    /// Add another example of the target sound.
+    pub fn positive(mut self, clip: impl Into<AudioSource<'a>>) -> Self {
+        self.positive.push(clip.into());
+        self
+    }
+
+    /// Add an example of a sound to avoid.
+    pub fn negative(mut self, clip: impl Into<AudioSource<'a>>) -> Self {
+        self.negative.push(clip.into());
+        self
+    }
+
+    /// Keep up to this many hits per recording. Must be positive.
+    pub fn per_recording(mut self, limit: usize) -> Self {
+        self.per_recording = Some(limit);
+        self
+    }
+}
+
+impl<'a, T: Into<AudioSource<'a>>> From<T> for SearchQuery<'a> {
+    fn from(clip: T) -> Self {
+        Self::new(clip)
+    }
+}
+
 /// Settings for sound-by-example retrieval.
 #[derive(Clone, Copy, Debug)]
 pub struct SearchOptions {
@@ -57,6 +116,7 @@ pub struct SearchMatch {
 struct Ranking {
     direction: Vec<f64>,
     limit: usize,
+    per_recording: Option<usize>,
     hits: Vec<SearchMatch>,
 }
 
@@ -88,11 +148,13 @@ impl SearchSink for Ranking {
     ) -> Result<()> {
         let hits = pending.unwrap_or(&mut self.hits);
         if let Some(similarity) = cosine(&self.direction, &window.embedding) {
-            insert(hits, self.limit, similarity, || SearchMatch {
-                source: source.to_owned(),
-                start_time: window.start_time,
-                end_time: window.end_time,
-                similarity,
+            insert(hits, self.limit, self.per_recording, similarity, || {
+                SearchMatch {
+                    source: source.to_owned(),
+                    start_time: window.start_time,
+                    end_time: window.end_time,
+                    similarity,
+                }
             });
         }
         Ok(())
@@ -100,7 +162,13 @@ impl SearchSink for Ranking {
 
     fn commit(&mut self, pending: Self::Pending) -> Result<()> {
         for hit in pending {
-            insert(&mut self.hits, self.limit, hit.similarity, || hit);
+            insert(
+                &mut self.hits,
+                self.limit,
+                self.per_recording,
+                hit.similarity,
+                || hit,
+            );
         }
         Ok(())
     }
@@ -109,28 +177,47 @@ impl SearchSink for Ranking {
 fn insert(
     hits: &mut Vec<SearchMatch>,
     limit: usize,
+    per_recording: Option<usize>,
     score: f64,
     hit: impl FnOnce() -> SearchMatch,
 ) {
     let rank = hits.partition_point(|h| h.similarity >= score);
-    if rank < limit {
-        if hits.len() == limit {
-            hits.pop();
-        }
-        hits.insert(rank, hit());
+    if rank >= limit {
+        return;
     }
+    let hit = hit();
+    if let Some(cap) = per_recording {
+        // Enforce diversity before the global cutoff. A late, better hit
+        // replaces the weakest from the same file. Ties keep visitation order.
+        let mut same = hits
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| row.source == hit.source);
+        if let Some((weakest, _)) = same.next_back()
+            && (cap == 1 || same.count() + 1 == cap)
+        {
+            if rank > weakest {
+                return;
+            }
+            hits.remove(weakest);
+        }
+    }
+    if hits.len() == limit {
+        hits.pop();
+    }
+    hits.insert(rank, hit);
 }
 
 type Skip<'a> = &'a mut dyn FnMut(&Path, &anyhow::Error);
 
 impl Predictor {
-    /// Find windows whose pooled embeddings are closest to the mean query embedding.
+    /// Find the windows most similar to one clip or a [`SearchQuery`].
     /// Search each recording once, using its first supplied path. Overlapping
     /// windows within the same recording are allowed.
     /// Equal scores retain the earliest visited match. Zero vectors are skipped.
     pub fn search<'a>(
         &self,
-        query: impl Into<AudioSource<'a>>,
+        query: impl Into<SearchQuery<'a>>,
         sources: impl IntoIterator<Item = impl AsRef<Path>>,
         options: SearchOptions,
     ) -> Result<Vec<SearchMatch>> {
@@ -141,7 +228,7 @@ impl Predictor {
     /// recordings. Query, model and directory errors still stop the search.
     pub fn search_with_errors<'a>(
         &self,
-        query: impl Into<AudioSource<'a>>,
+        query: impl Into<SearchQuery<'a>>,
         sources: impl IntoIterator<Item = impl AsRef<Path>>,
         options: SearchOptions,
         on_skip: Option<Skip<'_>>,
@@ -153,39 +240,80 @@ impl Predictor {
 
     fn search_query<'a>(
         &self,
-        query: impl Into<AudioSource<'a>>,
+        query: impl Into<SearchQuery<'a>>,
         options: SearchOptions,
     ) -> Result<Ranking> {
         ensure!(options.top_k > 0, "top-k must be positive");
         let windows = options.windows();
         self.window_stride(windows)?;
 
-        // Normalizing the sum yields the direction of the mean without
-        // retaining the individual windows of a long query.
-        let mut direction = vec![0.0_f64; self.model_id().embedding_dim()];
-        self.visit_embeddings(
-            query,
+        let mut query = query.into();
+        ensure!(
+            query.per_recording != Some(0),
+            "per-recording limit must be positive"
+        );
+        let positive = query.positive.len();
+        let negative = query.negative.len();
+        query.positive.append(&mut query.negative);
+
+        // Visit all examples in one batched pass, retaining just two
+        // vectors, even when individual clips span thousands of windows.
+        let dim = self.model_id().embedding_dim();
+        let mut direction = vec![0.0_f64; dim];
+        let mut sum = vec![0.0_f64; dim];
+        let mut previous = 0;
+        let mut finish = |id: usize, sum: &mut [f64]| -> Result<()> {
+            let norm = length(sum);
+            ensure!(
+                norm > 0.,
+                "query embedding is zero for clip {}, try a different clip",
+                id + 1
+            );
+            let weight = if id < positive {
+                1. / positive as f64
+            } else {
+                -1. / negative as f64
+            };
+            for (dst, x) in direction.iter_mut().zip(sum) {
+                *dst += (*x / norm) * weight;
+                *x = 0.;
+            }
+            Ok(())
+        };
+        self.visit_embeddings_batch(
+            query.positive,
             WindowOptions {
                 stride: None,
                 ..windows
             },
-            |window| {
-                for (sum, x) in direction.iter_mut().zip(window.embedding) {
-                    *sum += f64::from(x);
+            |id, window| {
+                if id != previous {
+                    finish(previous, &mut sum)?;
+                    previous = id;
+                }
+                for (total, x) in sum.iter_mut().zip(window.embedding) {
+                    *total += f64::from(x);
                 }
                 Ok(())
             },
         )
         .context("embedding search query")?;
-        let norm = direction.iter().map(|x| x * x).sum::<f64>().sqrt();
-        ensure!(norm > 0., "query embedding is zero, try a different clip");
-        for x in &mut direction {
-            *x /= norm;
+        finish(previous, &mut sum)?;
+        if positive + negative > 1 {
+            let norm = length(&direction);
+            ensure!(
+                norm > 1e-8,
+                "query examples cancel out, choose more distinct clips"
+            );
+            for x in &mut direction {
+                *x /= norm;
+            }
         }
 
         Ok(Ranking {
             direction,
             limit: options.top_k,
+            per_recording: query.per_recording.filter(|&n| n < options.top_k),
             hits: Vec::new(),
         })
     }
@@ -251,6 +379,10 @@ impl Predictor {
         );
         Ok(())
     }
+}
+
+fn length(x: &[f64]) -> f64 {
+    x.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
 fn cosine(direction: &[f64], row: &[f32]) -> Option<f64> {

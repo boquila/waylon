@@ -62,7 +62,7 @@ pub use predictor::{Model, PredictOptions, Predictor, WindowOptions, WindowScore
 mod live;
 pub use live::{LiveStream, WindowPrediction};
 mod search;
-pub use search::{SearchIndex, SearchMatch, SearchOptions, recording_paths};
+pub use search::{SearchIndex, SearchMatch, SearchOptions, SearchQuery, recording_paths};
 
 #[cfg(feature = "gpu")]
 mod gpu;
