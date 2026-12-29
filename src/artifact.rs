@@ -14,7 +14,10 @@ use crate::{
 };
 use anyhow::{Context, ensure};
 use burn_pack::{Bytes, Reader, Writer};
-use burn_store::{ApplyResult, BurnpackStore, ModuleSnapshot, SafetensorsStore};
+use burn_store::{
+    ApplyResult, BurnpackStore, ModuleAdapter, ModuleContext, ModuleSnapshot, SafetensorsStore,
+    StoreTensor,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -372,6 +375,44 @@ fn load_reader(
     Ok((spec, net))
 }
 
+/// Check each weight during the writer's existing readback, before it publishes the file.
+pub(crate) struct FiniteWeights;
+
+impl ModuleAdapter for FiniteWeights {
+    fn adapt(&self, tensor: StoreTensor, _: ModuleContext<'_>) -> StoreTensor {
+        if tensor.dtype() != burn_pack::DType::F32 {
+            return tensor;
+        }
+        let tensor = tensor.into_pack();
+        burn_pack::Tensor::deferred(
+            tensor.name.clone(),
+            tensor.dtype,
+            tensor.shape.clone(),
+            tensor.param_id,
+            tensor.byte_len(),
+            move || {
+                let bytes = tensor.to_bytes()?;
+                let finite = bytes
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .fold(true, |ok, &word| ok & f32::from_le_bytes(word).is_finite());
+                if !finite {
+                    return Err(burn_pack::Error::ValidationError(
+                        "non-finite model weight".into(),
+                    ));
+                }
+                Ok(bytes)
+            },
+        )
+        .into()
+    }
+
+    fn clone_box(&self) -> Box<dyn ModuleAdapter> {
+        Box::new(Self)
+    }
+}
+
 pub(crate) fn save(net: &AudioNet, spec: &ModelSpec, path: &Path, replace: bool) -> Result<()> {
     spec.validate()?;
     if !replace {
@@ -385,7 +426,7 @@ pub(crate) fn save(net: &AudioNet, spec: &ModelSpec, path: &Path, replace: bool)
     // Optimizer identities are random and only belong in resumable checkpoints.
     // Omitting them makes identical inference snapshots byte-for-byte identical
     // and lets two independent fine-tunes allocate fresh parameter identities.
-    let mut tensors = net.collect(None, None, false);
+    let mut tensors = net.collect(None, Some(Box::new(FiniteWeights)), false);
     for tensor in &mut tensors {
         tensor.param_id = None;
     }
@@ -517,6 +558,13 @@ mod tests {
         let original = digest(&path)?;
         let (old_spec, old_net) = load(&path, &device)?;
         let (encoder_spec, encoder) = load_for(&path, &device, LoadTarget::Embeddings)?;
+        let mut invalid = old_net.clone();
+        let head = invalid.classifier.as_mut().unwrap();
+        head.weight = head.weight.clone().map(|w| w.mul_scalar(f32::NAN));
+        let error = save(&invalid, &old_spec, &path, true).unwrap_err();
+        assert!(format!("{error:#}").contains("non-finite model weight"));
+        assert_eq!(digest(&path)?, original);
+
         spec.class_names.push("c".into());
         save(&spec.init(&device)?.for_inference(), &spec, &path, true)?;
         assert_eq!(ModelSpec::from_burnpack(&path)?, spec);

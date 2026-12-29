@@ -95,10 +95,7 @@ pub fn distill(
         options.method == Method::Noise || options.inversion_steps > 0,
         "inversion steps must be positive"
     );
-    ensure!(
-        options.learning_rate.is_finite() && options.learning_rate > 0.,
-        "learning rate must be finite and positive"
-    );
+    crate::training::validate_learning_rate(options.learning_rate)?;
     let source = ModelSpec::from_burnpack(&teacher)?;
     ensure!(
         matches!(source.task, ModelTask::Classify | ModelTask::Tag),

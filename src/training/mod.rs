@@ -209,6 +209,16 @@ impl Default for TrainOptions {
     }
 }
 
+// Adam and AdamW apply their scalar updates to float32 model tensors.
+fn validate_learning_rate(rate: f64) -> Result<()> {
+    let rate = rate as f32;
+    ensure!(
+        rate.is_finite() && rate > 0.,
+        "learning rate must be finite and positive in float32"
+    );
+    Ok(())
+}
+
 impl TrainOptions {
     fn byol(&self) -> bool {
         self.objective == Some(PretrainObjective::Byol)
@@ -294,10 +304,7 @@ impl TrainOptions {
             self.batch_size.checked_mul(self.bag_size).is_some(),
             "batch size times bag-size overflows"
         );
-        ensure!(
-            self.learning_rate.is_finite() && self.learning_rate > 0.,
-            "learning rate must be finite and positive"
-        );
+        validate_learning_rate(self.learning_rate)?;
         ensure!(
             self.weight_decay.is_finite() && self.weight_decay >= 0.,
             "weight decay must be finite and non-negative"

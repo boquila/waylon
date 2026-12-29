@@ -24,7 +24,7 @@ const OPTIMIZER: &str = "optimizer.bpk";
 
 /// A completed epoch. Keeping the measured history together with the model lets
 /// a resumed run rebuild exactly the report that belongs to the restored epoch.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Epoch {
     pub epoch: usize,
     pub optimizer_steps: usize,
@@ -174,23 +174,26 @@ pub(super) fn save(
     let model = stage.path().join(MODEL);
     let opt = stage.path().join(OPTIMIZER);
     // Raw parameters and optimizer slots use the same persistent Burn parameter IDs.
-    let mut store =
-        BurnpackStore::from_file(&model).metadata("waylon.format", "waylon-training-v1");
-    net.save_into(&mut store)?;
+    let store = |path: &Path, format: &str| {
+        BurnpackStore::from_file(path)
+            .metadata("waylon.format", format)
+            .with_to_adapter(artifact::FiniteWeights)
+    };
+    net.save_into(&mut store(&model, "waylon-training-v1"))?;
     let ema_sha256 = if let Some(average) = ema {
         let path = stage.path().join(EMA);
-        let mut store = BurnpackStore::from_file(&path).metadata("waylon.format", "waylon-ema-v1");
-        average.0.save_into(&mut store)?;
+        average.0.save_into(&mut store(&path, "waylon-ema-v1"))?;
         Some(digest(&path)?)
     } else {
         None
     };
     let target_sha256 = if let Some(target) = target {
         let path = stage.path().join(TARGET);
-        let mut store =
-            BurnpackStore::from_file(&path).metadata("waylon.format", "waylon-target-v1");
         // Flush the target's independent normalization buffers.
-        target.0.valid().save_into(&mut store)?;
+        target
+            .0
+            .valid()
+            .save_into(&mut store(&path, "waylon-target-v1"))?;
         Some(digest(&path)?)
     } else {
         None
@@ -243,7 +246,7 @@ fn stage_copy(source: &Path, parent: &Path, options: &TrainOptions) -> Result<te
 fn best_manifest(path: &Path, state: &State) -> Result<Manifest> {
     let manifest = read_manifest(path)?;
     ensure!(
-        manifest.state.history.len() == state.best_epoch
+        manifest.state.history == state.history[..state.best_epoch]
             && manifest.state.best_epoch == state.best_epoch
             && manifest.state.options.byol() == state.options.byol()
             && manifest.state.options.ema == state.options.ema
@@ -262,13 +265,16 @@ pub(super) fn best_f1_settings(path: &Path, state: &State) -> Result<Option<Vali
     Ok(best_manifest(path, state)?.state.epoch_f1_settings())
 }
 
-/// Retain the earlier best for a branched run without trusting the source
-/// directory's name or any user-edited exports next to it.
-pub(super) fn copy_best(source: &Path, target: &Path, state: &State) -> Result<()> {
+/// Verify an earlier winner in place or copy it to a new run. When last won,
+/// it is also the recovery source for an interrupted promotion to best.
+pub(super) fn retain_best(source: &Path, target: &Path, state: &State) -> Result<()> {
     let parent = target.parent().context("missing checkpoint parent")?;
     fs::create_dir_all(parent)?;
-    let stage = stage_copy(source, parent, &state.options)?;
-    let manifest = best_manifest(stage.path(), state)?;
+    let stage = (source != target)
+        .then(|| stage_copy(source, parent, &state.options))
+        .transpose()?;
+    let path = stage.as_ref().map_or(source, |dir| dir.path());
+    let manifest = best_manifest(path, state)?;
     for (name, hash) in [
         (MODEL, Some(manifest.model_sha256)),
         (OPTIMIZER, Some(manifest.optimizer_sha256)),
@@ -277,12 +283,15 @@ pub(super) fn copy_best(source: &Path, target: &Path, state: &State) -> Result<(
     ] {
         if let Some(hash) = hash {
             ensure!(
-                digest(&stage.path().join(name))? == hash,
+                digest(&path.join(name))? == hash,
                 "best checkpoint has invalid {name}"
             );
         }
     }
-    commit(target, stage)
+    if let Some(stage) = stage {
+        commit(target, stage)?;
+    }
+    Ok(())
 }
 
 fn commit(root: &Path, stage: tempfile::TempDir) -> Result<()> {

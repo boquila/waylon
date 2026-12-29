@@ -84,6 +84,11 @@ fn check_background(options: &TrainOptions, dataset: &Dataset) -> Result<()> {
 
 fn checkpoint_dataset(state: &State) -> Result<Dataset> {
     let dataset = Dataset::for_training(&state.data, state.options.pretrain)?;
+    // Training targets index the saved head directly. Pretraining ignores labels.
+    ensure!(
+        state.spec.task == ModelTask::Embeddings || state.spec.class_names == dataset.class_names,
+        "checkpoint class names or order differ from the training dataset"
+    );
     if checkpoint::fingerprint(&dataset)? == state.dataset_fingerprint {
         return Ok(dataset);
     }
@@ -181,25 +186,9 @@ fn restore(
         original.to_owned()
     } else {
         // Continuing from a previous best must not discard later progress.
-        let root = new_run_path(&request.run_root, &request.name, request.dry_run)?;
-        // When branching from last, the best weights can predate the restored
-        // epoch. Keep their full optimizer state even if the new run never wins.
-        let best = parent.join("best");
-        if !request.dry_run
-            && state.best_epoch != 0
-            && state.best_epoch < last_epoch
-            && best.exists()
-        {
-            let target = root.join("checkpoints/best");
-            checkpoint::copy_best(&best, &target, &state)?;
-            if state.options.export_artifacts {
-                fs::create_dir_all(root.join("exports"))?;
-                export(target, root.join("exports/best.bpk"))?;
-            }
-        }
-        root
+        new_run_path(&request.run_root, &request.name, request.dry_run)?
     };
-    Ok(Run {
+    let mut run = Run {
         state,
         model,
         ema,
@@ -208,7 +197,54 @@ fn restore(
         dataset,
         root,
         previous_reports: Some(original.to_owned()),
-    })
+    };
+    if !request.dry_run && run.state.best_epoch != 0 {
+        restore_best(&mut run, &checkpoint, notify)?;
+    }
+    Ok(run)
+}
+
+fn restore_best(
+    run: &mut Run,
+    restored: &Path,
+    notify: &mut dyn FnMut(TrainingEvent<'_>) -> Result<()>,
+) -> Result<()> {
+    let state = &mut run.state;
+    let best = run.root.join("checkpoints/best");
+    let historical = restored.with_file_name("best");
+    // Saving commits last before best and its export. Finish that promotion
+    // before another epoch can overwrite the only copy of the winning weights.
+    if state.best_epoch == state.history.len() {
+        checkpoint::retain_best(restored, &best, state)?;
+    } else if historical.try_exists()? {
+        checkpoint::retain_best(&historical, &best, state)?;
+    } else {
+        notify(TrainingEvent::Notice {
+            message: "Previous best checkpoint missing. Using the restored epoch as the new baseline.",
+        })?;
+        state.best_epoch = state.history.len();
+        state.last_gain_epoch = state.best_epoch;
+        // Record the new baseline in last too, in case this resume is interrupted.
+        checkpoint::save(
+            &run.root.join("checkpoints/last"),
+            true,
+            state,
+            &run.model,
+            run.ema.as_ref(),
+            run.target.as_ref(),
+            &run.optimizer,
+        )?;
+    }
+    if state.options.export_artifacts {
+        let output = run.root.join("exports/best.bpk");
+        if state.best_epoch == state.history.len() {
+            let snapshot = ema::snapshot(&run.model, run.ema.as_ref());
+            artifact::save(&snapshot, &state.export_spec(), &output, true)?;
+        } else {
+            export_weights(&best, &output, true)?;
+        }
+    }
+    Ok(())
 }
 
 fn initialize(
@@ -553,33 +589,6 @@ fn train_inner(
             &state,
             &device,
         )?);
-        if state.best_epoch > 0 && !root.join("checkpoints/best").exists() {
-            if state.best_epoch != state.history.len() {
-                notify(TrainingEvent::Notice {
-                    message: "Previous best checkpoint missing. Using the restored epoch as the new baseline.",
-                })?;
-                state.best_epoch = state.history.len();
-                state.last_gain_epoch = state.best_epoch;
-            }
-            checkpoint::save(
-                &root.join("checkpoints/best"),
-                false,
-                &state,
-                &model,
-                ema.as_ref(),
-                target.as_ref(),
-                &optimizer,
-            )?;
-            if options.export_artifacts {
-                fs::create_dir_all(root.join("exports"))?;
-                artifact::save(
-                    &ema::snapshot(&model, ema.as_ref()),
-                    &state.export_spec(),
-                    &root.join("exports/best.bpk"),
-                    true,
-                )?;
-            }
-        }
     }
     let mut validation_cache =
         crate::predictor::ValidationCache::new(loader.validation_budget(options));
@@ -606,6 +615,7 @@ fn train_inner(
             order.pop();
         }
         let lr = rate(options, epoch);
+        super::validate_learning_rate(lr)?;
         ad.seed(options.seed.wrapping_add(epoch as u64));
         let mut loss_sum = 0.;
         let mut seen = 0;
@@ -799,12 +809,6 @@ fn train_inner(
     }
     if let Some(reports) = &reports {
         let best_model = root.join("exports/best.bpk");
-        // A resume may start with only the checkpoint directory. If no new
-        // epoch won, restore the historical best before reporting its path.
-        if options.export_artifacts && !best_model.is_file() {
-            export(root.join("checkpoints/best"), &best_model)
-                .context("restoring the best model export")?;
-        }
         reports.finish(&root, &state)?;
         notify(TrainingEvent::Finish {
             run_dir: &root,
@@ -836,9 +840,13 @@ fn rate(options: &TrainOptions, epoch: usize) -> f64 {
 
 /// Export an inference-only Burnpack, preserving the best model's frontend.
 pub fn export(checkpoint: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<PathBuf> {
-    let (state, model) = checkpoint::load_for_inference(checkpoint.as_ref(), &Device::flex())?;
-    artifact::save(&model, &state.export_spec(), output.as_ref(), false)?;
+    export_weights(checkpoint.as_ref(), output.as_ref(), false)?;
     Ok(output.as_ref().to_owned())
+}
+
+fn export_weights(checkpoint: &Path, output: &Path, replace: bool) -> Result<()> {
+    let (state, model) = checkpoint::load_for_inference(checkpoint, &Device::flex())?;
+    artifact::save(&model, &state.export_spec(), output, replace)
 }
 
 #[derive(Clone, Debug)]
