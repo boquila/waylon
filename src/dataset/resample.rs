@@ -107,9 +107,7 @@ impl ResampleReport {
                 .checked_sub(block.len())
                 .context("audio exceeds WAV size limit")?;
             if let Some(writer) = &mut writer {
-                for &sample in block {
-                    writer.write_sample(sample)?;
-                }
+                writer.write_samples(block)?;
             }
             Ok(())
         })?;

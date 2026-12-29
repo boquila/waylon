@@ -125,16 +125,12 @@ impl<'a> Prefix<'a> {
             while remaining > 0 {
                 let count = remaining.min(self.bytes.len() / 4);
                 self.pcm.read_exact(&mut self.bytes[..count * 4])?;
-                for bytes in &self.bytes.as_chunks::<4>().0[..count] {
-                    writer.write_sample(f32::from_le_bytes(*bytes))?;
-                }
+                writer.write_le(&self.bytes[..count * 4])?;
                 remaining -= count;
             }
         }
         if end > offset {
-            for &sample in &packet[start.saturating_sub(offset)..end - offset] {
-                writer.write_sample(sample)?;
-            }
+            writer.write_samples(&packet[start.saturating_sub(offset)..end - offset])?;
         }
         writer.finalize()?;
         Ok(())

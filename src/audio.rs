@@ -9,24 +9,11 @@ use crate::Result;
 
 mod decode;
 mod stream;
+mod wav;
 
 pub use stream::{AudioInfo, StreamWindow};
 
-pub(crate) const MAX_WAV_SAMPLES: usize = (u32::MAX as usize - 128) / 4;
-
-pub(crate) fn create_wav(
-    path: &Path,
-    sample_rate: u32,
-) -> Result<hound::WavWriter<std::io::BufWriter<std::fs::File>>> {
-    ensure!(sample_rate <= u32::MAX / 4, "WAV byte rate overflows");
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate,
-        bits_per_sample: 32,
-        sample_format: hound::SampleFormat::Float,
-    };
-    Ok(hound::WavWriter::create(path, spec)?)
-}
+pub(crate) use wav::{MAX_WAV_SAMPLES, create_wav};
 
 /// File extensions considered when scanning directories. Actual decoding probes the content.
 pub const AUDIO_EXTENSIONS: &[&str] = &[
@@ -91,9 +78,7 @@ impl Audio {
             "audio exceeds WAV size limit"
         );
         let mut writer = create_wav(path.as_ref(), self.sample_rate)?;
-        for &sample in &self.samples {
-            writer.write_sample(sample)?;
-        }
+        writer.write_samples(&self.samples)?;
         writer.finalize()?;
         Ok(())
     }

@@ -6760,6 +6760,7 @@ dependencies = [
  "burn-pack",
  "burn-store",
  "burn-wgpu",
+ "bytemuck",
  "clap",
  "csv",
  "cubecl",
