@@ -356,6 +356,31 @@ impl Predictor {
     pub const fn options(&self) -> PredictOptions {
         self.options
     }
+    /// Reuse the operating point chosen on the validation split. Tags use the
+    /// maximum over all windows. The batch size remains under caller control.
+    ///
+    /// ```no_run
+    /// # fn main() -> waylon::Result<()> {
+    /// let model = waylon::Model::new("best.bpk")?;
+    /// let (predictor, windows) = model.at_best_f1()?;
+    /// let prediction = predictor.inference_with("recording.wav", windows)?;
+    /// # Ok(()) }
+    /// ```
+    pub fn at_best_f1(&self) -> Result<(Self, WindowOptions)> {
+        let settings = self.spec.best_f1_settings()?;
+        let predictor = self.with_thresholds(PredictOptions {
+            confidence: settings.confidence,
+            iou: settings.iou,
+        })?;
+        let windows = WindowOptions {
+            aggregate: self.task() == ModelTask::Tag,
+            median_frames: settings.median_frames,
+            trim_overlap: settings.trim_overlap,
+            max_detections: settings.max_detections,
+            ..Default::default()
+        };
+        Ok((predictor, windows))
+    }
     /// Share the loaded tensors while changing postprocessing thresholds.
     pub fn with_thresholds(&self, options: PredictOptions) -> Result<Self> {
         Ok(Self {

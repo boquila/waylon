@@ -13,7 +13,7 @@ Use `--batch -1` for AutoBatch or `--json` for live metrics.
 
 For rare classes try `--balance 0.5`. For sparse tags or segments try `--asymmetric`.
 
-Use `--select best-f1` to choose the epoch and confidence cutoff on validation.
+Use `--select best-f1` to pick the epoch by validation F1. Reuse its cutoff and event settings with `predict --best-f1` or `val --split test --best-f1`.
 
 For scratch training, try `--window-size 2 --n-bins 96 --compression pcen`. Pretrained models keep their audio settings.
 

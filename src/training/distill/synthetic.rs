@@ -108,6 +108,7 @@ pub fn distill(
         architecture: student,
         prototypes: 0,
         folded_batch_norm: false,
+        best_f1_settings: None,
         ..source.clone()
     };
     let teacher = Teacher::load(teacher.as_ref(), &spec, &device, options.temperature)?;

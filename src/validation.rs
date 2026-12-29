@@ -96,6 +96,31 @@ impl Default for ValidationOptions {
     }
 }
 
+impl ValidationOptions {
+    pub(crate) fn check(&self, task: ModelTask) -> Result<()> {
+        ensure!(self.batch > 0, "validation batch size must be positive");
+        PredictOptions {
+            confidence: self.confidence,
+            iou: self.iou,
+        }
+        .validate()?;
+        crate::predictor::validate_median(task, self.median_frames)?;
+        ensure!(
+            self.max_detections != Some(0),
+            "max-detections must be positive"
+        );
+        ensure!(
+            self.max_detections.is_none() || task == ModelTask::Detect,
+            "--max-detections requires detection output"
+        );
+        ensure!(
+            !self.trim_overlap || task == ModelTask::Detect,
+            "--trim-overlap requires detection output"
+        );
+        Ok(())
+    }
+}
+
 /// Validate a supervised model with its saved frontend.
 ///
 /// Class names must match exactly, though the orders may differ. Classification
@@ -120,22 +145,8 @@ pub(crate) fn validate_by(
     options: ValidationOptions,
     mut scores: impl FnMut(&[Recording], WindowOptions, &mut ScoreVisitor<'_>) -> Result<Vec<AudioInfo>>,
 ) -> Result<ValidationMetrics> {
-    ensure!(options.batch > 0, "validation batch size must be positive");
-    PredictOptions {
-        confidence: options.confidence,
-        iou: options.iou,
-    }
-    .validate()?;
     let task = predictor.task();
-    crate::predictor::validate_median(task, options.median_frames)?;
-    ensure!(
-        options.max_detections.is_none() || task == ModelTask::Detect,
-        "--max-detections requires detection output"
-    );
-    ensure!(
-        !options.trim_overlap || task == ModelTask::Detect,
-        "--trim-overlap requires detection output"
-    );
+    options.check(task)?;
     ensure!(
         task == dataset.task,
         "{task} model cannot evaluate a {} dataset",

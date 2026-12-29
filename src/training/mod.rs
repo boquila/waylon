@@ -22,8 +22,9 @@ pub use evaluate::{SelectionMetric, ValidationSummary, evaluate};
 pub use events::TrainingEvent;
 pub use input::AudioOverrides;
 pub use runtime::{
-    ValidationSource, checkpoint_validation_options, checkpoint_validation_settings, export, train,
-    train_on_device, train_with, validate, validate_with_options,
+    ValidationSource, checkpoint_best_f1_settings, checkpoint_validation_options,
+    checkpoint_validation_settings, export, train, train_on_device, train_with, validate,
+    validate_with_options,
 };
 pub(crate) use transfer::linear as transfer_linear;
 

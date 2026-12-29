@@ -64,6 +64,19 @@ impl SelectionMetric {
 }
 
 impl TrainOptions {
+    /// Score validation recordings with the same settings as a training epoch.
+    pub fn validation_options(&self) -> ValidationOptions {
+        ValidationOptions {
+            batch: self.batch_size,
+            confidence: self.val_confidence,
+            median_frames: self.median_frames,
+            iou: self.val_iou,
+            max_detections: self.max_detections,
+            trim_overlap: self.trim_overlap,
+            ..Default::default()
+        }
+    }
+
     /// Field maximized during training, or negative training loss without validation.
     pub fn selection_metric(&self, task: ModelTask) -> &'static str {
         if self.validation_enabled {

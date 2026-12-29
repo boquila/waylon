@@ -15,7 +15,7 @@ use crate::{
     Device, ModelSpec, ModelTask, PredictOptions, Predictor, Result, artifact,
     dataset::{Dataset, recording_id},
     models::AudioNet,
-    validation::{Split, ValidationOptions},
+    validation::ValidationOptions,
 };
 use anyhow::{Context, ensure};
 use burn::{
@@ -364,6 +364,7 @@ fn initialize(
         options,
         history: vec![],
         best_epoch: 0,
+        epoch_confidence: None,
         last_gain_epoch: 0,
         retrieval_group_size: (task == ModelTask::Embeddings).then_some(RETRIEVAL_GROUP),
     };
@@ -567,7 +568,7 @@ fn train_inner(
                 fs::create_dir_all(root.join("exports"))?;
                 artifact::save(
                     &ema::snapshot(&model, ema.as_ref()),
-                    &state.spec,
+                    &state.export_spec(),
                     &root.join("exports/best.bpk"),
                     true,
                 )?;
@@ -698,17 +699,7 @@ fn train_inner(
                 PredictOptions::default(),
                 device.clone(),
             )?;
-            let validation = ValidationOptions {
-                batch: options.batch_size,
-                stride: None,
-                confidence: options.val_confidence,
-                median_frames: options.median_frames,
-                iou: options.val_iou,
-                max_detections: options.max_detections,
-                rolling_floor: false,
-                trim_overlap: options.trim_overlap,
-                split: Split::Val,
-            };
+            let validation = options.validation_options();
             Some(match &mut validation_cache {
                 Some(cache) => {
                     ValidationSummary::Supervised(cache.evaluate(&predictor, &dataset, validation)?)
@@ -719,6 +710,10 @@ fn train_inner(
             })
         } else {
             None
+        };
+        state.epoch_confidence = match &metrics {
+            Some(ValidationSummary::Supervised(scores)) => scores.best_confidence,
+            _ => None,
         };
         let fitness = match &metrics {
             Some(summary) => summary.fitness_with(options.select)?,
@@ -769,7 +764,7 @@ fn train_inner(
                 let exports = root.join("exports");
                 fs::create_dir_all(&exports)?;
                 let last = exports.join("last.bpk");
-                artifact::save(&snapshot, &state.spec, &last, true)?;
+                artifact::save(&snapshot, &state.export_spec(), &last, true)?;
                 if improved {
                     let best = tempfile::NamedTempFile::new_in(&exports)?.into_temp_path();
                     fs::copy(&last, &best)?;
@@ -829,7 +824,7 @@ fn rate(options: &TrainOptions, epoch: usize) -> f64 {
 /// Export an inference-only Burnpack, preserving the best model's frontend.
 pub fn export(checkpoint: impl AsRef<Path>, output: impl AsRef<Path>) -> Result<PathBuf> {
     let (state, model) = checkpoint::load_for_inference(checkpoint.as_ref(), &Device::flex())?;
-    artifact::save(&model, &state.spec, output.as_ref(), false)?;
+    artifact::save(&model, &state.export_spec(), output.as_ref(), false)?;
     Ok(output.as_ref().to_owned())
 }
 
@@ -848,21 +843,14 @@ pub fn checkpoint_validation_options(path: impl AsRef<Path>) -> Result<Validatio
 pub fn checkpoint_validation_settings(
     path: impl AsRef<Path>,
 ) -> Result<(ModelTask, ValidationOptions)> {
-    let (task, options) = checkpoint::read_validation(path.as_ref())?;
-    Ok((
-        task,
-        ValidationOptions {
-            batch: options.batch_size,
-            stride: None,
-            confidence: options.val_confidence,
-            median_frames: options.median_frames,
-            iou: options.val_iou,
-            max_detections: options.max_detections,
-            rolling_floor: false,
-            trim_overlap: options.trim_overlap,
-            split: Split::Val,
-        },
-    ))
+    checkpoint::read_validation(path.as_ref(), false)
+}
+
+/// Read the task and the settings at this epoch's peak validation F1.
+pub fn checkpoint_best_f1_settings(
+    path: impl AsRef<Path>,
+) -> Result<(ModelTask, ValidationOptions)> {
+    checkpoint::read_validation(path.as_ref(), true)
 }
 
 pub fn validate(checkpoint: PathBuf) -> Result<ValidationSummary> {

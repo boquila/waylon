@@ -60,6 +60,12 @@ pub struct PredictArgs {
     /// Minimum probability to report. Defaults to 0 for classes and 0.25 for tags and events.
     #[arg(long)]
     confidence: Option<f32>,
+    /// Use the model's best validation F1 cutoff and matching aggregation or event settings.
+    #[arg(long, conflicts_with_all = [
+        "confidence", "stride", "iou", "median_frames", "max_detections", "trim_overlap",
+        "rolling_floor", "scores", "embeddings", "patch_embeddings",
+    ])]
+    best_f1: bool,
     /// Smooth stitched segmentation scores with an odd median width (1–255 frames).
     #[arg(
         long,
@@ -278,18 +284,28 @@ impl PredictArgs {
                 "Raven requires detection results"
             );
         }
+        let defaults = if self.best_f1 {
+            let (selected, windows) = predictor.at_best_f1()?;
+            predictor = selected;
+            windows
+        } else {
+            WindowOptions {
+                stride: self.stride,
+                confidence: self.confidence,
+                median_frames: self.median_frames,
+                aggregate: self.aggregate,
+                rolling_floor: self.rolling_floor,
+                max_detections: self.max_detections.map(NonZeroUsize::get),
+                trim_overlap: self.trim_overlap,
+                embeddings: self.embeddings,
+                patch_embeddings: self.patch_embeddings,
+                ..Default::default()
+            }
+        };
         let windows = WindowOptions {
             batch: self.batch.get(),
-            stride: self.stride,
             top_k: self.top_k.map(NonZeroUsize::get),
-            confidence: self.confidence,
-            median_frames: self.median_frames,
-            aggregate: self.aggregate,
-            rolling_floor: self.rolling_floor,
-            max_detections: self.max_detections.map(NonZeroUsize::get),
-            trim_overlap: self.trim_overlap,
-            embeddings: self.embeddings,
-            patch_embeddings: self.patch_embeddings,
+            ..defaults
         };
         ensure!(
             folder || !(self.skip_errors || self.skip_existing),
@@ -373,7 +389,7 @@ impl PredictArgs {
         }
         let files = FileOptions {
             format,
-            aggregate: self.aggregate,
+            aggregate: windows.aggregate,
             include_empty: self.include_empty,
         };
         let run = |writer: Option<&mut dyn Write>| -> Result<()> {

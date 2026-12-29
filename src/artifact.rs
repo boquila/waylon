@@ -10,6 +10,7 @@ use crate::{
     AudioConfig, Device, ModelId, ModelTask, Result,
     features::{Compression, Framing},
     models::AudioNet,
+    validation::{Split, ValidationOptions},
 };
 use anyhow::{Context, ensure};
 use burn_pack::{Bytes, Reader, Writer};
@@ -43,6 +44,10 @@ pub struct ModelSpec {
     /// weights. Its stored moments are affine constants, not training data.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub folded_batch_norm: bool,
+    /// Settings for this epoch's highest validation F1. Absent without a true
+    /// positive or for checkpoints packed without validation. Always opt-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub best_f1_settings: Option<ValidationOptions>,
 }
 
 impl ModelId {
@@ -105,12 +110,25 @@ impl ModelSpec {
             audio: architecture.audio_config(),
             prototypes: 0,
             folded_batch_norm: false,
+            best_f1_settings: None,
         }
     }
 
     /// Reject mismatched class tables, tasks and spectrogram dimensions.
     pub fn validate(&self) -> Result<()> {
         self.audio.validate()?;
+        if let Some(settings) = self.best_f1_settings {
+            ensure!(
+                matches!(
+                    self.task,
+                    ModelTask::Tag | ModelTask::Detect | ModelTask::Segment
+                ) && settings.split == Split::Val
+                    && settings.stride.is_none()
+                    && !settings.rolling_floor,
+                "expected validation settings at the model's training stride"
+            );
+            settings.check(self.task)?;
+        }
         self.architecture.check_frontend(&self.audio)?;
         ensure!(
             self.task != ModelTask::Detect || self.audio.compression != Compression::DualPower,
@@ -127,6 +145,15 @@ impl ModelSpec {
         }
         self.architecture
             .check_head(self.task, self.class_names.len(), self.prototypes)
+    }
+
+    /// Read the threshold, smoothing and suppression settings selected on
+    /// validation. Set [`ValidationOptions::split`] to [`Split::Test`] to
+    /// measure held-out accuracy without tuning again.
+    pub fn best_f1_settings(&self) -> Result<ValidationOptions> {
+        self.best_f1_settings.context(
+            "no validation cutoff saved for this model. Use --confidence with an explicit value",
+        )
     }
 
     /// Read the manifest without materializing model tensors.
@@ -269,6 +296,7 @@ fn load_reader(
     if encoder_only {
         net = net.into_embeddings();
         spec.task = ModelTask::Embeddings;
+        spec.best_f1_settings = None;
         spec.class_names = Vec::new();
         spec.prototypes = 0;
     }

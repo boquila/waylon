@@ -402,6 +402,12 @@ pub struct ValArgs {
     /// Tag or event threshold for precision and recall. Defaults to the checkpoint or 0.25.
     #[arg(long)]
     confidence: Option<f32>,
+    /// Reuse this epoch's validation cutoff and event settings, including on --split test.
+    #[arg(long, conflicts_with_all = [
+        "confidence", "stride", "iou", "median_frames", "max_detections", "trim_overlap",
+        "rolling_floor",
+    ])]
+    best_f1: bool,
     /// Smooth segmentation scores with an odd median width (1–255 frames).
     #[arg(long, hide_short_help = true)]
     median_frames: Option<usize>,
@@ -425,7 +431,11 @@ pub struct ValArgs {
 impl ValArgs {
     pub fn run(self) -> Result<()> {
         let (source, task, defaults) = if let Some(path) = self.checkpoint {
-            let (task, defaults) = runtime::checkpoint_validation_settings(&path)?;
+            let (task, defaults) = if self.best_f1 {
+                runtime::checkpoint_best_f1_settings(&path)?
+            } else {
+                runtime::checkpoint_validation_settings(&path)?
+            };
             (ValidationSource::Checkpoint(path), task, defaults)
         } else {
             let data = self.data.context("missing --data")?;
@@ -435,13 +445,18 @@ impl ValArgs {
                 pretrained: self.pretrained,
             }
             .resolve(!self.json)?;
-            let task = ModelSpec::from_burnpack(&model)?.task;
+            let spec = ModelSpec::from_burnpack(&model)?;
+            let defaults = if self.best_f1 {
+                spec.best_f1_settings()?
+            } else {
+                ValidationOptions::default()
+            };
             (
                 ValidationSource::Model { model, data },
-                task,
+                spec.task,
                 ValidationOptions {
                     batch: 8,
-                    ..Default::default()
+                    ..defaults
                 },
             )
         };

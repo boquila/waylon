@@ -448,6 +448,64 @@ fn independent_tags_and_checkpoint_operating_point() -> Result<()> {
     assert_eq!(tuned["f1"], v["best_f1"]);
     assert_eq!(tuned["map"], v["map"]);
     assert_eq!(
+        tuned,
+        json(p.run(&["val", "--checkpoint", CHECKPOINT, "--best-f1", "--json"]))
+    );
+    assert_eq!(
+        tuned,
+        json(p.run(&[
+            "val",
+            "--model",
+            MODEL,
+            "--data",
+            DATA,
+            "--best-f1",
+            "--json"
+        ]))
+    );
+    fs::write(
+        p.path().join("demo/test.yaml"),
+        "task: tag\nnames: [low, high]\ntest: val.csv\n",
+    )?;
+    let held = json(p.run(&[
+        "val",
+        "--model",
+        MODEL,
+        "--data",
+        "demo/test.yaml",
+        "--split",
+        "test",
+        "--best-f1",
+        "--json",
+    ]));
+    assert_eq!(held["f1"], tuned["f1"]);
+    assert_eq!(held["confidence"], tuned["confidence"]);
+    assert!(held.get("best_f1").is_none() && held.get("best_confidence").is_none());
+    let query = [
+        "predict",
+        "--model",
+        MODEL,
+        "--source",
+        "demo/val/002.wav",
+        "--json",
+    ];
+    assert_eq!(
+        p.run(&[&query[..], &["--best-f1"]].concat()),
+        p.run(
+            &[
+                &query[..],
+                &["--confidence", &cutoff.to_string(), "--aggregate"]
+            ]
+            .concat()
+        )
+    );
+    assert_eq!(
+        p.invoke(&[&query[..], &["--best-f1", "--confidence", "0.1"]].concat())
+            .status
+            .code(),
+        Some(2)
+    );
+    assert_eq!(
         json(p.run(&[
             "val",
             "--checkpoint",
@@ -467,6 +525,21 @@ fn independent_tags_and_checkpoint_operating_point() -> Result<()> {
         },
     )?;
     assert_eq!(all.inference(&source)?.tags().unwrap().len(), 2);
+    let (selected, windows) = all.at_best_f1()?;
+    assert!(windows.aggregate);
+    assert_eq!(selected.options().confidence, cutoff);
+    assert_eq!(all.options().confidence, 0.);
+    assert_eq!(
+        selected.inference_with(&source, windows)?,
+        all.inference_with(
+            &source,
+            WindowOptions {
+                confidence: Some(cutoff),
+                aggregate: true,
+                ..Default::default()
+            }
+        )?
+    );
     let none = all.with_thresholds(PredictOptions {
         confidence: 1.,
         ..Default::default()
@@ -502,6 +575,11 @@ fn resuming_without_validation_starts_a_loss_baseline() -> Result<()> {
         "1",
     ]);
     let previous = fs::read(p.path().join(MODEL))?;
+    reject(
+        &p,
+        &["predict", "--model", MODEL, "--source", CLASS, "--best-f1"],
+        "no validation cutoff",
+    );
     let validation = fs::read(p.path().join("runs/train/validation.jsonl"))?;
     reject(
         &p,

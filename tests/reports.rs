@@ -174,6 +174,40 @@ fn selected_metric_tracks_one_training_trajectory_and_survives_resume() -> Resul
         summary["best_confidence"],
         validation[best]["metrics"]["best_confidence"]
     );
+    let artifact = root.join("exports/best.bpk");
+    let model = waylon::Model::new(&artifact)?;
+    let (predictor, windows) = model.at_best_f1()?;
+    assert_eq!(windows.median_frames, 3);
+    assert_eq!(
+        predictor.options().confidence,
+        summary["best_confidence"].as_f64().unwrap() as f32
+    );
+    let exported = root.join("from-checkpoint.bpk");
+    waylon::training::export(root.join("checkpoints/best"), &exported)?;
+    assert_eq!(fs::read(&exported)?, fs::read(&artifact)?);
+    let prediction = [
+        "predict",
+        "--model",
+        "runs/events/exports/best.bpk",
+        "--source",
+        "demo/val",
+        "--json",
+    ];
+    assert_eq!(
+        p.run(&[&prediction[..], &["--best-f1"]].concat()),
+        p.run(
+            &[
+                &prediction[..],
+                &[
+                    "--confidence",
+                    &predictor.options().confidence.to_string(),
+                    "--median-frames",
+                    "3"
+                ]
+            ]
+            .concat()
+        )
+    );
     p.run(&[
         "train",
         "--resume",
@@ -186,6 +220,11 @@ fn selected_metric_tracks_one_training_trajectory_and_survives_resume() -> Resul
     assert_eq!(summary["selection_metric"], "negative_loss");
     assert_eq!(summary["best_epoch"], 4);
     assert!(summary["best_confidence"].is_null());
+    assert!(
+        waylon::ModelSpec::from_burnpack(&artifact)?
+            .best_f1_settings
+            .is_none()
+    );
     Ok(())
 }
 

@@ -397,7 +397,15 @@ fn run(Args { command, threads }: Args) -> Result<()> {
                     spec.audio.stride,
                     spec.audio.n_bins,
                     spec.audio.frames()
-                )
+                )?;
+                if let Some(settings) = spec.best_f1_settings {
+                    writeln!(
+                        out,
+                        "Validation cutoff  {}  (use --best-f1)",
+                        settings.confidence
+                    )?;
+                }
+                Ok(())
             })?;
         }
     }
