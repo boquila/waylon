@@ -3,6 +3,8 @@
 //! Input and spatial output use [batch, channels, frequency, time]. A valid
 //! stride-two stem is followed by seven MBConv stages with SAME_UPPER padding.
 //! Keep the spatial map until after the task head has chosen its pooling.
+//! See the [B3 reference](https://github.com/google-research/perch/blob/main/chirp/models/perch_2.py)
+//! and [prototype head](https://github.com/google-research/perch/blob/main/chirp/models/heads.py).
 
 use burn::{
     module::{Module, Param},
@@ -65,13 +67,13 @@ impl Variant {
 }
 
 #[derive(Module, Debug)]
-struct ConvNorm {
+pub(super) struct ConvNorm {
     conv: Conv2d,
     bn: BatchNorm,
 }
 
 impl ConvNorm {
-    fn new(config: Conv2dConfig, device: &Device) -> Self {
+    pub(super) fn new(config: Conv2dConfig, device: &Device) -> Self {
         let out = config.channels[1];
         Self {
             conv: config.with_bias(false).init(device),
@@ -79,17 +81,17 @@ impl ConvNorm {
         }
     }
 
-    fn pointwise(input: usize, output: usize, device: &Device) -> Self {
+    pub(super) fn pointwise(input: usize, output: usize, device: &Device) -> Self {
         Self::new(Conv2dConfig::new([input, output], [1, 1]), device)
     }
 
-    fn forward(&self, x: Tensor<4>) -> Tensor<4> {
+    pub(super) fn forward(&self, x: Tensor<4>) -> Tensor<4> {
         self.bn.forward(self.conv.forward(x))
     }
 }
 
 #[derive(Module, Debug)]
-struct MbConv {
+pub(super) struct MbConv {
     expand: Option<ConvNorm>,
     depthwise: ConvNorm,
     reduce: Linear,
@@ -100,7 +102,32 @@ struct MbConv {
 }
 
 impl MbConv {
-    fn forward(&self, input: Tensor<4>) -> Tensor<4> {
+    pub(super) fn new(
+        input: usize,
+        output: usize,
+        expanded: usize,
+        kernel: usize,
+        stride: usize,
+        drop_rate: f64,
+        device: &Device,
+    ) -> Self {
+        let depthwise = Conv2dConfig::new([expanded, expanded], [kernel, kernel])
+            .with_groups(expanded)
+            .with_stride([stride, stride])
+            .with_padding(PaddingConfig2d::Same);
+        let squeeze = input / 4;
+        Self {
+            expand: (expanded != input).then(|| ConvNorm::pointwise(input, expanded, device)),
+            depthwise: ConvNorm::new(depthwise, device),
+            reduce: LinearConfig::new(expanded, squeeze).init(device),
+            excite: LinearConfig::new(squeeze, expanded).init(device),
+            project: ConvNorm::pointwise(expanded, output, device),
+            residual: stride == 1 && input == output,
+            drop_path: DropoutConfig::new(drop_rate).init(),
+        }
+    }
+
+    pub(super) fn forward(&self, input: Tensor<4>) -> Tensor<4> {
         let mut x = input.clone();
         if let Some(expand) = &self.expand {
             x = silu(expand.forward(x));
@@ -120,7 +147,10 @@ impl MbConv {
 
         if self.residual {
             // Stochastic depth drops an entire branch separately for each clip.
-            if x.device().is_autodiff() && self.drop_path.training.is_enabled() {
+            if self.drop_path.prob > 0.
+                && x.device().is_autodiff()
+                && self.drop_path.training.is_enabled()
+            {
                 let keep = self
                     .drop_path
                     .forward(Tensor::<4>::ones([batch, 1, 1, 1], &x.device()));
@@ -159,20 +189,9 @@ impl EfficientNet {
                     1
                 };
                 let expanded = if stage == 0 { channels } else { channels * 6 };
-                let depthwise = Conv2dConfig::new([expanded, expanded], [kernel, kernel])
-                    .with_groups(expanded)
-                    .with_stride([stride, stride])
-                    .with_padding(PaddingConfig2d::Same);
-                let squeeze = channels / 4;
-                blocks.push(MbConv {
-                    expand: (stage != 0).then(|| ConvNorm::pointwise(channels, expanded, device)),
-                    depthwise: ConvNorm::new(depthwise, device),
-                    reduce: LinearConfig::new(expanded, squeeze).init(device),
-                    excite: LinearConfig::new(squeeze, expanded).init(device),
-                    project: ConvNorm::pointwise(expanded, output, device),
-                    residual: stride == 1 && channels == output,
-                    drop_path: DropoutConfig::new(0.2).init(),
-                });
+                blocks.push(MbConv::new(
+                    channels, output, expanded, kernel, stride, 0.2, device,
+                ));
                 channels = output;
             }
         }

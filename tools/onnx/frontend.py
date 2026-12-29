@@ -74,7 +74,7 @@ def frontend(g, x, spec, info):
         integers(config["n_fft"]),
         onesided=1,
     )
-    reduce = "ReduceSumSquare" if compression == "decibels" else "ReduceL2"
+    reduce = "ReduceSumSquare" if compression in ("decibels", "db-image") else "ReduceL2"
     spectrum = g.op(reduce, stft, axes=[-1], keepdims=0)
     if denoise:
         # PCEN runs on contiguous FFT bins before resizing to the detector grid.
@@ -85,9 +85,12 @@ def frontend(g, x, spec, info):
         bins = end - start
         bands = g.op("Slice", spectrum, integers([start]), integers([end]), integers([2]))
     else:
-        bins = config["n_bins"]
+        bins = 128 if compression == "db-image" else config["n_bins"]
         filters = np.asarray(info["filterbank"], np.float32).reshape(bins, -1)
         bands = g.op("MatMul", spectrum, floats(filters.T))
+    if compression == "db-image":
+        from frontend_v2 import db_image
+        return db_image(g, bands, spec, info)
     if compression == "pcen" or denoise:
         features = _pcen(g, bands, bins, info["pcen_coefficient"], denoise)
     else:

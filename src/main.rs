@@ -2,12 +2,18 @@ use clap::{Parser, Subcommand};
 use std::{path::PathBuf, process::ExitCode};
 use waylon::{ModelId, ModelSpec, Result};
 
+#[cfg(feature = "training")]
+mod autobatch;
+mod bench_cli;
 mod data_cli;
 mod predict_cli;
 #[cfg(feature = "training")]
 mod train_cli;
 
-#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 enum DeviceSelection {
     Cpu,
     Gpu,
@@ -38,6 +44,9 @@ struct Args {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[cfg(feature = "training")]
+    #[command(name = "__batch-probe", hide = true)]
+    BatchProbe,
     /// Train from scratch, fine-tune weights, or resume a checkpoint.
     #[cfg(feature = "training")]
     Train(train_cli::TrainArgs),
@@ -79,8 +88,8 @@ enum Command {
     },
     /// Run a model's task on a recording or directory.
     Predict(predict_cli::PredictArgs),
-    /// Measure end-to-end inference latency and throughput.
-    Bench(predict_cli::BenchArgs),
+    /// Measure inference or training speed and compare with a saved run.
+    Bench(bench_cli::BenchArgs),
     /// Test the configured WGPU backend.
     CheckGpu,
     /// Inspect, create or convert an audio dataset.
@@ -109,6 +118,8 @@ enum Command {
 
 fn run(cmd: Command) -> Result<()> {
     match cmd {
+        #[cfg(feature = "training")]
+        Command::BatchProbe => autobatch::run_probe()?,
         #[cfg(feature = "training")]
         Command::Train(args) => args.run(false)?,
         #[cfg(feature = "training")]

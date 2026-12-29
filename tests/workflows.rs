@@ -227,7 +227,7 @@ fn inference_from_files_bytes_pcm_and_folders() -> Result<()> {
     assert_eq!(info["architecture"], "tiny-cnn");
     let text = p.run(&[
         "predict", "--model", MODEL, "--source", "demo/val", "--top-k", "1", "--json", "--output",
-        "out",
+        "out", "--plot", "out", "--batch", "3",
     ]);
     let rows: Vec<Value> = text.lines().map(|s| json(s.into())).collect();
     assert_eq!(rows.len(), 8);
@@ -252,6 +252,25 @@ fn inference_from_files_bytes_pcm_and_folders() -> Result<()> {
         "creating new file",
     );
     assert_eq!(fs::read(saved)?, first);
+    let plot = "out/low/000.wav.svg";
+    let svg = fs::read_to_string(p.path().join(plot))?;
+    assert!(svg.contains("<svg") && svg.contains("data:image/png;base64,"));
+    reject(
+        &p,
+        &[
+            "predict", "--model", MODEL, "--source", CLASS, "--plot", plot,
+        ],
+        "creating new file",
+    );
+    assert_eq!(fs::read_to_string(p.path().join(plot))?, svg);
+    reject(
+        &p,
+        &[
+            "predict", "--model", MODEL, "--source", CLASS, "--plot", "same", "--output", "same",
+        ],
+        "separate files",
+    );
+    assert!(!p.path().join("same").exists());
     let bench = json(p.run(&[
         "bench", "--model", MODEL, "--warmup", "0", "--runs", "2", "--json",
     ]));
@@ -527,6 +546,155 @@ fn disk_spooling_and_uncached_crops_match_in_memory_training() -> Result<()> {
             )?)
         };
         assert_eq!(train("0")?, train("32")?);
+    }
+    Ok(())
+}
+
+#[test]
+fn unlabeled_folder_needs_no_yaml_for_pretraining_or_resume() -> Result<()> {
+    let p = Project::demo("classify");
+    fs::copy(p.path().join(CLASS), p.path().join("demo/train/stray.wav"))?;
+    reject(
+        &p,
+        &[
+            "train",
+            "--architecture",
+            "tiny-cnn",
+            "--data",
+            "demo/train",
+            "--dry-run",
+        ],
+        "audio outside class folders",
+    );
+    p.run(&[
+        "pretrain",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo/train/low",
+        "--epochs",
+        "1",
+        "--batch",
+        "4",
+        "--name",
+        "train",
+    ]);
+    let model = Model::new(p.path().join(MODEL))?;
+    assert_eq!(model.task(), ModelTask::Embeddings);
+    assert!(model.class_names().is_empty());
+    let old = model.inference(p.path().join(CLASS))?;
+    p.run(&["pretrain", "--resume", CHECKPOINT, "--epochs", "2"]);
+    assert_eq!(old, model.inference(p.path().join(CLASS))?);
+    let updated = Model::new(p.path().join(MODEL))?;
+    assert_ne!(old, updated.inference(p.path().join(CLASS))?);
+    assert_eq!(
+        fs::read_to_string(p.path().join("runs/train/results.csv"))?
+            .lines()
+            .count(),
+        3
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_batch_probes_without_writing_to_the_run_directory() -> Result<()> {
+    let p = Project::demo("classify");
+    let args = [
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        DATA,
+        "--epochs",
+        "1",
+        "--batch",
+        "-1",
+    ];
+    p.run(&[&args[..], &["--dry-run"]].concat());
+    assert!(!p.path().join("runs").exists());
+    p.run(&args);
+    let doc: Value = serde_yaml::from_slice(&fs::read(p.path().join("runs/train/args.yaml"))?)?;
+    assert_eq!(doc["training"]["batch_size"], 19);
+    assert_eq!(fs::read_dir(p.path().join("runs"))?.count(), 1);
+    Ok(())
+}
+
+#[test]
+#[ignore = "trains and restores a full EfficientNet-B0 including optimizer state"]
+fn two_phase_pretraining_resumes_with_auxiliary_heads() -> Result<()> {
+    let p = Project::demo("classify");
+    p.run(&[
+        "train",
+        "--architecture",
+        "efficientnet-b0",
+        "--self-distill-after",
+        "1",
+        "--data",
+        DATA,
+        "--epochs",
+        "1",
+        "--batch",
+        "8",
+        "--workers",
+        "2",
+    ]);
+    p.run(&["train", "--resume", CHECKPOINT, "--epochs", "2"]);
+    let mut reader = csv::Reader::from_path(p.path().join("runs/train/results.csv"))?;
+    let rows = reader
+        .deserialize::<waylon::training::Epoch>()
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    assert_eq!(rows.len(), 2);
+    assert!((rows[0].learning_rate - 6.41e-4).abs() < 1e-10);
+    assert!((rows[1].learning_rate - 3.20e-6).abs() < 1e-10);
+    assert!(
+        rows.iter()
+            .all(|epoch| epoch.loss.is_finite() && epoch.loss > 0.)
+    );
+    let model = Model::new(p.path().join(MODEL))?;
+    assert_eq!(model.spec().prototypes, 4);
+    let expected = model.inference(p.path().join(CLASS))?;
+    p.run(&[
+        "export-checkpoint",
+        "--checkpoint",
+        CHECKPOINT,
+        "--output",
+        "classifier.bpk",
+    ]);
+    let exported = Model::new(p.path().join("classifier.bpk"))?;
+    assert_eq!(expected, exported.inference(p.path().join(CLASS))?);
+
+    // Keep and reorder every prototype group for a label permutation.
+    fs::write(
+        p.path().join("flipped.yaml"),
+        "task: classify\ntrain: demo/train\nnames: [high, low]\n",
+    )?;
+    p.run(&[
+        "train",
+        "--model",
+        "classifier.bpk",
+        "--data",
+        "flipped.yaml",
+        "--epochs",
+        "1",
+        "--name",
+        "flipped",
+        "--train-backbone",
+        "frozen",
+        "--learning-rate",
+        "1e-12",
+    ]);
+    let flipped = Model::new(p.path().join("runs/flipped/exports/last.bpk"))?;
+    assert_eq!(flipped.class_names(), ["high", "low"]);
+    assert_eq!(flipped.spec().prototypes, 4);
+    let actual = flipped.inference(p.path().join(CLASS))?;
+    for (before, after) in expected
+        .classifications()
+        .unwrap()
+        .iter()
+        .zip(actual.classifications().unwrap())
+    {
+        assert_eq!(before.class_name, after.class_name);
+        assert!((before.confidence - after.confidence).abs() < 1e-4);
     }
     Ok(())
 }

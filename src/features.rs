@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::Result;
 
 mod denoise;
+mod v2;
 
 /// Spacing and shape of analysis filters.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, Eq, PartialEq)]
@@ -57,6 +58,8 @@ pub enum Compression {
     Pcen,
     /// Full-resolution FFT crop, PCEN, background removal and resampling.
     PcenDenoise,
+    /// Resize and normalize power in dB for an image-pretrained encoder.
+    DbImage,
 }
 
 /// Window placement and edge treatment.
@@ -181,10 +184,10 @@ impl AudioConfig {
 
     /// Number of time columns in each model input after preprocessing.
     pub fn frames(&self) -> usize {
-        if self.compression == Compression::PcenDenoise {
-            self.stft_frames() / 2
-        } else {
-            self.stft_frames()
+        match self.compression {
+            Compression::PcenDenoise => self.stft_frames() / 2,
+            Compression::DbImage => v2::frames(self),
+            _ => self.stft_frames(),
         }
     }
 
@@ -262,6 +265,9 @@ impl AudioConfig {
 
     /// Validate dimensions and frequency limits before building a transform.
     pub fn validate(&self) -> Result<()> {
+        if self.compression == Compression::DbImage {
+            v2::validate(self)?;
+        }
         if self.compression == Compression::PcenDenoise {
             let expected = Self {
                 stride: self.stride,
@@ -339,9 +345,14 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
     let (low, high) = config.bounds();
     // HTK triangles have linear slopes in mel space. Slaney filters use mel
     // spacing for their centers but linear slopes and area normalization in Hz.
-    let edges: Vec<_> = (0..config.n_bins + 2)
+    let rows = if config.compression == Compression::DbImage {
+        v2::MEL_BANDS
+    } else {
+        config.n_bins
+    };
+    let edges: Vec<_> = (0..rows + 2)
         .map(|i| {
-            let v = low + (high - low) * i as f64 / (config.n_bins + 1) as f64;
+            let v = low + (high - low) * i as f64 / (rows + 1) as f64;
             if config.scale == FrequencyScale::Slaney {
                 config.scale.unscale(v)
             } else {
@@ -383,7 +394,7 @@ fn filters(config: &AudioConfig) -> Vec<Filter> {
         .collect()
 }
 
-fn hann(config: &AudioConfig) -> Vec<f32> {
+pub(crate) fn hann(config: &AudioConfig) -> Vec<f32> {
     let active = config.win_length.unwrap_or(config.n_fft);
     let mut window = vec![0.0; config.n_fft];
     let offset = match config.framing {
@@ -393,7 +404,7 @@ fn hann(config: &AudioConfig) -> Vec<f32> {
     // Magnitude frontends use a symmetric Hann with unit sum. Power in dB
     // follows the periodic, unnormalized convention of common STFT libraries.
     let (period, scale) = match config.compression {
-        Compression::Decibels | Compression::PcenDenoise => (active, 1.0),
+        Compression::Decibels | Compression::PcenDenoise | Compression::DbImage => (active, 1.0),
         _ => (active - 1, 2.0 / (active - 1) as f64),
     };
     for (i, dst) in window[offset..offset + active].iter_mut().enumerate() {
@@ -445,7 +456,8 @@ impl Frontend {
     }
 
     /// Dense row-major matrix `[filters, n_fft/2 + 1]` for inspection and export.
-    /// Net2d selects the raw FFT crop before resizing. Other modes use `n_bins` filters.
+    /// Before resizing, PCEN denoising selects a raw FFT crop and the normalized
+    /// dB image uses 128 mel filters. Other modes use `n_bins` filters.
     pub fn filterbank(&self) -> Vec<f32> {
         let columns = self.fft.complex_len();
         let mut matrix = vec![0.0; self.filters.len() * columns];
@@ -491,7 +503,7 @@ impl Frontend {
                 .process_with_scratch(&mut input, &mut spectrum, &mut scratch)?;
             for (dst, bin) in energy.iter_mut().zip(&spectrum) {
                 *dst = match config.compression {
-                    Compression::Decibels => bin.norm_sqr(),
+                    Compression::Decibels | Compression::DbImage => bin.norm_sqr(),
                     _ => bin.norm_sqr().sqrt(),
                 };
             }
@@ -531,6 +543,9 @@ impl Frontend {
             }
             Compression::PcenDenoise => {
                 result = denoise::process(config, result);
+            }
+            Compression::DbImage => {
+                result = v2::process(config, result);
             }
         }
         ensure!(

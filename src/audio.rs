@@ -129,7 +129,7 @@ impl Audio {
     }
 }
 
-fn validate_window(window_samples: usize, stride_samples: usize) -> Result<()> {
+pub(crate) fn validate_window(window_samples: usize, stride_samples: usize) -> Result<()> {
     ensure!(window_samples > 0, "window size must be positive");
     ensure!(
         (1..=window_samples).contains(&stride_samples),

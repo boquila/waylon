@@ -35,16 +35,19 @@ pub(super) struct Loader<'a> {
     frontend: Frontend,
     augment: &'a AugmentConfig,
     seed: u64,
+    self_distill_after: Option<usize>,
     pool: rayon::ThreadPool,
 }
 
 pub(super) struct Batch {
     pub input: Tensor<4>,
     pub labels: Vec<f32>,
+    pub sources: Vec<Vec<usize>>,
     pub events: Vec<Vec<Event>>,
 }
 
 struct Example {
+    sources: Vec<usize>,
     features: Vec<f32>,
     labels: Vec<f32>,
     events: Vec<Event>,
@@ -224,6 +227,7 @@ impl<'a> Loader<'a> {
             frontend,
             augment: &options.augment,
             seed: options.seed,
+            self_distill_after: options.self_distill_after,
             pool,
         })
     }
@@ -238,9 +242,7 @@ impl<'a> Loader<'a> {
         order
     }
 
-    fn example(&self, index: usize, epoch: usize) -> Result<Example> {
-        let mut rng = rng(self.seed, epoch, index as u64);
-        let entry = &self.entries[index];
+    fn sample(&self, entry: &Index, rng: &mut impl Rng) -> Result<Vec<f32>> {
         let rec = &self.records[entry.recording];
         let cfg = &self.spec.audio;
         let size = cfg.window_samples();
@@ -249,15 +251,53 @@ impl<'a> Loader<'a> {
                 .start
                 .unwrap_or_else(|| rng.random_range(0..=length.saturating_sub(size)))
         };
-        let samples = match &self.storage[entry.recording] {
+        Ok(match &self.storage[entry.recording] {
             Storage::Memory(samples) => crop(samples, start(samples.len()), size),
             Storage::Source(len) => stream_crop(rec, cfg.sample_rate, *len, start(*len), size)?,
             Storage::Disk(path) => read_crop(path, entry.start.unwrap(), size)?,
-        };
+        })
+    }
+
+    fn example(&self, index: usize, epoch: usize) -> Result<Example> {
+        let mut rng = rng(self.seed, epoch, index as u64);
+        let entry = &self.entries[index];
+        let rec = &self.records[entry.recording];
+        let cfg = &self.spec.audio;
+        let warmup = self.self_distill_after.is_some_and(|end| epoch <= end);
+        let mut samples = self.sample(entry, &mut rng)?;
         let mut labels = vec![0.; self.spec.class_names.len()];
+        let mut sources = vec![];
         if matches!(self.spec.task, ModelTask::Classify | ModelTask::Tag) {
             for &id in &rec.labels {
                 labels[id] = 1.;
+            }
+        }
+        if warmup {
+            let mixture = if self.augment == &AugmentConfig::disabled() {
+                vec![(entry.recording, 1.)]
+            } else {
+                super::pretraining::mixture(entry.recording, self.records.len(), &mut rng)
+            };
+            sources.extend(mixture.iter().map(|(recording, _)| *recording));
+            if mixture.len() > 1 {
+                for sample in &mut samples {
+                    *sample *= mixture[0].1;
+                }
+                for &(recording, weight) in &mixture[1..] {
+                    let other = self.sample(
+                        &Index {
+                            recording,
+                            start: None,
+                        },
+                        &mut rng,
+                    )?;
+                    for (dst, src) in samples.iter_mut().zip(other) {
+                        *dst += weight * src;
+                    }
+                    for &id in &self.records[recording].labels {
+                        labels[id] = 1.;
+                    }
+                }
             }
         }
         let mut events = vec![];
@@ -297,6 +337,7 @@ impl<'a> Loader<'a> {
             view(samples)?
         };
         Ok(Example {
+            sources,
             features,
             labels,
             events,
@@ -333,14 +374,19 @@ impl<'a> Loader<'a> {
         let shape = [count, 1, cfg.n_bins, cfg.frames()];
         let mut features = Vec::with_capacity(count * cfg.n_bins * cfg.frames());
         let mut labels = Vec::with_capacity(ids.len() * self.spec.class_names.len());
+        let mut sources = Vec::new();
         let mut events = Vec::with_capacity(ids.len());
         for example in rows {
             features.extend(example.features);
             labels.extend(example.labels);
             events.push(example.events);
+            if !example.sources.is_empty() {
+                sources.push(example.sources);
+            }
         }
         let input = Tensor::from_data(TensorData::new(features, shape), device);
         Ok(Batch {
+            sources,
             input,
             labels,
             events,

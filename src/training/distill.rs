@@ -82,6 +82,9 @@ fn class_order(teacher: &ModelSpec, student: &ModelSpec, temperature: f32) -> Re
 fn select_classes(model: &mut AudioNet, order: Vec<i64>, device: &Device) {
     let n = order.len();
     let ids = Tensor::<1, Int>::from_data(TensorData::new(order, [n]), device);
+    if let Some(head) = &mut model.multihead {
+        head.select_classes(ids.clone());
+    }
     if let Some(head) = &mut model.classifier {
         head.weight = head.weight.clone().map(|w| w.select(1, ids.clone()));
         head.bias = head
@@ -126,6 +129,7 @@ impl Teacher {
         let order = class_order(&spec, student, temperature)?;
         let width = if student.task == ModelTask::Embeddings {
             model.classifier = None;
+            model.multihead = None;
             model.prototypes = None;
             student.architecture.embedding_dim()
         } else {

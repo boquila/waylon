@@ -125,23 +125,39 @@ pub(super) fn write(
     Ok(())
 }
 
+// A recording at the top level has no class name. An implicit directory
+// dataset containing such a recording is an unlabeled collection.
+fn folder_task(directory: &Path) -> Result<ModelTask> {
+    for item in fs::read_dir(directory)? {
+        let item = item?;
+        if is_audio_path(item.path()) && item.file_type()?.is_file() {
+            return Ok(ModelTask::Embeddings);
+        }
+    }
+    Ok(ModelTask::Classify)
+}
+
+pub(super) fn directory_manifest(path: &Path) -> Option<PathBuf> {
+    ["data.yaml", "data.yml"]
+        .map(|name| path.join(name))
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
 fn read(path: &Path) -> Result<(PathBuf, Manifest)> {
     let path = fs::canonicalize(path)
         .with_context(|| format!("cannot open dataset {}", path.display()))?;
     let path = if path.is_dir() {
-        if let Some(yaml) = ["data.yaml", "data.yml"]
-            .map(|p| path.join(p))
-            .into_iter()
-            .find(|p| p.is_file())
-        {
+        if let Some(yaml) = directory_manifest(&path) {
             yaml
         } else {
             let source = |name: &str| path.join(name).is_dir().then(|| Sources::One(name.into()));
             let organized = path.join("train").is_dir();
+            let train = if organized { "train" } else { "." };
             let manifest = Manifest {
-                task: classify(),
+                task: folder_task(&path.join(train))?,
                 path: ".".into(),
-                train: Sources::One(if organized { "train" } else { "." }.into()),
+                train: Sources::One(train.into()),
                 val: source("val").filter(|_| organized),
                 test: source("test").filter(|_| organized),
                 names: None,

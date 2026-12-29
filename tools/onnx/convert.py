@@ -47,6 +47,13 @@ class Graph:
         return self.params[name].shape
 
 
+def _model(graph, info):
+    return helper.make_model(
+        graph, producer_name="waylon", producer_version=info["version"],
+        opset_imports=[helper.make_opsetid("", 17)], ir_version=9,
+    )
+
+
 def build(info):
     spec = info["model"]
     dims = info["shapes"]
@@ -55,7 +62,10 @@ def build(info):
     g = Graph(load_file("weights.safetensors"))
     x = frontend(g, "waveform", spec, info)
     arch = spec["architecture"]
-    if arch.startswith("efficientnet-"):
+    if arch == "efficientnet-v2-s":
+        from efficientnet_v2 import efficientnet_v2
+        spatial, embedding, raw = efficientnet_v2(g, x, spec)
+    elif arch.startswith("efficientnet-"):
         spatial, embedding, raw = efficientnet(g, x, spec)
     elif arch == "cnn6":
         spatial, embedding, raw = cnn6(g, x)
@@ -71,8 +81,15 @@ def build(info):
 
     if spec["task"] == "detect":
         expose("dense", raw)
-        for name, value in detections(g, raw, spec, info).items():
+        # Reuse the exact decoder nodes for a controlled test, including when
+        # the supplied weights only predict background on the random waveform.
+        first_node, first_param = len(g.nodes), len(g.initializers)
+        for name, value in detections(g, "dense", spec, info).items():
             expose(name, value, TensorProto.INT64 if name == "class_id" else TensorProto.FLOAT)
+        probe = helper.make_graph(
+            g.nodes[first_node:], "decoder", outputs[:1], outputs[1:], g.initializers[first_param:]
+        )
+        onnx.save(_model(probe, info), "decoder.onnx")
     elif spec["task"] != "embeddings":
         logits = raw if raw is not None else linear(g, embedding, "classifier")
         expose("label", logits)
@@ -87,13 +104,66 @@ def build(info):
     if extra:
         raise ValueError(f"unmapped weights: {sorted(extra)[:10]}")
     graph = helper.make_graph(g.nodes, "Waylon", [waveform], outputs, g.initializers)
-    model = helper.make_model(
-        graph, producer_name="waylon", producer_version=info["version"],
-        opset_imports=[helper.make_opsetid("", 17)], ir_version=9,
-    )
+    model = _model(graph, info)
     helper.set_model_props(model, {"waylon.spec": json.dumps(spec, ensure_ascii=False)})
     onnx.checker.check_model(model, full_check=True)
     onnx.save(model, "model.onnx")
+
+
+def _peak_fixture(info):
+    """Separated peaks with subcell offsets, clipping and weaker neighbors."""
+    spec = info["model"]
+    count = len(spec["class_names"])
+    onset = spec["architecture"] == "net2d"
+    batch = 2 if info["dynamic_batch"] else info["batch"]
+    channels, h, w = info["shapes"]["dense"]
+    dense = np.zeros((batch, channels, h, w), np.float32)
+    dense[:, :count] = -100
+    for i, grid in enumerate(dense):
+        anchors = [(0, 0), (h // 2, w // 2), (h - 1, w - 1)]
+        for j, (row, col) in enumerate(anchors):
+            label = (i + j) % count
+            grid[label, row, col] = 2.5 - j + 0.1 * (i % 3)
+            if onset:
+                # The background logit is zero. Include a second contributing
+                # class so that max class probability would give a wrong score.
+                if count > 1:
+                    grid[(label + 1) % count, row, col] = -0.5
+                grid[-2:, row, col] = [3.25 + i % 2, 5.5]
+            else:
+                grid[-4:, row, col] = [-0.8, 0.9, 0.7, 0.45]
+        # A weaker peak, within the local suppression radius of the first.
+        grid[i % count, 0, 1] = 1.0
+        if onset:
+            grid[-2:, 0, 1] = [1.0, 2.0]
+            grid[0, h // 4, w // 4] = 3.0
+            grid[-2:, h // 4, w // 4] = [-1.0, 2.0]
+        elif count > 1:
+            # Compact detectors suppress independently for each class.
+            grid[(i + 1) % count, 0, 1] = 0.15
+    return dense
+
+
+def _stage_detections(name, info, dense, outputs):
+    """Send observed maps and positive slots to the native Rust decoder check."""
+    scores = outputs["scores"]
+    labels = info["model"]["class_names"]
+    if np.any(scores < 0) or np.any(scores > 1.00001) or np.any(np.diff(scores, axis=1) > 0):
+        raise ValueError(f"{name} detection scores must be probabilities in descending order")
+    if np.any(outputs["class_id"] < 0) or np.any(outputs["class_id"] >= len(labels)):
+        raise ValueError(f"{name} produced an out-of-range class ID")
+    windows = []
+    for i, row in enumerate(scores):
+        events = []
+        for j in np.flatnonzero(row > 0):
+            label = int(outputs["class_id"][i, j])
+            event = dict(class_id=label, class_name=labels[label], confidence=float(row[j]))
+            for key in ["start_time", "end_time", "low_freq", "high_freq"]:
+                event[key] = float(outputs[key][i, j])
+            events.append(event)
+        windows.append(events)
+    dense.astype("<f4", copy=False).tofile(name + ".f32")
+    Path(name + ".json").write_text(json.dumps(windows, allow_nan=False), encoding="utf-8")
 
 
 def verify(info):
@@ -105,8 +175,9 @@ def verify(info):
     outputs = session.run(None, {"waveform": x})
     for output, actual in zip(session.get_outputs(), outputs):
         name = output.name
-        if not np.isfinite(actual).all() or list(actual.shape) != [len(x), *info["shapes"][name]]:
-            raise ValueError(f"unexpected {name} shape or non-finite output")
+        dtype = np.int64 if name == "class_id" else np.float32
+        if actual.dtype != dtype or not np.isfinite(actual).all() or list(actual.shape) != [len(x), *info["shapes"][name]]:
+            raise ValueError(f"unexpected {name} type, shape or non-finite output")
         path = Path(name + ".f32")
         if not path.exists():
             continue
@@ -114,6 +185,14 @@ def verify(info):
         errors[name] = float(np.max(np.abs(actual - expected)))
         # Allow FFT accumulation differences in dB and small propagation errors.
         np.testing.assert_allclose(actual, expected, rtol=2e-3, atol=1e-3, err_msg=name)
+    if info["model"]["task"] == "detect":
+        observed = {o.name: y for o, y in zip(session.get_outputs(), outputs, strict=True)}
+        _stage_detections("observed", info, observed["dense"], observed)
+        decoder = ort.InferenceSession("decoder.onnx", options, providers=["CPUExecutionProvider"])
+        fixture = _peak_fixture(info)
+        checked = decoder.run(None, {"dense": fixture})
+        observed = {o.name: y for o, y in zip(decoder.get_outputs(), checked, strict=True)}
+        _stage_detections("probe", info, fixture, observed)
     if info["dynamic_batch"]:
         test = np.repeat(x[:1], 2 if len(x) == 1 else 1, axis=0)
         again = session.run(["embedding"], {"waveform": test})[0]

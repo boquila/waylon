@@ -21,10 +21,18 @@ pub(super) fn process(config: &AudioConfig, mut input: Vec<f32>) -> Vec<f32> {
         }
     }
 
-    // Bilinear sampling uses centers of the destination cells, matching
-    // half-pixel interpolation with align_corners=false.
-    let rows = axis(input.len() / frames, config.n_bins);
-    let cols = axis(frames, config.frames());
+    resize(&input, frames, config.n_bins, config.frames())
+}
+
+/// Bilinear resampling on pixel centers with edge replication.
+pub(super) fn resize(
+    input: &[f32],
+    frames: usize,
+    target_rows: usize,
+    target_cols: usize,
+) -> Vec<f32> {
+    let rows = axis(input.len() / frames, target_rows);
+    let cols = axis(frames, target_cols);
     let mut output = Vec::with_capacity(rows.len() * cols.len());
     for (lo, hi, y) in rows {
         for &(left, right, x) in &cols {
@@ -44,9 +52,41 @@ fn axis(source: usize, target: usize) -> Vec<(usize, usize, f32)> {
     let scale = target as f32 / source as f32;
     (0..target)
         .map(|i| {
-            let position = (i as f32 + 0.5) / scale - 0.5;
+            let position = ((i as f32 + 0.5) / scale - 0.5).clamp(0.0, (source - 1) as f32);
             let first = position.floor() as usize;
             (first, (first + 1).min(source - 1), position - first as f32)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pixel_centers_clamp_to_source_edges_during_expansion() {
+        assert_eq!(
+            resize(&[1., 2., 3., 4.], 2, 4, 4),
+            [
+                1., 1.25, 1.75, 2., 1.5, 1.75, 2.25, 2.5, 2.5, 2.75, 3.25, 3.5, 3., 3.25, 3.75, 4.
+            ]
+        );
+    }
+
+    #[test]
+    fn net2d_uses_half_pixel_centers_for_both_axes() {
+        let config = AudioConfig::net2d();
+        let frames = config.stft_frames();
+        let rows = 220; // 10 to 120 kHz at 500 Hz per FFT bin.
+        let source: Vec<_> = (0..frames * rows)
+            .map(|k| (k % frames) as f32 + (k / frames) as f32)
+            .collect();
+        let resized = resize(&source, frames, config.n_bins, config.frames());
+        assert_eq!(resized.len(), 128 * 500);
+        for (f, t) in [(0, 0), (1, 35), (64, 250), (127, 499)] {
+            let y = (f as f32 + 0.5) * 220. / 128. - 0.5;
+            let x = (t as f32 + 0.5) * 1001. / 500. - 0.5;
+            assert!((resized[f * 500 + t] - (x + y)).abs() < 0.00025);
+        }
+    }
 }

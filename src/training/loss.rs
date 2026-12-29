@@ -16,9 +16,27 @@ pub(super) fn loss(
     spec: &ModelSpec,
     options: &TrainOptions,
     teacher: Option<&Teacher>,
+    epoch: usize,
 ) -> Result<Tensor<1>> {
+    if let Some(warmup) = options.self_distill_after {
+        let aux = net
+            .auxiliary
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("missing auxiliary training heads"))?;
+        return aux.loss(net, batch, epoch <= warmup);
+    }
     let teacher_input = teacher.map(|_| batch.input.clone());
-    let output = net.forward(batch.input);
+    // Attention heads each need their own supervision. Fuse the logits once
+    // for the teacher and deployment, while keeping each branch in the graph.
+    let (output, branches) = if let Some(head) = &net.multihead {
+        let spatial = net.encoder.spatial(batch.input);
+        let embedding = net.encoder.pool(spatial.clone());
+        let parts = head.branches(spatial, embedding);
+        let logits = crate::models::efficientnet_v2::MultiHead::combine(parts.clone());
+        (Output::Logits(logits), Some(parts))
+    } else {
+        (net.forward(batch.input), None)
+    };
     let additional = if let (Some(teacher), Some(input)) = (teacher, teacher_input) {
         let (Output::Logits(v) | Output::Embeddings(v)) = &output else {
             anyhow::bail!("distillation does not support detection");
@@ -33,10 +51,17 @@ pub(super) fn loss(
                 TensorData::new(batch.labels, logits.dims()),
                 &logits.device(),
             );
-            let mut value = match spec.task {
-                ModelTask::Classify => -(target * log_softmax(logits, 1)).sum_dim(1).mean(),
-                ModelTask::Tag => bce(logits, target),
+            let criterion = |logits: Tensor<2>| match spec.task {
+                ModelTask::Classify => -(target.clone() * log_softmax(logits, 1)).sum_dim(1).mean(),
+                ModelTask::Tag if net.multihead.is_some() => bce_focal(logits, target.clone()),
+                ModelTask::Tag => bce(logits, target.clone()),
                 _ => unreachable!(),
+            };
+            let mut value = if let Some(parts) = branches {
+                let [a, b, c] = parts.map(criterion);
+                (a + b + c) / 3.
+            } else {
+                criterion(logits)
             };
             if let Some(head) = &net.prototypes {
                 value = value + head.orthogonality_loss();
@@ -60,6 +85,15 @@ pub(super) fn loss(
 /// BCE with logits, stable at both extremes and valid for soft mixup labels.
 fn bce(x: Tensor<2>, y: Tensor<2>) -> Tensor<1> {
     -(y.clone() * log_sigmoid(x.clone()) + (y.ones_like() - y) * log_sigmoid(-x)).mean()
+}
+
+/// BCE plus sigmoid focal loss (gamma two). Weight the positive and negative
+/// terms separately so a mixed label interpolates the two hard-label losses.
+fn bce_focal(x: Tensor<2>, y: Tensor<2>) -> Tensor<1> {
+    let p = sigmoid(x.clone());
+    let pos = y.clone() * log_sigmoid(x.clone()) * ((p.ones_like() - p.clone()).square() + 1.);
+    let neg = (y.ones_like() - y) * log_sigmoid(-x) * (p.square() + 1.);
+    -(pos + neg).mean()
 }
 
 /// Normalized temperature-scaled cross entropy over 2N views. The paired

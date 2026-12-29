@@ -44,8 +44,13 @@ impl Predictor {
         batch: usize,
     ) -> Result<InferenceBenchmark> {
         ensure!(
-            batch > 0 && options.timed_runs > 0,
-            "batch and timed runs must be positive"
+            batch > 0
+                && options.timed_runs > 0
+                && options
+                    .warmup_runs
+                    .checked_add(options.timed_runs)
+                    .is_some(),
+            "batch and timed runs must be positive and the run count must fit"
         );
         let cfg = self.audio_config();
         let size = cfg
@@ -69,15 +74,23 @@ impl Predictor {
             std::hint::black_box(prediction);
             Ok(start.elapsed().as_secs_f64() * 1000.)
         };
+        let mut times = Vec::new();
+        times
+            .try_reserve_exact(options.timed_runs)
+            .context("too many benchmark runs")?;
         let first_inference_ms = run()?;
         for _ in 0..options.warmup_runs {
             run()?;
         }
-        let mut times = (0..options.timed_runs)
-            .map(|_| run())
-            .collect::<Result<Vec<_>>>()?;
+        for _ in 0..options.timed_runs {
+            times.push(run()?);
+        }
         times.sort_by(f64::total_cmp);
         let mean_ms = times.iter().sum::<f64>() / times.len() as f64;
+        ensure!(
+            mean_ms.is_finite() && mean_ms > 0.0,
+            "invalid benchmark timing"
+        );
         let inferences_per_second = batch as f64 * 1000. / mean_ms;
         Ok(InferenceBenchmark {
             warmup_runs: options.warmup_runs,
@@ -85,11 +98,12 @@ impl Predictor {
             first_inference_ms,
             mean_ms,
             p50_ms: times[(times.len() - 1) / 2],
-            p95_ms: times[(times.len() * 95).div_ceil(100) - 1],
+            p95_ms: times[times.len() - times.len() / 20 - 1],
             min_ms: times[0],
             max_ms: times[times.len() - 1],
             inferences_per_second,
-            audio_seconds_per_second: inferences_per_second * f64::from(cfg.window_size),
+            audio_seconds_per_second: inferences_per_second * cfg.window_samples() as f64
+                / f64::from(cfg.sample_rate),
         })
     }
 }

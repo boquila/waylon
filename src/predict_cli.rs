@@ -8,10 +8,7 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
 };
-use waylon::{
-    BenchmarkOptions, PredictOptions, Prediction, Predictor, Result, WindowOptions,
-    audio::is_audio_path,
-};
+use waylon::{PredictOptions, Prediction, Predictor, Result, WindowOptions, audio::is_audio_path};
 
 #[derive(Debug, Args)]
 pub struct PredictArgs {
@@ -47,6 +44,9 @@ pub struct PredictArgs {
     /// Write a new JSON file or a directory of per-source JSON files.
     #[arg(short, long)]
     output: Option<PathBuf>,
+    /// Save an annotated spectrogram as SVG. For a folder, supply a directory.
+    #[arg(long)]
+    plot: Option<PathBuf>,
     /// Print JSON. A folder produces one record per line in filename order.
     #[arg(long)]
     json: bool,
@@ -68,6 +68,9 @@ impl PredictArgs {
             patch_embeddings: self.patch_embeddings,
         };
         let folder = self.source.is_dir();
+        if !folder && let (Some(json), Some(svg)) = (&self.output, &self.plot) {
+            ensure!(json != svg, "--output and --plot need separate files");
+        }
         let paths = if folder {
             let mut paths = Vec::new();
             let mut pending = vec![self.source.clone()];
@@ -90,27 +93,31 @@ impl PredictArgs {
                 self.source.display()
             );
             paths.sort();
-            if let Some(dir) = &self.output {
-                fs::create_dir_all(dir)?;
-            }
             paths
         } else {
             vec![self.source.clone()]
         };
-        for path in paths {
-            let prediction = predictor
-                .inference_with(&path, windows)
-                .with_context(|| format!("predicting {}", path.display()))?;
-            if self.json || self.output.is_some() {
-                if let Some(output) = &self.output {
-                    let output = if folder {
+        for chunk in paths.chunks(windows.batch) {
+            let results = predictor.inference_batch_with_info(chunk, windows)?;
+            for (path, (prediction, info)) in chunk.iter().zip(results) {
+                let target = |dest: &Path, extension: &str| -> Result<PathBuf> {
+                    if folder {
                         let mut name = path.strip_prefix(&self.source)?.as_os_str().to_os_string();
-                        name.push(".json");
-                        output.join(name)
+                        name.push(extension);
+                        Ok(dest.join(name))
                     } else {
-                        output.clone()
-                    };
-                    save_json(&output, &Payload(&prediction))?;
+                        Ok(dest.to_owned())
+                    }
+                };
+                if let Some(output) = &self.plot {
+                    let svg = waylon::plot::plot_svg(path, info, &prediction)?;
+                    save(&target(output, ".svg")?, |writer| {
+                        writer.write_all(svg.as_bytes())?;
+                        Ok(())
+                    })?;
+                }
+                if let Some(output) = &self.output {
+                    save_json(&target(output, ".json")?, &Payload(&prediction))?;
                 }
                 if self.json {
                     let mut out = io::BufWriter::new(io::stdout().lock());
@@ -123,7 +130,7 @@ impl PredictArgs {
                         serde_json::to_writer(
                             &mut out,
                             &Row {
-                                source: &path,
+                                source: path,
                                 prediction: Payload(&prediction),
                             },
                         )?;
@@ -132,10 +139,9 @@ impl PredictArgs {
                     }
                     writeln!(out)?;
                     out.flush()?;
+                } else {
+                    show(path, prediction);
                 }
-            }
-            if !self.json {
-                show(&path, prediction);
             }
         }
         Ok(())
@@ -158,7 +164,7 @@ impl Serialize for Payload<'_> {
     }
 }
 
-fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
+fn save(path: &Path, write: impl FnOnce(&mut dyn Write) -> Result<()>) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -167,13 +173,20 @@ fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(parent)?;
     {
         let mut writer = io::BufWriter::new(&mut file);
-        serde_json::to_writer_pretty(&mut writer, data)?;
-        writeln!(writer)?;
+        write(&mut writer)?;
         writer.flush()?;
     }
     file.persist_noclobber(path)
         .with_context(|| format!("creating new file {}", path.display()))?;
     Ok(())
+}
+
+pub(crate) fn save_json(path: &Path, data: &impl Serialize) -> Result<()> {
+    save(path, |writer| {
+        serde_json::to_writer_pretty(&mut *writer, data)?;
+        writeln!(writer)?;
+        Ok(())
+    })
 }
 
 fn show(path: &Path, prediction: Prediction) {
@@ -211,57 +224,5 @@ fn show(path: &Path, prediction: Prediction) {
             e.windows.len(),
             e.audio_embedding.len()
         ),
-    }
-}
-
-#[derive(Debug, Args)]
-pub struct BenchArgs {
-    #[arg(long)]
-    model: PathBuf,
-    #[arg(long, value_enum, default_value = "cpu")]
-    device: DeviceSelection,
-    #[arg(long, default_value_t = 1)]
-    batch: usize,
-    #[arg(long, default_value_t = 3)]
-    warmup: usize,
-    #[arg(long, default_value_t = 20, alias = "iterations")]
-    runs: usize,
-    #[arg(long)]
-    json: bool,
-    #[arg(long)]
-    save: Option<PathBuf>,
-}
-
-impl BenchArgs {
-    pub fn run(self) -> Result<()> {
-        let predictor = Predictor::new_on_device(self.model, self.device.resolve()?)?;
-        let report = predictor.benchmark_batch(
-            BenchmarkOptions {
-                warmup_runs: self.warmup,
-                timed_runs: self.runs,
-            },
-            self.batch,
-        )?;
-        if let Some(path) = self.save {
-            save_json(&path, &report)?;
-        }
-        if self.json {
-            println!("{}", serde_json::to_string_pretty(&report)?);
-        } else {
-            println!(
-                "{}  batch {}  first {:.2} ms  mean {:.2} ms  p50 {:.2} ms  p95 {:.2} ms",
-                predictor.model_id(),
-                self.batch,
-                report.first_inference_ms,
-                report.mean_ms,
-                report.p50_ms,
-                report.p95_ms
-            );
-            println!(
-                "{:.1} windows/s  {:.1}× real time",
-                report.inferences_per_second, report.audio_seconds_per_second
-            );
-        }
-        Ok(())
     }
 }

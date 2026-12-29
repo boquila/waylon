@@ -8,12 +8,14 @@ mod data;
 pub mod distill;
 mod evaluate;
 mod loss;
+pub(crate) mod pretraining;
 mod report;
 pub mod runtime;
 mod transfer;
 pub use checkpoint::Epoch;
 pub use evaluate::{ValidationSummary, evaluate};
 pub use runtime::{export, train, train_on_device, validate, validate_with_options};
+pub(crate) use transfer::linear as transfer_linear;
 
 use crate::{ModelId, ModelTask, Result, augmentation::AugmentConfig};
 use anyhow::ensure;
@@ -63,6 +65,9 @@ pub struct TrainOptions {
     pub teacher_weight: f32,
     /// Softening temperature for classification or tagging distillation.
     pub teacher_temperature: f32,
+    /// Train a shared prototype teacher and linear student, switching to
+    /// self-distillation after this many supervised warmup epochs.
+    pub self_distill_after: Option<usize>,
     pub validation_enabled: bool,
     pub val_confidence: f32,
     pub val_iou: f32,
@@ -92,6 +97,7 @@ impl Default for TrainOptions {
             teacher: None,
             teacher_weight: 0.5,
             teacher_temperature: 2.,
+            self_distill_after: None,
             validation_enabled: true,
             val_confidence: 0.25,
             val_iou: 0.45,
@@ -145,6 +151,24 @@ impl TrainOptions {
             "teacher temperature must be finite and positive"
         );
         self.augment.validate(task)?;
+        if let Some(after) = self.self_distill_after {
+            ensure!(
+                after > 0,
+                "self-distillation needs at least one warmup epoch"
+            );
+            ensure!(
+                task == ModelTask::Classify && self.train_backbone == BackboneTuning::All,
+                "self-distillation requires classification with a trainable backbone"
+            );
+            ensure!(
+                self.teacher.is_none() && !self.cosine && self.augment.mixup == 0.,
+                "self-distillation has its own teacher, two-phase schedule and waveform mixing"
+            );
+            ensure!(
+                self.prototypes != Some(0),
+                "self-distillation needs at least one prototype per class"
+            );
+        }
         ensure!(
             self.background.is_none() || self.augment.noise_snr_db.is_some(),
             "background noise needs a configured SNR"

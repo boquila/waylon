@@ -4,6 +4,7 @@
 pub mod cnn6;
 mod compact;
 pub mod efficientnet;
+pub mod efficientnet_v2;
 pub mod net2d;
 
 use crate::{ModelId, ModelTask, Result};
@@ -16,6 +17,7 @@ use burn::{
 use cnn6::Cnn6;
 use compact::{Compact, Detector};
 use efficientnet::{EfficientNet, PrototypeHead, Variant};
+use efficientnet_v2::{EfficientNetV2, MultiHead};
 
 impl ModelId {
     /// Number of floats in the representation of one audio window.
@@ -25,8 +27,43 @@ impl ModelId {
             Self::Net2d => 32,
             Self::EfficientNetB0 => Variant::B0.channels(),
             Self::EfficientNetB3 => Variant::B3.channels(),
+            Self::EfficientNetV2S => efficientnet_v2::CHANNELS,
             id => Compact::widths(id)[2] * 4,
         }
+    }
+
+    pub(crate) fn check_head(
+        self,
+        task: ModelTask,
+        classes: usize,
+        prototypes: usize,
+    ) -> Result<()> {
+        let id = self;
+        ensure!(id.supports(task), "{id} does not support {task}");
+        ensure!(
+            (classes > 0) == (task != ModelTask::Embeddings),
+            "classification, tagging and detection need class names. Embeddings use an empty class table"
+        );
+        let labels = matches!(task, ModelTask::Classify | ModelTask::Tag);
+        ensure!(
+            prototypes == 0
+                || (labels && matches!(id, ModelId::EfficientNetB0 | ModelId::EfficientNetB3)),
+            "spatial prototypes require efficientnet-b0 or efficientnet-b3 for classification or tagging"
+        );
+        let dim = id.embedding_dim()
+            + if id == ModelId::EfficientNetV2S {
+                4 * 1024
+            } else {
+                0
+            };
+        ensure!(
+            classes
+                .saturating_mul(prototypes.max(1))
+                .saturating_mul(dim)
+                <= 256 * 1024 * 1024,
+            "requested output head is too large"
+        );
+        Ok(())
     }
 
     pub(crate) fn check_shape(self, bins: usize, frames: usize) -> Result<()> {
@@ -35,6 +72,9 @@ impl ModelId {
                 [bins, frames] == [128, 500],
                 "net2d expects 128 frequency bins × 500 frames"
             );
+        }
+        if self == Self::EfficientNetV2S {
+            ensure!(bins == 224, "efficientnet-v2-s expects 224 rows");
         }
         let (min_bins, min_frames) = match self {
             Self::Cnn6 => (16, 16),
@@ -55,6 +95,7 @@ pub struct Encoder {
     compact: Option<Compact>,
     cnn6: Option<Cnn6>,
     efficientnet: Option<EfficientNet>,
+    efficientnet_v2: Option<EfficientNetV2>,
     pub(crate) net2d: Option<net2d::Net2d>,
 }
 
@@ -64,9 +105,11 @@ impl Encoder {
             compact: None,
             cnn6: None,
             efficientnet: None,
+            efficientnet_v2: None,
             net2d: None,
         };
         match id {
+            ModelId::EfficientNetV2S => encoder.efficientnet_v2 = Some(EfficientNetV2::new(device)),
             ModelId::Net2d => encoder.net2d = Some(net2d::Net2d::new(classes, device)),
             ModelId::EfficientNetB0 => {
                 encoder.efficientnet = Some(EfficientNet::new(Variant::B0, device))
@@ -81,6 +124,9 @@ impl Encoder {
     }
 
     pub fn spatial(&self, x: Tensor<4>) -> Tensor<4> {
+        if let Some(model) = &self.efficientnet_v2 {
+            return model.forward(x);
+        }
         if let Some(net) = &self.net2d {
             return net.spatial(x);
         }
@@ -97,6 +143,9 @@ impl Encoder {
     }
 
     pub fn pool(&self, spatial: Tensor<4>) -> Tensor<2> {
+        if let Some(model) = &self.efficientnet_v2 {
+            return model.pool(spatial);
+        }
         if let Some(cnn) = &self.cnn6 {
             return cnn.pool(spatial);
         }
@@ -122,9 +171,12 @@ struct Projection {
 /// A reusable audio backbone with a single task-specific head.
 #[derive(Module, Debug)]
 pub struct AudioNet {
+    #[cfg(feature = "training")]
+    pub(crate) auxiliary: Option<crate::training::pretraining::AuxiliaryHeads>,
     pub encoder: Encoder,
     pub(crate) classifier: Option<Linear>,
     pub(crate) prototypes: Option<PrototypeHead>,
+    pub(crate) multihead: Option<MultiHead>,
     pub(crate) detector: Option<Detector>,
     projection: Option<Projection>,
 }
@@ -139,6 +191,10 @@ pub enum Output {
 impl AudioNet {
     /// Omit the self-supervised projector from deployable representations.
     pub(crate) fn for_inference(mut self) -> Self {
+        #[cfg(feature = "training")]
+        {
+            self.auxiliary = None;
+        }
         self.projection = None;
         self
     }
@@ -163,31 +219,16 @@ impl AudioNet {
         device: &Device,
     ) -> Result<Self> {
         id.check_shape(input[0], input[1])?;
-        ensure!(
-            id.supports(task),
-            "{id} does not support {task}. Use tiny-cnn, ds-cnn or resnet for detection"
-        );
-        ensure!(
-            (classes > 0) == (task != ModelTask::Embeddings),
-            "classification, tagging and detection need class names. Embeddings use an empty class table"
-        );
+        id.check_head(task, classes, prototypes)?;
         let labels = matches!(task, ModelTask::Classify | ModelTask::Tag);
-        ensure!(
-            prototypes == 0
-                || (labels && matches!(id, ModelId::EfficientNetB0 | ModelId::EfficientNetB3)),
-            "spatial prototypes require an EfficientNet classification or tagging model"
-        );
         let dim = id.embedding_dim();
-        ensure!(
-            classes
-                .saturating_mul(prototypes.max(1))
-                .saturating_mul(dim)
-                <= 256 * 1024 * 1024,
-            "requested output head is too large"
-        );
         Ok(Self {
+            #[cfg(feature = "training")]
+            auxiliary: None,
             encoder: Encoder::new(id, input[0], classes, device),
-            classifier: (labels && prototypes == 0)
+            multihead: (labels && id == ModelId::EfficientNetV2S)
+                .then(|| MultiHead::new(classes, device)),
+            classifier: (labels && prototypes == 0 && id != ModelId::EfficientNetV2S)
                 .then(|| LinearConfig::new(dim, classes).init(device)),
             prototypes: (prototypes != 0)
                 .then(|| PrototypeHead::new(dim, classes, prototypes, device)),
@@ -216,6 +257,10 @@ impl AudioNet {
         let spatial = self.encoder.spatial(input);
         if let Some(head) = &self.prototypes {
             return Output::Logits(head.forward(spatial));
+        }
+        if let Some(head) = &self.multihead {
+            let embedding = self.encoder.pool(spatial.clone());
+            return Output::Logits(head.forward(spatial, embedding));
         }
         let embedding = self.encoder.pool(spatial);
         match &self.classifier {

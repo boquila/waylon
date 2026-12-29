@@ -13,6 +13,24 @@ fn wav(path: &Path) -> Result<()> {
 }
 
 #[test]
+fn flat_audio_is_unlabeled_and_explicit_manifests_take_precedence() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    wav(&root.join("train/a.WAV"))?;
+    wav(&root.join("train/night/b.wav"))?;
+    wav(&root.join("val/c.wav"))?;
+    let data = Dataset::load(root)?;
+    assert_eq!(data.task, ModelTask::Embeddings);
+    assert_eq!((data.train.len(), data.val.len()), (2, 1));
+    assert!(data.class_names.is_empty());
+    assert_eq!(Dataset::load(root.join("train"))?.train, data.train);
+    fs::write(root.join("data.yaml"), "task: classify\ntrain: train\n")?;
+    let error = Dataset::load(root).unwrap_err();
+    assert!(format!("{error:#}").contains("class directory"));
+    Ok(())
+}
+
+#[test]
 fn nested_class_folders_and_explicit_ids() -> Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path().join("clips");

@@ -60,6 +60,12 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
         let errors = &result["max_absolute_errors"];
         assert!(errors["embedding"].is_number() && errors["spectrogram"].is_number());
         assert_eq!(errors["dense"].is_number(), task == "detect");
+        if task == "detect" {
+            assert_eq!(errors["class_id"].as_f64(), Some(0.));
+            for key in ["scores", "start_time", "end_time", "low_freq", "high_freq"] {
+                assert!(errors[key].is_number(), "missing {key} error");
+            }
+        }
         assert_eq!(
             errors["label"].is_number(),
             matches!(task, "classify" | "tag")
@@ -86,6 +92,7 @@ fn strict_weight_import_and_waveform_export_cover_large_graphs() -> Result<()> {
         ModelId::Cnn6,
         ModelId::EfficientNetB0,
         ModelId::EfficientNetB3,
+        ModelId::EfficientNetV2S,
         ModelId::Net2d,
     ] {
         let task = if id == ModelId::Net2d {

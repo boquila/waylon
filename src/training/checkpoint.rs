@@ -31,6 +31,8 @@ pub(super) struct State {
     pub data: PathBuf,
     pub dataset_fingerprint: String,
     #[serde(default)]
+    pub source_classes: usize,
+    #[serde(default)]
     pub teacher_sha256: Option<String>,
     #[serde(default)]
     pub background_sha256: Option<String>,
@@ -54,13 +56,44 @@ pub(super) fn fingerprint(dataset: &Dataset) -> Result<String> {
     hash.update(serde_json::to_vec(dataset)?);
     for (_, records) in dataset.splits() {
         for record in records {
-            let mut file = fs::File::open(&record.path)
-                .with_context(|| format!("opening {}", record.path.display()))?;
-            hash.update(file.metadata()?.len().to_le_bytes());
-            io::copy(&mut file, &mut hash)?;
+            hash_recording(&mut hash, &record.path)?;
         }
     }
     Ok(format!("{:x}", hash.finalize()))
+}
+
+// Validation and test audio never enter a benchmark. Relative names let the
+// same workload replay in a different checkout or a fresh temporary folder.
+pub(super) fn benchmark_fingerprint(dataset: &Dataset, data: &Path) -> Result<String> {
+    let root = if data.is_dir() {
+        data
+    } else {
+        data.parent().context("missing dataset root")?
+    };
+    let mut hash = Sha256::new();
+    hash.update(serde_json::to_vec(&(
+        dataset.task,
+        &dataset.class_names,
+        &dataset.audio,
+    ))?);
+    for record in &dataset.train {
+        let name = record
+            .path
+            .strip_prefix(root)
+            .unwrap_or(&record.path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        hash.update(serde_json::to_vec(&(name, &record.labels, &record.events))?);
+        hash_recording(&mut hash, &record.path)?;
+    }
+    Ok(format!("{:x}", hash.finalize()))
+}
+
+fn hash_recording(hash: &mut Sha256, path: &Path) -> Result<()> {
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    hash.update(file.metadata()?.len().to_le_bytes());
+    io::copy(&mut file, hash)?;
+    Ok(())
 }
 
 pub(super) fn digest(path: &Path) -> Result<String> {
@@ -195,6 +228,13 @@ pub(super) fn load(
         "checkpoint model checksum mismatch"
     );
     let mut net = state.spec.init(device)?;
+    if state.options.self_distill_after.is_some() {
+        net.auxiliary = Some(super::pretraining::AuxiliaryHeads::new(
+            &state.spec,
+            state.source_classes,
+            device,
+        )?);
+    }
     let mut store = BurnpackStore::from_bytes(Some(burn_pack::Bytes::from_bytes_vec(bytes)));
     let result = net.load_from(&mut store)?;
     artifact::check_applied(result)?;

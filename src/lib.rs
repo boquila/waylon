@@ -23,6 +23,7 @@ pub use export::{OnnxExport, OnnxExportOptions, export_onnx};
 pub mod augmentation;
 pub mod dataset;
 pub mod metrics;
+pub mod plot;
 mod results;
 #[cfg(feature = "training")]
 pub mod training;

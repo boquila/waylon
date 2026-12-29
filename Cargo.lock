@@ -6735,6 +6735,7 @@ name = "waylon"
 version = "0.0.1"
 dependencies = [
  "anyhow",
+ "base64",
  "burn",
  "burn-flex",
  "burn-pack",
@@ -6743,6 +6744,7 @@ dependencies = [
  "clap",
  "csv",
  "hound",
+ "png",
  "rand 0.9.5",
  "rand_chacha 0.9.0",
  "rayon",

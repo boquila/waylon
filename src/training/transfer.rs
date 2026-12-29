@@ -63,7 +63,7 @@ fn remap<const D: usize>(
     Ok(())
 }
 
-fn linear(dst: &mut Linear, src: &Linear, ids: &[Option<usize>]) -> Result<()> {
+pub(crate) fn linear(dst: &mut Linear, src: &Linear, ids: &[Option<usize>]) -> Result<()> {
     remap(&mut dst.weight, &src.weight, 1, ids)?;
     remap(
         dst.bias.as_mut().unwrap(),
@@ -103,6 +103,9 @@ pub(super) fn transfer(
         .collect();
     if let (Some(new), Some(prev)) = (&mut net.classifier, &source.classifier) {
         linear(new, prev, &ids)?;
+    }
+    if let (Some(new), Some(prev)) = (&mut net.multihead, &source.multihead) {
+        new.transfer_from(prev, &ids)?;
     }
     if spec.prototypes == old.prototypes
         && let (Some(new), Some(prev)) = (&mut net.prototypes, &source.prototypes)

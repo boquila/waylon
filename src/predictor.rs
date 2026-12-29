@@ -5,7 +5,7 @@ use crate::{
     models::{AudioNet, Output},
     postprocess,
 };
-use anyhow::ensure;
+use anyhow::{Context, ensure};
 use burn::tensor::{
     Tensor, TensorData,
     activation::{sigmoid, softmax},
@@ -233,15 +233,51 @@ impl Predictor {
         source: impl Into<AudioSource<'a>>,
         options: WindowOptions,
     ) -> Result<(Prediction, AudioInfo)> {
-        let mut classes = Vec::new();
-        let mut events = Vec::new();
-        let mut embeddings = Vec::new();
+        self.inference_batch_with_info([source], options)?
+            .pop()
+            .context("missing prediction for recording")
+    }
+
+    /// Predict in input order. A forward pass can combine up to
+    /// [`WindowOptions::batch`] windows from different recordings.
+    pub fn inference_batch<'a, I>(
+        &self,
+        sources: I,
+        options: WindowOptions,
+    ) -> Result<Vec<Prediction>>
+    where
+        I: IntoIterator,
+        I::IntoIter: ExactSizeIterator,
+        I::Item: Into<AudioSource<'a>>,
+    {
+        Ok(self
+            .inference_batch_with_info(sources, options)?
+            .into_iter()
+            .map(|(prediction, _)| prediction)
+            .collect())
+    }
+
+    /// Like [`Self::inference_batch`], retaining each source's original rate
+    /// and sample count. Suppression and embedding means are per recording.
+    pub fn inference_batch_with_info<'a, I>(
+        &self,
+        sources: I,
+        options: WindowOptions,
+    ) -> Result<Vec<(Prediction, AudioInfo)>>
+    where
+        I: IntoIterator,
+        I::IntoIter: ExactSizeIterator,
+        I::Item: Into<AudioSource<'a>>,
+    {
+        let sources = sources.into_iter().map(Into::into);
+        let mut recordings = Vec::new();
+        recordings.resize_with(sources.len(), RecordingOutput::default);
         let mode = if options.embeddings || options.patch_embeddings {
             ModelTask::Embeddings
         } else {
             self.task()
         };
-        let info = self.visit(source.into(), options, |batch, tensor| {
+        let info = self.visit(sources, options, |batch, tensor| {
             match mode {
                 ModelTask::Classify | ModelTask::Tag => {
                     let tagging = mode == ModelTask::Tag;
@@ -259,7 +295,7 @@ impl Predictor {
                         .zip(scores.chunks_exact(self.class_names().len()))
                     {
                         for class_id in postprocess::ranked(row, limit, threshold) {
-                            classes.push(Classification {
+                            recordings[span.recording].classes.push(Classification {
                                 class_id,
                                 class_name: self.class_names()[class_id].clone(),
                                 confidence: row[class_id],
@@ -287,29 +323,38 @@ impl Predictor {
                                 .min(self.audio_config().max_hz());
                             if event.start_time < event.end_time && event.low_freq < event.high_freq
                             {
-                                events.push(event);
+                                recordings[span.recording].events.push(event);
                             }
                         }
                     }
                 }
                 ModelTask::Embeddings => {
-                    self.embedding_batch(batch, tensor, options.patch_embeddings, |window| {
-                        embeddings.push(window);
+                    self.embedding_batch(batch, tensor, options.patch_embeddings, |id, window| {
+                        recordings[id].embeddings.push(window);
                         Ok(())
                     })?;
                 }
             }
             Ok(())
         })?;
-        let prediction = match mode {
-            ModelTask::Classify => Prediction::Classifications(classes),
-            ModelTask::Tag => Prediction::Tags(classes),
+        Ok(recordings
+            .into_iter()
+            .zip(info)
+            .map(|(recording, info)| (self.finish(recording, mode), info))
+            .collect())
+    }
+
+    fn finish(&self, recording: RecordingOutput, mode: ModelTask) -> Prediction {
+        match mode {
+            ModelTask::Classify => Prediction::Classifications(recording.classes),
+            ModelTask::Tag => Prediction::Tags(recording.classes),
             ModelTask::Detect => Prediction::Detections(postprocess::nms(
-                events,
+                recording.events,
                 self.options.iou,
                 self.spec.audio.window_size,
             )),
             ModelTask::Embeddings => {
+                let embeddings = recording.embeddings;
                 let mut mean = vec![0.0; self.model_id().embedding_dim()];
                 for window in &embeddings {
                     for (a, b) in mean.iter_mut().zip(&window.embedding) {
@@ -324,8 +369,7 @@ impl Predictor {
                     windows: embeddings,
                 })
             }
-        };
-        Ok((prediction, info))
+        }
     }
 
     fn embedding_batch(
@@ -333,7 +377,7 @@ impl Predictor {
         batch: &[Span],
         tensor: Tensor<4>,
         patches: bool,
-        mut visit: impl FnMut(WindowEmbedding) -> Result<()>,
+        mut visit: impl FnMut(usize, WindowEmbedding) -> Result<()>,
     ) -> Result<()> {
         let spatial = self.net.encoder.spatial(tensor);
         let [_, c, h, w] = spatial.dims();
@@ -346,12 +390,15 @@ impl Predictor {
                 shape: [c, h, w],
                 values: all[i * c * h * w..(i + 1) * c * h * w].to_vec(),
             });
-            visit(WindowEmbedding {
-                start_time: span.start,
-                end_time: span.end,
-                embedding: row.to_vec(),
-                patch_embeddings,
-            })?;
+            visit(
+                span.recording,
+                WindowEmbedding {
+                    start_time: span.start,
+                    end_time: span.end,
+                    embedding: row.to_vec(),
+                    patch_embeddings,
+                },
+            )?;
         }
         Ok(())
     }
@@ -365,9 +412,12 @@ impl Predictor {
         options: WindowOptions,
         mut visit: impl FnMut(WindowEmbedding) -> Result<()>,
     ) -> Result<AudioInfo> {
-        self.visit(source.into(), options, |batch, tensor| {
-            self.embedding_batch(batch, tensor, options.patch_embeddings, &mut visit)
+        self.visit(std::iter::once(source.into()), options, |batch, tensor| {
+            self.embedding_batch(batch, tensor, options.patch_embeddings, |_, window| {
+                visit(window)
+            })
         })
+        .map(|info| info[0])
     }
 
     /// Return every class score, without top-k or confidence filtering.
@@ -404,7 +454,7 @@ impl Predictor {
             matches!(self.task(), ModelTask::Classify | ModelTask::Tag),
             "model has no classification head"
         );
-        self.visit(source.into(), options, |batch, tensor| {
+        self.visit(std::iter::once(source.into()), options, |batch, tensor| {
             let scores = self.scores(tensor)?;
             for (span, row) in batch
                 .iter()
@@ -470,8 +520,27 @@ impl Predictor {
         }
     }
 
+    /// Batch as many windows per forward pass as there are recordings.
+    /// Use [`Self::inference_batch`] to specify a different batch size.
     pub fn predict_batch(&self, recordings: &[Audio]) -> Result<Vec<Vec<Detection>>> {
-        recordings.iter().map(|a| self.predict(a)).collect()
+        ensure!(
+            recordings.is_empty() || self.task() == ModelTask::Detect,
+            "expected an event detector"
+        );
+        let options = WindowOptions {
+            batch: recordings.len().max(1),
+            ..Default::default()
+        };
+        Ok(self
+            .inference_batch(recordings, options)?
+            .into_iter()
+            .map(|prediction| {
+                let Prediction::Detections(events) = prediction else {
+                    unreachable!()
+                };
+                events
+            })
+            .collect())
     }
 
     pub fn predict_path(&self, path: impl AsRef<Path>) -> Result<(Audio, Vec<Detection>)> {
@@ -480,12 +549,12 @@ impl Predictor {
         Ok((audio, result))
     }
 
-    fn visit(
+    fn visit<'a>(
         &self,
-        source: AudioSource<'_>,
+        sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
         mut action: impl FnMut(&[Span], Tensor<4>) -> Result<()>,
-    ) -> Result<AudioInfo> {
+    ) -> Result<Vec<AudioInfo>> {
         ensure!(
             options.batch > 0 && options.top_k != Some(0),
             "batch size and top-k must be positive"
@@ -495,6 +564,7 @@ impl Predictor {
             .stride
             .map(|s| (f64::from(s) * f64::from(cfg.sample_rate)).round() as usize)
             .unwrap_or_else(|| cfg.stride_samples());
+        crate::audio::validate_window(cfg.window_samples(), stride)?;
         let [f, t] = self.input_size();
         let mut spans = Vec::new();
         let mut features = Vec::new();
@@ -510,26 +580,44 @@ impl Predictor {
             }
             Ok(())
         };
-        let info =
-            source.visit_windows(cfg.sample_rate, cfg.window_samples(), stride, |window| {
-                features.try_reserve(f * t)?;
-                features.extend(self.frontend.extract(window.samples)?);
-                spans.push(Span {
-                    start: window.start_time,
-                    end: window.end_time,
-                    nyquist: window.source_rate as f32 * 0.5,
+        let grouped = sources.len() > 1;
+        let mut infos = Vec::with_capacity(sources.len());
+        for (recording, source) in sources.enumerate() {
+            let info =
+                source.visit_windows(cfg.sample_rate, cfg.window_samples(), stride, |window| {
+                    features.try_reserve(f * t)?;
+                    features.extend(self.frontend.extract(window.samples)?);
+                    spans.push(Span {
+                        recording,
+                        start: window.start_time,
+                        end: window.end_time,
+                        nyquist: window.source_rate as f32 * 0.5,
+                    });
+                    if spans.len() == options.batch {
+                        flush(&mut spans, &mut features)?;
+                    }
+                    Ok(())
                 });
-                if spans.len() == options.batch {
-                    flush(&mut spans, &mut features)?;
-                }
-                Ok(())
-            })?;
+            infos.push(if grouped {
+                info.with_context(|| format!("processing recording {}", recording + 1))?
+            } else {
+                info?
+            });
+        }
         flush(&mut spans, &mut features)?;
-        Ok(info)
+        Ok(infos)
     }
 }
 
+#[derive(Default)]
+struct RecordingOutput {
+    classes: Vec<Classification>,
+    events: Vec<Detection>,
+    embeddings: Vec<WindowEmbedding>,
+}
+
 struct Span {
+    recording: usize,
     start: f32,
     end: f32,
     nyquist: f32,
@@ -545,4 +633,33 @@ pub(crate) fn values<const D: usize>(x: Tensor<D>) -> Result<Vec<f32>> {
         "non-finite model output"
     );
     Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forwards_fill_across_recordings_and_flush_once() -> Result<()> {
+        let device = Device::flex();
+        let spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Embeddings, vec![]);
+        let count = spec.audio.window_samples();
+        let rate = spec.audio.sample_rate;
+        let net = spec.init(&device)?;
+        let predictor = Predictor::from_parts(spec, net, PredictOptions::default(), device)?;
+        let sources = [1, 2, 1, 1].map(|n| Audio::new(vec![0.; n * count], rate).unwrap().into());
+        let options = WindowOptions {
+            batch: 2,
+            stride: Some(predictor.audio_config().window_size),
+            ..Default::default()
+        };
+        let mut forwards = Vec::new();
+        predictor.visit(sources.into_iter(), options, |spans, inputs| {
+            assert_eq!(spans.len(), inputs.dims()[0]);
+            forwards.push(spans.iter().map(|s| s.recording).collect::<Vec<_>>());
+            Ok(())
+        })?;
+        assert_eq!(forwards, [vec![0, 1], vec![1, 2], vec![3]]);
+        Ok(())
+    }
 }

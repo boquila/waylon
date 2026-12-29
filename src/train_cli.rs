@@ -25,7 +25,7 @@ pub struct TrainArgs {
     /// Continue a full checkpoint, e.g. runs/train/checkpoints/last.
     #[arg(long)]
     resume: Option<PathBuf>,
-    /// Dataset YAML or classification folder. Resume retains the saved dataset.
+    /// Dataset YAML, class folders or unlabeled audio for pretraining.
     #[arg(long, required_unless_present = "resume", conflicts_with = "resume")]
     data: Option<PathBuf>,
     /// Total epochs. A larger total extends a resumed constant-rate run.
@@ -49,7 +49,7 @@ pub struct TrainArgs {
 #[derive(Debug, Args)]
 #[group(id = "settings", multiple = true, conflicts_with = "resume")]
 struct Settings {
-    /// Examples per microbatch. Use -1 for a conservative size estimate.
+    /// Examples per microbatch. Use -1 to probe training memory on the selected device.
     #[arg(long, allow_hyphen_values = true)]
     batch: Option<i64>,
     /// Number of microbatches per optimizer update.
@@ -89,6 +89,10 @@ struct Settings {
     /// Teacher softening temperature for classification and tagging, default 2.
     #[arg(long, requires = "teacher")]
     teacher_temperature: Option<f32>,
+    /// Supervised EfficientNet pretraining. Switch from source prediction
+    /// to prototype self-distillation after N epochs (default four prototypes).
+    #[arg(long,conflicts_with_all=["teacher","cosine","mixup"])]
+    self_distill_after: Option<usize>,
     /// Disable random waveform and spectrogram changes.
     #[arg(long,conflicts_with_all=["augment","background"])]
     no_augment: bool,
@@ -121,7 +125,6 @@ struct Settings {
 
 impl TrainArgs {
     pub fn run(self, pretrain: bool) -> Result<()> {
-        let device = self.device.resolve()?;
         let mut request = if let Some(path) = self.resume {
             let mut request = TrainingRequest::resume(path);
             request.resume_epochs = self.epochs;
@@ -147,6 +150,7 @@ impl TrainArgs {
             }
             let mut options = TrainOptions {
                 pretrain,
+                self_distill_after: s.self_distill_after,
                 augment,
                 background: s.background,
                 teacher: s.teacher,
@@ -156,6 +160,10 @@ impl TrainArgs {
                 export_artifacts: !s.no_export,
                 ..Default::default()
             };
+            if options.self_distill_after.is_some() {
+                options.learning_rate = 6.41e-4;
+                options.weight_decay = 0.;
+            }
             macro_rules! assign {
                 ($($field:ident),*)=>{$(if let Some(v)=s.$field {options.$field=v;})*}
             }
@@ -180,53 +188,23 @@ impl TrainArgs {
             if let Some(epochs) = self.epochs {
                 options.epochs = epochs;
             }
-            if let Some(batch) = s.batch {
-                options.batch_size = if batch == -1 {
-                    let dataset = waylon::dataset::Dataset::load(&data)?;
-                    let embeddings = pretrain || dataset.task == waylon::ModelTask::Embeddings;
-                    let (id, config) = match &initialization {
-                        TrainingInitialization::Scratch(id) => {
-                            let audio = match (dataset.audio, &options.teacher) {
-                                (Some(cfg), _) => cfg,
-                                (None, Some(teacher)) => {
-                                    waylon::ModelSpec::from_burnpack(teacher)?.audio
-                                }
-                                (None, None) => id.audio_config(),
-                            };
-                            (*id, audio)
-                        }
-                        TrainingInitialization::Pretrained(path) => {
-                            let spec = waylon::ModelSpec::from_burnpack(path)?;
-                            (spec.architecture, spec.audio)
-                        }
-                        TrainingInitialization::Resume(_) => unreachable!(),
-                    };
-                    let budget = match id {
-                        ModelId::Cnn6
-                        | ModelId::Net2d
-                        | ModelId::EfficientNetB0
-                        | ModelId::EfficientNetB3 => 128_000,
-                        _ => 256_000,
-                    };
-                    let batch = (budget
-                        / (config.n_bins * config.frames())
-                        / if embeddings { 2 } else { 1 })
-                    .clamp(if embeddings { 2 } else { 1 }, 32);
-                    eprintln!("Estimated batch {batch} from model input size");
-                    batch
-                } else {
-                    ensure!(batch > 0, "batch must be a positive integer or -1");
-                    usize::try_from(batch)?
-                };
-            }
             let mut request = TrainingRequest::new(initialization, data);
+            if let Some(batch) = s.batch
+                && batch != -1
+            {
+                ensure!(batch > 0, "batch must be a positive integer or -1");
+                options.batch_size = usize::try_from(batch)?;
+            }
             request.options = options;
+            if s.batch == Some(-1) {
+                request.options.batch_size = crate::autobatch::select(&request, self.device)?;
+            }
             request
         };
         request.dry_run = self.dry_run;
         request.run_root = self.project;
         request.name = self.name;
-        let root = runtime::train_on_device(request, device)?;
+        let root = runtime::train_on_device(request, self.device.resolve()?)?;
         if !self.dry_run {
             println!("Results saved to {}", root.display());
         }

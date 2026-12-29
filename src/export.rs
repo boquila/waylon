@@ -24,6 +24,8 @@ use serde::Serialize;
 
 use crate::{ModelId, ModelTask, Predictor, Result, models::Output, predictor::values};
 
+mod detection;
+
 #[derive(Debug, Clone)]
 pub struct OnnxExportOptions {
     /// Batch dimension used for verification and for static exports.
@@ -49,6 +51,8 @@ impl Default for OnnxExportOptions {
 }
 
 /// A verified export and its maximum absolute deviation per checked tensor.
+/// Detection fields compare matched peaks on the waveform and controlled
+/// dense inputs. Their coordinates use seconds and Hz, as in prediction.
 #[derive(Debug, Clone, Serialize)]
 pub struct OnnxExport {
     pub output: PathBuf,
@@ -80,7 +84,11 @@ fn record<const D: usize>(
 
 /// Build the numerical reference using the same Flex network as prediction.
 /// Different examples catch accidental broadcasting across the batch axis.
-fn snapshot(dir: &Path, predictor: &Predictor, options: &OnnxExportOptions) -> Result<()> {
+fn snapshot(
+    dir: &Path,
+    predictor: &Predictor,
+    options: &OnnxExportOptions,
+) -> Result<Option<detection::Verifier>> {
     let cfg = predictor.audio_config();
     let batch = options.batch;
     let [bins, frames] = predictor.input_size();
@@ -109,6 +117,7 @@ fn snapshot(dir: &Path, predictor: &Predictor, options: &OnnxExportOptions) -> R
         &predictor.device,
     );
     let mut shapes = Shapes::new();
+    let mut detector = None;
     record(dir, &mut shapes, "spectrogram", x.clone())?;
     let net = &predictor.net;
     let spatial = net.encoder.spatial(x.clone());
@@ -126,7 +135,7 @@ fn snapshot(dir: &Path, predictor: &Predictor, options: &OnnxExportOptions) -> R
                 record(dir, &mut shapes, "scores", scores)?;
             }
             Output::Dense(raw) => {
-                let [_, _, h, w] = raw.dims();
+                let [_, c, h, w] = raw.dims();
                 let count = if predictor.model_id() == ModelId::Net2d {
                     50.min(h * w)
                 } else {
@@ -142,6 +151,11 @@ fn snapshot(dir: &Path, predictor: &Predictor, options: &OnnxExportOptions) -> R
                 ] {
                     shapes.insert(name, vec![count]);
                 }
+                detector = Some(detection::Verifier {
+                    spec: predictor.spec().clone(),
+                    shape: [c, h, w],
+                    count,
+                });
                 record(dir, &mut shapes, "dense", raw)?;
             }
             Output::Embeddings(_) => anyhow::bail!("missing task head"),
@@ -158,19 +172,27 @@ fn snapshot(dir: &Path, predictor: &Predictor, options: &OnnxExportOptions) -> R
         "padding":cfg.padding(), "pcen_coefficient":cfg.pcen_coefficient(), "shapes":shapes,
     });
     fs::write(dir.join("export.json"), serde_json::to_vec(&metadata)?)?;
-    Ok(())
+    Ok(detector)
 }
 
 fn convert(dir: &Path, python: Option<&Path>) -> Result<()> {
     for (name, script) in [
         ("convert.py", include_str!("../tools/onnx/convert.py")),
         ("frontend.py", include_str!("../tools/onnx/frontend.py")),
+        (
+            "frontend_v2.py",
+            include_str!("../tools/onnx/frontend_v2.py"),
+        ),
         ("compact.py", include_str!("../tools/onnx/compact.py")),
         (
             "efficientnet.py",
             include_str!("../tools/onnx/efficientnet.py"),
         ),
         ("net2d.py", include_str!("../tools/onnx/net2d.py")),
+        (
+            "efficientnet_v2.py",
+            include_str!("../tools/onnx/efficientnet_v2.py"),
+        ),
         ("detection.py", include_str!("../tools/onnx/detection.py")),
     ] {
         fs::write(dir.join(name), script)?;
@@ -237,10 +259,13 @@ pub fn export_onnx(
         .prefix(".waylon-export-")
         .tempdir_in(parent)?;
     let dir = staging.path();
-    snapshot(dir, &predictor, &options)?;
+    let detector = snapshot(dir, &predictor, &options)?;
     drop(predictor);
     convert(dir, options.python.as_deref())?;
-    let errors = serde_json::from_slice(&fs::read(dir.join("errors.json"))?)?;
+    let mut errors = serde_json::from_slice(&fs::read(dir.join("errors.json"))?)?;
+    if let Some(detector) = detector {
+        detector.verify(dir, &options, &mut errors)?;
+    }
     let mut graph = tempfile::NamedTempFile::new_in(parent)?;
     std::io::copy(&mut File::open(dir.join("model.onnx"))?, &mut graph)?;
     graph.flush()?;

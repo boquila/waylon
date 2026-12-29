@@ -23,6 +23,7 @@ use burn::{
 use std::{
     fs,
     path::{Component, Path, PathBuf},
+    time::Instant,
 };
 
 struct Run {
@@ -141,13 +142,13 @@ fn restore(path: &Path, request: &TrainingRequest, device: &Device) -> Result<Ru
     })
 }
 
-fn initialize(request: &TrainingRequest, device: &Device) -> Result<Run> {
+fn initialize(request: &TrainingRequest, device: &Device, benchmark: bool) -> Result<Run> {
     if let TrainingInitialization::Resume(path) = &request.initialization {
         return restore(path, request, device);
     }
     let data = fs::canonicalize(request.data.as_ref().context("missing --data")?)
         .context("locating dataset")?;
-    let dataset = Dataset::load(&data)?;
+    let dataset = Dataset::for_training(&data, request.options.pretrain)?;
     let mut options = request.options.clone();
     if let Some(bg) = &mut options.background {
         *bg = fs::canonicalize(&*bg).context("locating noise recording")?;
@@ -204,7 +205,9 @@ fn initialize(request: &TrainingRequest, device: &Device) -> Result<Run> {
             }
             let mut spec = ModelSpec::new(old.architecture, task, names);
             spec.audio = old.audio.clone();
-            if spec.task == old.task && spec.class_names == old.class_names {
+            // Same-task transfers retain the head. transfer() remaps the
+            // prototype groups for shared labels, including reordered tables.
+            if spec.task == old.task {
                 spec.prototypes = old.prototypes;
             }
             (spec, Some((old, net)))
@@ -213,37 +216,59 @@ fn initialize(request: &TrainingRequest, device: &Device) -> Result<Run> {
     };
     if let Some(n) = options.prototypes {
         spec.prototypes = n;
+    } else if options.self_distill_after.is_some() && spec.prototypes == 0 {
+        spec.prototypes = 4;
     }
     if let Some(teacher) = &teacher {
         super::distill::validate(teacher, &spec, options.teacher_temperature)?;
     }
     device.seed(options.seed);
     let mut model = spec.init(device)?;
+    if options.self_distill_after.is_some() {
+        model.auxiliary = Some(super::pretraining::AuxiliaryHeads::new(
+            &spec,
+            dataset.train.len(),
+            device,
+        )?);
+    }
     transfer::seed_classifier(&mut model, &spec, options.seed);
     if let Some((old, net)) = source {
         transfer::transfer(&mut model, &spec, net, &old)?;
     }
     transfer::tune(&mut model, options.train_backbone);
     let optimizer = checkpoint::optimizer(&options);
+    // Probes never write checkpoint state. Keep them independent of the
+    // full byte scans used to verify a resumable run or replay a report.
     let state = State {
+        source_classes: dataset.train.len(),
         spec,
+        dataset_fingerprint: if benchmark {
+            String::new()
+        } else {
+            checkpoint::fingerprint(&dataset)?
+        },
         data,
-        dataset_fingerprint: checkpoint::fingerprint(&dataset)?,
         teacher_sha256: options
             .teacher
             .as_deref()
+            .filter(|_| !benchmark)
             .map(checkpoint::digest)
             .transpose()?,
         background_sha256: options
             .background
             .as_deref()
+            .filter(|_| !benchmark)
             .map(checkpoint::digest)
             .transpose()?,
         options,
         history: vec![],
         best_epoch: 0,
     };
-    let root = new_run_path(&request.run_root, &request.name, request.dry_run)?;
+    let root = new_run_path(
+        &request.run_root,
+        &request.name,
+        request.dry_run || benchmark,
+    )?;
     Ok(Run {
         state,
         dataset,
@@ -260,6 +285,62 @@ pub fn train(request: TrainingRequest) -> Result<PathBuf> {
 
 /// Train on a selected Burn inference device. Autodiff is enabled internally.
 pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathBuf> {
+    train_inner(request, device, None).map(|(root, _)| root)
+}
+
+/// Measurements from native training, excluding setup, validation and disk reports.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct TrainingBenchmark {
+    pub model: crate::ModelId,
+    pub task: ModelTask,
+    pub input_size: [usize; 2],
+    pub sample_rate: u32,
+    pub window_samples: usize,
+    /// Largest microbatch actually processed. A small dataset can cap it.
+    pub batch_size: usize,
+    pub windows_per_epoch: usize,
+    pub optimizer_steps_per_epoch: usize,
+    pub epoch_ms: Vec<f64>,
+    pub losses: Vec<f64>,
+}
+
+/// Identify the training split for a replayable benchmark report.
+///
+/// Reads the dataset settings, ordered annotations and complete training
+/// recordings. Paths within the dataset are relative to its root so generated
+/// examples can be replayed in a fresh directory. Validation and test audio
+/// are excluded. This scan is separate from [`benchmark_training`] so a
+/// memory probe can try several batch sizes without hashing the data each time.
+pub fn benchmark_fingerprint(data: impl AsRef<Path>) -> Result<String> {
+    let data = fs::canonicalize(data).context("locating benchmark dataset")?;
+    let dataset = Dataset::load(&data)?;
+    checkpoint::benchmark_fingerprint(&dataset, &data)
+}
+
+/// Time the normal loader, forward and backward passes and optimizer for up
+/// to `steps` updates per epoch. Every epoch ends with a device sync. No
+/// checkpoints or reports are written and existing runs cannot be resumed.
+pub fn benchmark_training(
+    request: TrainingRequest,
+    device: Device,
+    steps: usize,
+) -> Result<TrainingBenchmark> {
+    ensure!(
+        steps > 0
+            && !request.dry_run
+            && !matches!(request.initialization, TrainingInitialization::Resume(_)),
+        "benchmark requires a fresh run and a positive step count"
+    );
+    train_inner(request, device, Some(steps))?
+        .1
+        .context("missing training measurements")
+}
+
+fn train_inner(
+    request: TrainingRequest,
+    device: Device,
+    step_limit: Option<usize>,
+) -> Result<(PathBuf, Option<TrainingBenchmark>)> {
     ensure!(
         !device.is_autodiff(),
         "pass an inference device to train_on_device"
@@ -271,7 +352,7 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
         mut model,
         mut optimizer,
         root,
-    } = initialize(&request, &ad)?;
+    } = initialize(&request, &ad, step_limit.is_some())?;
     let options = &state.options;
     let teacher = options
         .teacher
@@ -282,6 +363,21 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
         .transpose()?;
     let loader = Loader::new(&dataset.train, &state.spec, options)?;
     let task = state.spec.task;
+    let mut benchmark = step_limit.map(|_| {
+        let cfg = &state.spec.audio;
+        TrainingBenchmark {
+            model: state.spec.architecture,
+            task,
+            input_size: [cfg.n_bins, cfg.frames()],
+            sample_rate: cfg.sample_rate,
+            window_samples: cfg.window_samples(),
+            batch_size: 0,
+            windows_per_epoch: 0,
+            optimizer_steps_per_epoch: 0,
+            epoch_ms: Vec::new(),
+            losses: Vec::new(),
+        }
+    });
     eprintln!(
         "{}  {}  {} windows  batch {}  {} parameters",
         state.spec.architecture,
@@ -290,7 +386,7 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
         options.batch_size,
         model.num_params()
     );
-    if !request.dry_run {
+    if !request.dry_run && benchmark.is_none() {
         report::begin(&root, &state)?;
         if state.best_epoch > 0 && !root.join("checkpoints/best").exists() {
             if state.best_epoch != state.history.len() {
@@ -300,20 +396,28 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
                 state.best_epoch = state.history.len();
             }
             checkpoint::save(&root.join("checkpoints/best"), &state, &model, &optimizer)?;
-            if options.export_artifacts && !root.join("exports/best.bpk").exists() {
+            if options.export_artifacts {
                 fs::create_dir_all(root.join("exports"))?;
                 artifact::save(
                     &model.inference_snapshot(),
                     &state.spec,
                     &root.join("exports/best.bpk"),
-                    false,
+                    true,
                 )?;
             }
         }
     }
     let mut steps = state.history.last().map_or(0, |e| e.optimizer_steps);
+    if benchmark.is_some() {
+        device.sync()?;
+    }
     for epoch in state.history.len() + 1..=options.epochs {
+        let timer = step_limit.map(|_| Instant::now());
+        let first_step = steps;
         let mut order = loader.order(epoch);
+        if let Some(limit) = step_limit {
+            order.truncate(limit.saturating_mul(options.batch_size * options.accumulation));
+        }
         if task == ModelTask::Embeddings && order.len() % options.batch_size == 1 {
             order.pop();
         }
@@ -325,7 +429,8 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
             let mut accum = GradientsAccumulator::<AudioNet>::new();
             for chunk in group.chunks(options.batch_size) {
                 let batch = loader.batch(chunk, epoch, &ad)?;
-                let loss = loss::loss(&model, batch, &state.spec, options, teacher.as_ref())?;
+                let loss =
+                    loss::loss(&model, batch, &state.spec, options, teacher.as_ref(), epoch)?;
                 let value = loss.clone().into_scalar::<f64>();
                 ensure!(
                     value.is_finite(),
@@ -341,7 +446,7 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
                 );
                 if request.dry_run {
                     eprintln!("Dry run passed. Loss {value:.6}. No training files written.");
-                    return Ok(root);
+                    return Ok((root, None));
                 }
                 accum.accumulate(&model, gradients);
             }
@@ -349,6 +454,15 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
             steps += 1;
         }
         let mean = loss_sum / seen as f64;
+        if let (Some(stats), Some(timer)) = (&mut benchmark, timer) {
+            device.sync()?;
+            stats.epoch_ms.push(timer.elapsed().as_secs_f64() * 1000.);
+            stats.losses.push(mean);
+            stats.windows_per_epoch = seen;
+            stats.batch_size = options.batch_size.min(seen);
+            stats.optimizer_steps_per_epoch = steps - first_step;
+            continue;
+        }
         let snapshot = model.inference_snapshot();
         let metrics = if options.validation_enabled {
             let predictor = Predictor::from_parts(
@@ -371,7 +485,10 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
             None
         };
         let fitness = metrics.as_ref().map_or(-mean, ValidationSummary::fitness);
-        let improved = state.best_epoch == 0 || {
+        // Warmup and distillation optimize different objectives. Without
+        // validation, start comparing losses again at the phase boundary.
+        let new_objective = metrics.is_none() && options.self_distill_after == Some(epoch - 1);
+        let improved = state.best_epoch == 0 || new_objective || {
             let best = &state.history[state.best_epoch - 1];
             fitness > best.fitness || (fitness == best.fitness && mean < best.loss)
         };
@@ -417,10 +534,16 @@ pub fn train_on_device(request: TrainingRequest, device: Device) -> Result<PathB
             break;
         }
     }
-    Ok(root)
+    Ok((root, benchmark))
 }
 
 fn rate(options: &TrainOptions, epoch: usize) -> f64 {
+    if options
+        .self_distill_after
+        .is_some_and(|warmup| epoch > warmup)
+    {
+        return options.learning_rate * super::pretraining::SECOND_PHASE_RATE;
+    }
     if !options.cosine || options.epochs == 1 {
         return options.learning_rate;
     }

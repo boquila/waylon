@@ -1,6 +1,40 @@
 """ONNX opset 17 graph for the single-channel MBConv encoders."""
 
 import numpy as np
+from compact import linear, norm
+
+
+def _silu(g, x):
+    return g.op("Mul", x, g.op("Sigmoid", x))
+
+
+def conv_norm(g, x, path, stride=1, same=False, depthwise=False, activate=True):
+    """Convolution and normalization shared by both EfficientNet generations."""
+    weight = path + ".conv.weight"
+    x = g.op(
+        "Conv",
+        x,
+        g.param(weight),
+        strides=[stride, stride],
+        auto_pad="SAME_UPPER" if same or depthwise else "VALID",
+        group=g.shape(weight)[0] if depthwise else 1,
+    )
+    x = norm(g, x, path + ".bn")
+    return _silu(g, x) if activate else x
+
+
+def mbconv(g, x, path, stride, expand, residual):
+    """Inverted bottleneck with squeeze-and-excitation."""
+    old = x
+    if expand:
+        x = conv_norm(g, x, path + ".expand")
+    x = conv_norm(g, x, path + ".depthwise", stride=stride, depthwise=True)
+    pooled = g.op("ReduceMean", x, axes=[2, 3], keepdims=0)
+    gate = _silu(g, linear(g, pooled, path + ".reduce"))
+    gate = g.op("Sigmoid", linear(g, gate, path + ".excite"))
+    gate = g.op("Unsqueeze", gate, g.const(np.array([2, 3], np.int64)))
+    x = conv_norm(g, g.op("Mul", x, gate), path + ".project", activate=False)
+    return g.op("Add", x, old) if residual else x
 
 
 def efficientnet(g, x, spec):
@@ -11,53 +45,15 @@ def efficientnet(g, x, spec):
     }[spec["architecture"]]
     root = "encoder.efficientnet."
 
-    def silu(v):
-        return g.op("Mul", v, g.op("Sigmoid", v))
-
-    def conv(v, name, stride=1, depthwise=False, activate=True):
-        path = root + name + "."
-        weight = path + "conv.weight"
-        groups = g.shape(weight)[0] if depthwise else 1
-        v = g.op(
-            "Conv",
-            v,
-            g.param(weight),
-            strides=[stride, stride],
-            auto_pad="SAME_UPPER" if depthwise else "VALID",
-            group=groups,
-        )
-        stats = [
-            g.param(path + "bn." + suffix)
-            for suffix in ("gamma", "beta", "running_mean", "running_var")
-        ]
-        v = g.op("BatchNormalization", v, *stats, epsilon=1e-5)
-        return silu(v) if activate else v
-
-    def linear(v, name):
-        path = root + name + "."
-        y = g.op("MatMul", v, g.param(path + "weight"))
-        return g.op("Add", y, g.param(path + "bias"))
-
-    x = conv(x, "stem", stride=2)
+    x = conv_norm(g, x, root + "stem", stride=2)
     index = 0
     for stage, count in enumerate(repeats):
         for repeat in range(count):
-            prefix = f"blocks.{index}."
-            old = x
             stride = 2 if not repeat and stage in (1, 2, 3, 5) else 1
-            if stage:
-                x = conv(x, prefix + "expand")
-            x = conv(x, prefix + "depthwise", stride=stride, depthwise=True)
-            pooled = g.op("ReduceMean", x, axes=[2, 3], keepdims=0)
-            gate = silu(linear(pooled, prefix + "reduce"))
-            gate = g.op("Sigmoid", linear(gate, prefix + "excite"))
-            gate = g.op("Unsqueeze", gate, g.const(np.array([2, 3], np.int64)))
-            x = conv(g.op("Mul", x, gate), prefix + "project", activate=False)
-            if repeat:
-                x = g.op("Add", x, old)
+            x = mbconv(g, x, root + f"blocks.{index}", stride, stage > 0, repeat > 0)
             index += 1
 
-    spatial = conv(x, "top")
+    spatial = conv_norm(g, x, root + "top")
     embedding = g.op("ReduceMean", spatial, axes=[2, 3], keepdims=0)
     logits = _prototype_logits(g, spatial) if spec.get("prototypes") else None
     return spatial, embedding, logits

@@ -78,10 +78,14 @@ jobs:
         with:
           enable-cache: true
           cache-dependency-glob: tools/**/*.py
-      - name: Verify the tensor converter without external weights
-        run: uv run tools/efficientnet/test_convert.py
+      - name: Verify the tensor converters without external weights
+        run: |
+          uv run tools/efficientnet/test_convert.py
+          uv run tools/efficientnet_v2/test_convert.py
       - name: All encoder scales
-        run: cargo test --locked --release --lib models::efficientnet::tests -- --include-ignored --test-threads 1
+        run: cargo test --locked --release --lib models::efficientnet -- --include-ignored --test-threads 1
+      - name: Resume prototype pretraining between objectives
+        run: cargo test --locked --release --test workflows two_phase -- --ignored --test-threads 1
       - name: Verify exported waveforms in ONNX Runtime
         run: cargo test --locked --release --test onnx -- --ignored --test-threads 1
 

@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.10,<3.15"
-# dependencies = ["torch==2.11.0", "numpy>=1.26,<3", "safetensors>=0.5,<1", "onnxruntime>=1.20,<2"]
+# dependencies = ["torch==2.11.0", "numpy>=1.26,<3", "safetensors>=0.5,<1", "onnxruntime>=1.20,<2", "onnx>=1.17,<2"]
 #
 # [tool.uv.sources]
 # torch = [{ index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }]
@@ -187,16 +187,24 @@ def check(args, folder):
 
     spec = run("info")
     is_cnn = spec["architecture"] == "cnn6"
-    if not is_cnn and spec["architecture"] not in (
-        "efficientnet-b0",
-        "efficientnet-b3",
-    ):
-        raise ValueError("use a CNN6 or EfficientNet B0/B3 artifact")
+    is_v2 = spec["architecture"] == "efficientnet-v2-s"
+    durations = {
+        "cnn6": 10,
+        "efficientnet-b0": 5,
+        "efficientnet-b3": 5,
+        "efficientnet-v2-s": 3,
+    }
+    if spec["architecture"] not in durations:
+        raise ValueError("use a CNN6, EfficientNet B0/B3 or EfficientNetV2-S artifact")
     audio = folder / "test.wav"
-    seconds = 10 if is_cnn else 5
+    seconds = durations[spec["architecture"]]
     samples = fixture(audio, seconds)
     with_logits = spec["task"] != "embeddings"
-    if args.reference.suffix.lower() in (".bq", ".onnx"):
+    if is_v2:
+        from efficientnet_v2.reference import reference
+
+        spatial, embedding, logits = reference(args.reference, samples, with_logits)
+    elif args.reference.suffix.lower() in (".bq", ".onnx"):
         spatial, embedding, logits = onnx(args.reference, samples, with_logits)
     else:
         import torch
@@ -214,9 +222,12 @@ def check(args, folder):
     windows = result["windows"]
     patches = [w["patch_embeddings"] for w in windows]
     maps = [np.reshape(p["values"], p["shape"]) for p in patches]
-    compare("spatial", maps, spatial, 2e-4)
-    compare("embedding", [w["embedding"] for w in windows], embedding, 2e-5)
-    compare("recording mean", result["audio_embedding"], embedding.mean(0), 2e-5)
+    # V2's high-order GeM is sensitive to small changes in the largest cells,
+    # particularly on the constant zero-input image in the second window.
+    tol = 1.5e-4 if is_v2 else 2e-5
+    compare("spatial", maps, spatial, 6e-4 if is_v2 else 2e-4)
+    compare("embedding", [w["embedding"] for w in windows], embedding, tol)
+    compare("recording mean", result["audio_embedding"], embedding.mean(0), tol)
     if not with_logits:
         return
     z = logits * args.logit_scale + args.logit_bias

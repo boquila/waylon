@@ -3,6 +3,8 @@
 //! The three encoder reductions are reversed by bilinear upsampling with
 //! additive skip connections. The bottleneck mixes context across time after
 //! collapsing the frequency axis. Inputs have shape `[N, 1, 128, T]`.
+//! [Paper](https://www.biorxiv.org/content/10.1101/2022.12.14.520490v2.full)
+//! and [reference implementation](https://github.com/macaodha/batdetect2).
 
 use burn::{
     module::{Module, Param},
@@ -188,6 +190,20 @@ impl Net2d {
     }
 }
 
+/// Total softmax probability and most probable class at one grid cell.
+pub(crate) fn foreground(data: &[f32], classes: usize, plane: usize, cell: usize) -> (f32, usize) {
+    let logit = |c: usize| data[c * plane + cell];
+    let mut class = 0;
+    for i in 1..classes {
+        if logit(i) > logit(class) {
+            class = i;
+        }
+    }
+    let max = logit(class).max(logit(classes));
+    let mass: f32 = (0..classes).map(|i| (logit(i) - max).exp()).sum();
+    (mass / (mass + (logit(classes) - max).exp()), class)
+}
+
 /// Decode one window. A peak represents the event's start and lowest frequency.
 /// The confidence is the total probability assigned to foreground classes.
 /// The caller clips detections to valid audio and merges overlapping windows.
@@ -206,20 +222,9 @@ pub fn decode(
     if classes == 0 || (classes + 3).checked_mul(plane) != Some(data.len()) {
         return Vec::new();
     }
-    let mut scores = Vec::with_capacity(plane);
-    for cell in 0..plane {
-        let logit = |c: usize| data[c * plane + cell];
-        let mut class = 0;
-        for i in 1..classes {
-            if logit(i) > logit(class) {
-                class = i;
-            }
-        }
-        let max = logit(class).max(logit(classes));
-        let foreground: f32 = (0..classes).map(|i| (logit(i) - max).exp()).sum();
-        let probability = foreground / (foreground + (logit(classes) - max).exp());
-        scores.push((probability, class));
-    }
+    let scores: Vec<_> = (0..plane)
+        .map(|cell| foreground(data, classes, plane, cell))
+        .collect();
 
     // The local max filter is class-agnostic. Class selection occurs at each
     // retained peak, after ranking by foreground probability.

@@ -137,12 +137,29 @@ pub struct Dataset {
 }
 
 impl Dataset {
-    /// Resolve a manifest or classification directory, validate labels, and
+    /// Resolve a manifest, class folders or unlabeled audio, validate labels and
     /// reject files or recording groups shared by different splits.
     ///
+    /// Without a manifest, files directly in the training directory select
+    /// embedding pretraining. Otherwise, immediate subdirectories name classes.
     /// Use [`inspect`] with `verify_audio = true` to also decode every file.
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         Ok(manifest::load(path.as_ref())?.disjoint()?.dataset)
+    }
+
+    #[cfg(feature = "training")]
+    pub(crate) fn for_training(path: &Path, pretrain: bool) -> Result<Self> {
+        let dataset = Self::load(path)?;
+        // A stray WAV next to class folders must not silently switch a
+        // supervised CLI run to a contrastive objective.
+        ensure!(
+            pretrain
+                || dataset.task != ModelTask::Embeddings
+                || path.is_file()
+                || manifest::directory_manifest(path).is_some(),
+            "found audio outside class folders. Move it into a class folder or use pretrain for unlabeled audio"
+        );
+        Ok(dataset)
     }
 
     /// Split order is always train, val, test. Empty splits are included.

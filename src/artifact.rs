@@ -33,6 +33,7 @@ impl ModelId {
         match self {
             Self::Cnn6 => AudioConfig::cnn6(),
             Self::Net2d => AudioConfig::net2d(),
+            Self::EfficientNetV2S => AudioConfig::efficientnet_v2_s(),
             Self::EfficientNetB0 | Self::EfficientNetB3 => AudioConfig::efficientnet_b3(),
             _ => AudioConfig::default(),
         }
@@ -57,6 +58,12 @@ impl ModelSpec {
     /// Reject mismatched class tables, tasks and spectrogram dimensions.
     pub fn validate(&self) -> Result<()> {
         self.audio.validate()?;
+        if self.architecture == ModelId::EfficientNetV2S {
+            ensure!(
+                self.audio.compression == crate::features::Compression::DbImage,
+                "efficientnet-v2-s requires normalized dB images. Omit audio from the manifest for the preset"
+            );
+        }
         if self.architecture == ModelId::Net2d {
             ensure!(
                 self.audio.compression == crate::features::Compression::PcenDenoise,
@@ -72,17 +79,8 @@ impl ModelSpec {
                 "blank or duplicate class name {name:?}"
             );
         }
-        ensure!(
-            self.architecture.supports(self.task),
-            "{} does not support {}",
-            self.architecture,
-            self.task
-        );
-        ensure!(
-            self.class_names.is_empty() == (self.task == ModelTask::Embeddings),
-            "only embedding models have an empty class table"
-        );
-        Ok(())
+        self.architecture
+            .check_head(self.task, self.class_names.len(), self.prototypes)
     }
 
     /// Read the manifest without materializing model tensors.
@@ -133,32 +131,60 @@ pub(crate) fn check_applied(result: ApplyResult) -> Result<()> {
 }
 
 pub(crate) fn load(path: &Path, device: &Device) -> Result<(ModelSpec, AudioNet)> {
-    let spec = ModelSpec::from_burnpack(path)?;
-    let mut net = spec.init(device)?.for_inference();
-    let mut store = BurnpackStore::from_file(path).auto_extension(false);
-    check_applied(net.load_from(&mut store)?)?;
-    Ok((spec, net))
+    // A live file-backed tensor on Windows blocks replacing last.bpk while
+    // a predictor is using the previous epoch. Keep an owned snapshot there.
+    #[cfg(windows)]
+    let reader = Reader::from_bytes(Bytes::from_bytes_vec(
+        fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+    ))?;
+    #[cfg(not(windows))]
+    let reader =
+        Reader::from_file_exact(path).with_context(|| format!("opening {}", path.display()))?;
+    load_reader(reader, device)
 }
 
 pub(crate) fn load_bytes(data: &[u8], device: &Device) -> Result<(ModelSpec, AudioNet)> {
-    let bytes = Bytes::from_bytes_vec(data.to_vec());
-    let reader = Reader::from_bytes(bytes.clone())?;
+    load_reader(
+        Reader::from_bytes(Bytes::from_bytes_vec(data.to_vec()))?,
+        device,
+    )
+}
+
+fn load_reader(reader: Reader, device: &Device) -> Result<(ModelSpec, AudioNet)> {
+    // Read metadata and all tensors from the same generation, even if a
+    // training process atomically replaces the artifact during this load.
     let spec = ModelSpec::read(&reader)?;
     let mut net = spec.init(device)?.for_inference();
-    let mut store = BurnpackStore::from_bytes(Some(bytes));
-    check_applied(net.load_from(&mut store)?)?;
+    check_applied(net.apply(reader.into_tensors()?, None, None, false))?;
     Ok((spec, net))
 }
 
 pub(crate) fn save(net: &AudioNet, spec: &ModelSpec, path: &Path, replace: bool) -> Result<()> {
     spec.validate()?;
-    let mut store = BurnpackStore::from_file(path)
+    if !replace {
+        ensure!(!path.try_exists()?, "{} already exists", path.display());
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::create_dir_all(parent)?;
+    let staged = tempfile::NamedTempFile::new_in(parent)?.into_temp_path();
+    let mut store = BurnpackStore::from_file(&staged)
         .auto_extension(false)
-        .overwrite(replace)
+        .overwrite(true)
         .metadata("waylon.format", FORMAT)
         .metadata("waylon.spec", serde_json::to_string(spec)?);
     net.save_into(&mut store)
         .with_context(|| format!("saving {}", path.display()))?;
+    drop(store);
+    if replace {
+        staged
+            .persist(path)
+            .with_context(|| format!("replacing {}", path.display()))?;
+    } else {
+        staged.persist_noclobber(path)?;
+    }
     Ok(())
 }
 

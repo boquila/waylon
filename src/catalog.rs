@@ -57,6 +57,10 @@ pub enum ModelId {
     #[serde(rename = "efficientnet-b3")]
     #[value(name = "efficientnet-b3")]
     EfficientNetB3,
+    /// EfficientNetV2-S with generalized mean pooling and two attention heads.
+    #[serde(rename = "efficientnet-v2-s")]
+    #[value(name = "efficientnet-v2-s")]
+    EfficientNetV2S,
 }
 
 impl ModelId {
@@ -69,6 +73,7 @@ impl ModelId {
             Self::Net2d => "net2d",
             Self::EfficientNetB0 => "efficientnet-b0",
             Self::EfficientNetB3 => "efficientnet-b3",
+            Self::EfficientNetV2S => "efficientnet-v2-s",
         }
     }
 

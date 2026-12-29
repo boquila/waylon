@@ -2,6 +2,7 @@
 /.waylon-local
 /runs
 *.bpk
+*.bq
 *.safetensors
 *.onnx
 *.pth

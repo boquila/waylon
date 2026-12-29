@@ -34,9 +34,13 @@ def checked_labels(labels):
     return labels
 
 
-def parse_labels(raw, suffix):
+def parse_labels(raw, suffix, *, label_column=None, index_column="index"):
     """Decode a class table, preserving the original index order."""
     text = raw.decode("utf-8-sig")
+    if suffix.lower() != ".csv" and (
+        label_column is not None or index_column != "index"
+    ):
+        raise ValueError("column selection requires a CSV label file")
     if suffix.lower() == ".json":
         labels = json.loads(text)
         if isinstance(labels, dict):
@@ -44,26 +48,34 @@ def parse_labels(raw, suffix):
     elif suffix.lower() == ".csv":
         rows = csv.DictReader(io.StringIO(text))
         fields = rows.fieldnames or []
-        key = "label" if "label" in fields else "display_name"
-        if "index" not in fields or key not in fields:
-            raise ValueError("CSV needs columns index and label or display_name")
+        key = label_column or ("label" if "label" in fields else "display_name")
+        if index_column not in fields or key not in fields:
+            raise ValueError(
+                f"CSV needs columns {index_column} and {label_column or 'label or display_name'}"
+            )
         labels = []
         for i, row in enumerate(rows):
             if None in row:
                 raise ValueError(
                     f"extra CSV fields at label {i}, quote names containing commas"
                 )
-            if not (row["index"] or "").isdecimal() or int(row["index"]) != i:
-                raise ValueError(f"expected label index {i}, got {row['index']}")
+            index = row[index_column] or ""
+            if not index.isdecimal() or int(index) != i:
+                raise ValueError(f"expected label index {i}, got {index}")
             labels.append(row[key])
     else:
         labels = text.splitlines()
     return checked_labels(labels)
 
 
-def labels_from_file(path):
+def labels_from_file(path, *, label_column=None, index_column="index"):
     """Read ordered labels from CSV, JSON, or one name per line."""
-    return parse_labels(path.read_bytes(), path.suffix)
+    return parse_labels(
+        path.read_bytes(),
+        path.suffix,
+        label_column=label_column,
+        index_column=index_column,
+    )
 
 
 def read_bq(path):

@@ -1,4 +1,4 @@
-//! CNN6 encoder from the PANNs audio tagging family.
+//! CNN6 encoder from the [PANNs](https://arxiv.org/abs/1912.10211) audio tagging family.
 //!
 //! The converter transposes the time/frequency axes of the reference kernels
 //! so all Waylon encoders share an ascending frequency × time input.

@@ -1,0 +1,242 @@
+mod common;
+
+use burn_store::{ModuleSnapshot, SafetensorsStore};
+use common::Project;
+use serde_json::Value;
+use std::fs;
+use waylon::{Device, ModelId, ModelSpec, ModelTask, Result, pack_weights_to};
+
+fn with_weights() -> Result<Project> {
+    let p = Project::demo("classify");
+    let id = ModelId::TinyCnn;
+    let mut spec = ModelSpec::new(id, ModelTask::Classify, vec!["a".into(), "b".into()]);
+    spec.audio.window_size = 0.32;
+    spec.audio.stride = 0.32;
+    spec.audio.n_bins = 32;
+    let weights = p.path().join("model.safetensors");
+    let manifest = weights.with_extension("json");
+    fs::write(&manifest, serde_json::to_vec(&spec)?)?;
+    spec.init(&Device::flex())?
+        .save_into(&mut SafetensorsStore::from_file(&weights))?;
+    pack_weights_to(id, &weights, &manifest, weights.with_extension("bpk"))?;
+    Ok(p)
+}
+
+fn report(p: &Project, name: &str) -> Value {
+    serde_json::from_slice(&fs::read(p.path().join(name)).unwrap()).unwrap()
+}
+
+#[test]
+fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
+    let p = with_weights()?;
+    let prediction: Value = serde_json::from_str(&p.run(&[
+        "bench",
+        "--model",
+        "model.bpk",
+        "--warmup",
+        "0",
+        "--iterations",
+        "1",
+        "--json",
+    ]))?;
+    assert_eq!(prediction["timed_runs"], 1);
+    assert_eq!(prediction["warmup_runs"], 0);
+    assert!(prediction["mean_ms"].as_f64().unwrap() > 0.);
+    assert_eq!(prediction["p95_ms"], prediction["mean_ms"]);
+
+    let printed: Value = serde_json::from_str(&p.run(&[
+        "bench",
+        "predict",
+        "--model",
+        ".",
+        "--batch",
+        "1,2",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+        "--save",
+        "base.json",
+        "--json",
+    ]))?;
+    let mut base = report(&p, "base.json");
+    assert_eq!(printed, base);
+    let rows = base["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    for (i, row) in rows.iter().enumerate() {
+        let measurement = &row["measurement"]["predict"];
+        assert_eq!(measurement["batch"], i + 1);
+        assert_eq!(
+            measurement["inferences_per_second"],
+            row["windows_per_second"]
+        );
+        assert!(row["audio_seconds_per_second"].as_f64().unwrap() > 0.);
+        assert_eq!(row["weights_sha256"].as_str().unwrap().len(), 64);
+    }
+    assert!(
+        !p.invoke(&["bench", "--compare", "base.json", "--save", "base.json"])
+            .status
+            .success()
+    );
+    assert_eq!(report(&p, "base.json"), base);
+
+    // Force a regression independently of CPU load and timer resolution.
+    base["rows"][0]["windows_per_second"] = 1e30.into();
+    fs::write(p.path().join("fast.json"), serde_json::to_vec(&base)?)?;
+    let output = p.invoke(&[
+        "bench",
+        "--compare",
+        "fast.json",
+        "--fail-on-regression",
+        "10",
+        "--save",
+        "after.json",
+        "--json",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    let after = report(&p, "after.json");
+    assert_eq!(after["rows"].as_array().unwrap().len(), 2);
+    assert!(after["rows"][0]["change_percent"].as_f64().unwrap() < -10.);
+    assert!(String::from_utf8_lossy(&output.stderr).contains("throughput regression"));
+
+    base["rows"][0]["weights_sha256"] = "changed".into();
+    fs::write(p.path().join("stale.json"), serde_json::to_vec(&base)?)?;
+    let output = p.invoke(&["bench", "--compare", "stale.json", "--json"]);
+    assert!(!output.status.success());
+    let partial: Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(partial["failures"].as_array().unwrap().len(), 1);
+    assert_eq!(partial["rows"].as_array().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn benchmark_rejects_ambiguous_or_empty_workloads() -> Result<()> {
+    let p = with_weights()?;
+    for args in [
+        &["--compare", "base.json", "--model", "model.bpk"][..],
+        &["--compare", "base.json", "--fail-on-regression", "101"],
+        &["--fail-on-regression", "5"],
+        &["--model", "model.bpk", "--runs", "0"],
+        &["--model", "model.bpk", "--batch", "0"],
+        &["--model", "model.bpk", "--steps", "2"],
+        &["train", "--suite", "--architecture", "tiny-cnn"],
+        &["train", "--task", "embeddings", "--batch", "1"],
+    ] {
+        let args = [&["bench"][..], args].concat();
+        assert!(!p.invoke(&args).status.success(), "{args:?}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "training")]
+#[test]
+fn training_runs_real_updates_and_compares_training_data_only() -> Result<()> {
+    let p = Project::demo("classify");
+    p.run(&[
+        "bench",
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo/data.yaml",
+        "--steps",
+        "1",
+        "--workers",
+        "1",
+        "--warmup",
+        "1",
+        "--runs",
+        "2",
+        "--batch",
+        "4",
+        "--save",
+        "train.json",
+    ]);
+    let base = report(&p, "train.json");
+    let row = &base["rows"][0];
+    let timing = &row["measurement"]["train"];
+    assert_eq!(timing["windows_per_epoch"], 4);
+    assert_eq!(timing["optimizer_steps_per_epoch"], 1);
+    let durations = timing["epoch_ms"].as_array().unwrap();
+    assert_eq!(durations.len(), 3);
+    let median = (durations[1].as_f64().unwrap() + durations[2].as_f64().unwrap()) / 2.;
+    assert!((row["windows_per_second"].as_f64().unwrap() * median - 4_000.).abs() < 1e-8);
+    assert!(
+        timing["losses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(Value::is_number)
+    );
+
+    for split in ["val", "train"] {
+        let path = p.path().join(format!("demo/{split}/low/000.wav"));
+        let mut bytes = fs::read(&path)?;
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(path, bytes)?;
+        let output = p.invoke(&["bench", "--compare", "train.json"]);
+        assert_eq!(output.status.success(), split == "val", "{output:?}");
+    }
+    assert!(!p.path().join("runs").exists());
+    Ok(())
+}
+
+#[cfg(feature = "training")]
+#[test]
+fn generated_data_replays_from_a_fresh_directory() -> Result<()> {
+    let p = Project::demo("detect");
+    p.run(&[
+        "bench",
+        "train",
+        "--task",
+        "detect",
+        "--batch",
+        "2",
+        "--steps",
+        "1",
+        "--warmup",
+        "0",
+        "--runs",
+        "1",
+        "--save",
+        "generated.json",
+    ]);
+    let replay: Value =
+        serde_json::from_str(&p.run(&["bench", "--compare", "generated.json", "--json"]))?;
+    assert!(replay["rows"][0]["change_percent"].is_number());
+    assert_eq!(replay["rows"][0]["measurement"]["train"]["task"], "detect");
+    assert!(!p.path().join("runs").exists());
+    Ok(())
+}
+
+#[cfg(feature = "training")]
+#[test]
+fn training_probe_counts_actual_batches_without_writing_a_run() -> Result<()> {
+    use waylon::training::runtime::{TrainingInitialization, TrainingRequest, benchmark_training};
+
+    let p = Project::demo("classify");
+    let mut request = TrainingRequest::new(
+        TrainingInitialization::Scratch(ModelId::TinyCnn),
+        p.path().join("demo/data.yaml"),
+    );
+    let root = p.path().join("forbidden");
+    request.run_root = root.clone();
+    request.options.epochs = 1;
+    request.options.batch_size = 32;
+    assert!(benchmark_training(request.clone(), Device::flex(), 0).is_err());
+    let probe = benchmark_training(request, Device::flex(), 1)?;
+    assert_eq!(probe.batch_size, 24);
+    assert_eq!(probe.windows_per_epoch, 24);
+    assert_eq!(probe.optimizer_steps_per_epoch, 1);
+    assert_eq!(probe.losses.len(), 1);
+    assert!(!root.exists());
+    Ok(())
+}
+
+#[cfg(not(feature = "training"))]
+#[test]
+fn inference_build_explains_how_to_enable_training_benchmarks() {
+    let output = Project::demo("classify").invoke(&["bench", "train"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--features training"));
+}
