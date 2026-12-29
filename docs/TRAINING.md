@@ -73,4 +73,4 @@ waylon val --model runs/digits/exports/best.bpk --data digits --split test --bat
 
 [Free Spoken Digit Dataset](https://github.com/Jakobovski/free-spoken-digit-dataset) (CC BY-SA 4.0). Four training speakers. Validation and test use different speakers, 500 clips each.
 
-Mean top-1 across seeds 42, 7 and 123 was **97.0% validation** and **93.0% test**. Omit `--device gpu` for CPU training.
+Mean top-1 across seeds 42, 7 and 123 was **97.0% validation** and **93.0% test**. Omit `--device gpu` for CPU training. [Try 40 labels](../tools/spoken_digits/README.md).

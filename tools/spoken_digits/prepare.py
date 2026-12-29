@@ -9,6 +9,7 @@ import csv
 import hashlib
 import io
 import itertools
+import random
 import tempfile
 import urllib.request
 import zipfile
@@ -77,10 +78,27 @@ def prepare(source, directory):
     (directory / "ATTRIBUTION.md").write_bytes(ATTRIBUTION.encode())
 
 
+def subset(directory, seed):
+    """Keep one randomly chosen example per training speaker and digit."""
+    rng = random.Random(seed)
+    table = directory / f"few-{seed}.csv"
+    with table.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("path", "label", "group"))
+        for speaker, digit in itertools.product(SPEAKERS["train"], range(10)):
+            index = rng.randrange(50)
+            writer.writerow((f"recordings/{digit}_{speaker}_{index}.wav", digit, speaker))
+    table.with_suffix(".yaml").write_bytes(MANIFEST.replace("train.csv", table.name).encode())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, required=True, help="New dataset directory")
     parser.add_argument("--archive", type=Path, help="Use a local copy of the pinned ZIP offline")
+    parser.add_argument(
+        "--few-shot", type=int, nargs="+", metavar="SEED", default=[],
+        help="Also make few-SEED.yaml with one example per training speaker and digit",
+    )
     args = parser.parse_args()
     output = args.out_dir
     if output.exists() or output.is_symlink():
@@ -97,10 +115,14 @@ def main():
                 source = urllib.request.urlopen(URL, timeout=60)
             with source:
                 prepare(source, stage)
+            for seed in args.few_shot:
+                subset(stage, seed)
             stage.rename(output)
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         parser.error(str(exc))
     print(f"Prepared {output / 'data.yaml'} with 2,000 training, 500 validation and 500 test WAVs")
+    for seed in args.few_shot:
+        print(f"Prepared {output / f'few-{seed}.yaml'} with 40 training WAVs")
     print(f"FSDD v1.0.10, CC BY-SA 4.0. See {output / 'ATTRIBUTION.md'} for credit.")
 
 
