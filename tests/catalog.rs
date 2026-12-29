@@ -77,6 +77,7 @@ fn download_tasks_follow_converter_defaults_and_options() {
         (ModelId::MobileNetV1, &[Tag, Classify, Embeddings]),
         (ModelId::AstBase, &[Tag, Classify, Embeddings]),
         (ModelId::EfficientNetB3, &[Classify, Tag, Embeddings]),
+        (ModelId::EfficientNetDual, &[Tag, Classify, Embeddings]),
         (ModelId::EfficientNetV2S, &[Tag, Classify, Embeddings]),
         (ModelId::Net2d, &[Detect]),
         (ModelId::Yolo11s, &[Detect]),
@@ -100,7 +101,12 @@ fn download_tasks_follow_converter_defaults_and_options() {
                 .any(|e| e["architecture"] == "efficientnet-b3")
         );
         let entries = models(&["--official", "--task", task]);
-        assert_eq!(entries.len(), if task == "embeddings" { 5 } else { 3 });
+        assert_eq!(entries.len(), if task == "embeddings" { 6 } else { 4 });
+        assert!(
+            entries
+                .iter()
+                .any(|e| e["architecture"] == "efficientnet-dual")
+        );
         assert!(entries.iter().all(|e| e["architecture"] != "cnn6"));
     }
     let tags = models(&["--pretrained", "--task", "tag"]);

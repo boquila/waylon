@@ -2,15 +2,17 @@
 # requires-python = ">=3.10,<3.15"
 # dependencies = ["h5py>=3.11,<4", "numpy>=1.26,<3", "safetensors>=0.5,<1", "tflite==2.18.0"]
 # ///
-"""Convert local FP32 dual-band weights without executing the source graph.
+"""Convert FP32 dual-band weights without executing the source graph.
 
 Use the Keras HDF5 checkpoint for fine-tuning. TFLite has already folded
 normalization into its convolution kernels. See https://zenodo.org/records/15050749.
 """
 
+import io
 import json
 import struct
 import sys
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,7 +21,19 @@ import numpy as np
 from lite import Lite
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from weights import checked_labels, encoder_args, save_import
+from weights import checked_labels, encoder_args, fetch, parse_labels, save_import
+
+# CC BY-NC-SA 4.0. Read only the acoustic model and its matching label order.
+RELEASE = "https://zenodo.org/records/15050749/files/BirdNET_v2.4_keras.zip?download=1"
+DIGEST = "893469ec2780d74f1f2bed5957071c97db26e75c97d9f55e6f664973b99e88ce"
+
+
+def published(task):
+    with zipfile.ZipFile(io.BytesIO(fetch(RELEASE, DIGEST, 123_874_754))) as archive:
+        labels = []
+        if task != "embeddings":
+            labels = parse_labels(archive.read("labels/en_us.txt"), ".txt")
+        return io.BytesIO(archive.read("audio-model.h5")), labels
 
 
 @dataclass(frozen=True)
@@ -187,13 +201,20 @@ def convert(source, labels, task):
 
 
 def main():
-    args, labels = encoder_args(__doc__, "local .h5 or .tflite")
-    suffix = args.source.suffix.lower()
+    args, labels = encoder_args(
+        __doc__, "local .h5 or .tflite", official_help="download the verified Keras release"
+    )
+    if args.official:
+        source, labels = published(args.task)
+        suffix = ".h5"
+    else:
+        source = args.source
+        suffix = source.suffix.lower()
     if suffix in (".h5", ".hdf5"):
-        with h5py.File(args.source, "r") as model:
+        with h5py.File(source, "r") as model:
             state, spec = convert(Keras(model), labels, args.task)
     elif suffix == ".tflite":
-        state, spec = convert(Lite(args.source.read_bytes()), labels, args.task)
+        state, spec = convert(Lite(source.read_bytes()), labels, args.task)
     else:
         raise ValueError("expected a local .h5 or .tflite file")
     save_import(args.output, state, spec)

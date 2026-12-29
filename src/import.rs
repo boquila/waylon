@@ -71,6 +71,7 @@ impl ModelId {
                 | Self::AstBase
                 | Self::Fmn04
                 | Self::Fmn10
+                | Self::EfficientNetDual
                 | Self::EfficientNetV2S
         )
     }
@@ -86,7 +87,7 @@ impl ModelId {
         match self {
             Self::Cnn6 => &[Tag],
             Self::Fmn04 | Self::Fmn10 => &[Segment, Embeddings],
-            Self::MobileNetV1 | Self::AstBase | Self::EfficientNetV2S => {
+            Self::MobileNetV1 | Self::AstBase | Self::EfficientNetV2S | Self::EfficientNetDual => {
                 &[Tag, Classify, Embeddings]
             }
             Self::EfficientNetB3 => &[Classify, Tag, Embeddings],

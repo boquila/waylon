@@ -27,10 +27,10 @@ Uses the [Perch 2.0 PyTorch port](https://huggingface.co/matijama/perch-v2-pytor
 
 ## EfficientNet Dual
 
-Extract the [BirdNET 2.4 Keras archive](https://zenodo.org/records/15050749) ([CC BY-NC-SA 4.0](https://birdnet-team.github.io/BirdNET-Analyzer/stable/models.html#licenses)). Fine-tune on your own class folders.
+Fine-tune [BirdNET 2.4](https://zenodo.org/records/15050749) ([CC BY-NC-SA 4.0](https://birdnet-team.github.io/BirdNET-Analyzer/stable/models.html#licenses)) on your own recordings.
 
 ```console
-waylon pack-weights --architecture efficientnet-dual --source audio-model.h5 --labels labels/en_us.txt
+waylon pack-weights --architecture efficientnet-dual --pretrained
 waylon train --model efficientnet-dual.bpk --data sounds --learning-rate 0.0001 --epochs 10
 ```
 

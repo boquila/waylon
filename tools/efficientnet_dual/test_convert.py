@@ -4,11 +4,14 @@
 # ///
 """Exercise dual-band conversions without external weights."""
 
+import io
 import unittest
+import zipfile
+from unittest.mock import patch
 
 import h5py
 import numpy as np
-from convert import Keras, convert
+from convert import DIGEST, RELEASE, Keras, convert, published
 from lite import Lite, affine
 
 
@@ -57,6 +60,19 @@ class Conversion(unittest.TestCase):
         self.model = h5py.File("test.h5", "w", driver="core", backing_store=False)
         self.addCleanup(self.model.close)
         fixture(self.model)
+
+    def test_release_uses_audio_graph_and_matching_class_order(self):
+        release = io.BytesIO()
+        with zipfile.ZipFile(release, "w") as archive:
+            archive.writestr("meta-model.h5", b"unrelated")
+            archive.writestr("audio-model.h5", b"audio")
+            archive.writestr("labels/en_us.txt", b"high\nlow\n")
+        with patch("convert.fetch", return_value=release.getvalue()) as fetch:
+            source, labels = published("tag")
+            fetch.assert_called_once_with(RELEASE, DIGEST, 123_874_754)
+            self.assertEqual(source.read(), b"audio")
+            self.assertEqual(labels, ["high", "low"])
+            self.assertEqual(published("embeddings")[1], [])
 
     def test_native_axes_and_learned_exponents(self):
         out, meta = convert(Keras(self.model), ["high", "low"], "tag")
