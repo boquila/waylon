@@ -10,8 +10,10 @@ use rand::{Rng, SeedableRng, seq::SliceRandom};
 use rand_chacha::ChaCha8Rng;
 use rayon::prelude::*;
 use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
+use std::ops::Range;
 use tempfile::{NamedTempFile, TempPath};
 
+mod detector_probe;
 mod probe;
 
 /// The index stores offsets for dense tasks. Long recordings that exceed
@@ -31,6 +33,9 @@ struct Index {
 pub(super) struct Loader<'a> {
     spec: &'a ModelSpec,
     records: &'a [Recording],
+    /// Only finite detector probes reorder sources and cache partial recordings.
+    /// Each selected cache slot maps to (recording, resampled start).
+    spans: Vec<(usize, usize)>,
     storage: Vec<Storage>,
     cached: Option<probe::Features>,
     entries: Vec<Index>,
@@ -79,9 +84,10 @@ fn cache_recording(
     spec: &ModelSpec,
     space: usize,
     tiled: bool,
+    mut span: Option<Range<usize>>,
 ) -> Result<(Storage, usize)> {
     let cfg = &spec.audio;
-    let limit = if tiled {
+    let limit = if tiled && span.is_none() {
         space.max(cfg.window_samples())
     } else {
         space
@@ -91,6 +97,18 @@ fn cache_recording(
     let mut disk: Option<BufWriter<NamedTempFile>> = None;
     let info =
         AudioSource::from(record.path.as_path()).visit_samples(cfg.sample_rate, |block| {
+            // Validate the full stream, but only cache the contiguous probe span.
+            let block = if let Some(span) = &mut span {
+                let part = &block[span.start.min(block.len())..span.end.min(block.len())];
+                span.start = span.start.saturating_sub(block.len());
+                span.end = span.end.saturating_sub(block.len());
+                part
+            } else {
+                block
+            };
+            if block.is_empty() {
+                return Ok(());
+            }
             count = count
                 .checked_add(block.len())
                 .context("audio is too long")?;
@@ -195,8 +213,8 @@ impl<'a> Loader<'a> {
         Self::with_limit(records, spec, options, usize::MAX)
     }
 
-    /// Probes need only enough recordings to fill their requested steps.
     /// Count windows, since one recording can fill many detector batches.
+    /// A finite detector probe prefers busy regions to a silent prefix.
     pub fn with_limit(
         records: &'a [Recording],
         spec: &'a ModelSpec,
@@ -211,11 +229,24 @@ impl<'a> Loader<'a> {
         let mut space = options.cache_mb.saturating_mul(1024 * 1024) / 4;
         let tiled = matches!(spec.task, ModelTask::Detect | ModelTask::Embeddings);
         let frontend = Frontend::new(cfg.clone())?;
+        let probes = if spec.task == ModelTask::Detect && limit != usize::MAX {
+            detector_probe::rank(records, cfg)
+        } else {
+            Vec::new()
+        };
+        let mut spans = Vec::new();
         for (i, rec) in records.iter().enumerate() {
             if entries.len() == limit {
                 break;
             }
-            let (cached, length) = cache_recording(rec, spec, space, tiled)?;
+            let (rec, span) = if let Some(probe) = probes.get(i) {
+                let samples = probe.samples(cfg, limit - entries.len());
+                spans.push((probe.recording, samples.start));
+                (&records[probe.recording], Some(samples))
+            } else {
+                (rec, None)
+            };
+            let (cached, length) = cache_recording(rec, spec, space, tiled, span)?;
             if matches!(cached, Storage::Memory(_)) {
                 space -= length;
             }
@@ -254,7 +285,12 @@ impl<'a> Loader<'a> {
         Ok(Self {
             spec,
             // Secondary mixture sources must come from the same prefix.
-            records: &records[..storage.len()],
+            records: if spans.is_empty() {
+                &records[..storage.len()]
+            } else {
+                records
+            },
+            spans,
             storage,
             cached: None,
             entries,
@@ -278,7 +314,6 @@ impl<'a> Loader<'a> {
     }
 
     fn sample(&self, entry: &Index, rng: &mut impl Rng) -> Result<Vec<f32>> {
-        let rec = &self.records[entry.recording];
         let cfg = &self.spec.audio;
         let size = cfg.window_samples();
         let mut start = |length: usize| {
@@ -288,7 +323,12 @@ impl<'a> Loader<'a> {
         };
         Ok(match &self.storage[entry.recording] {
             Storage::Memory(samples) => crop(samples, start(samples.len()), size),
-            Storage::Source(len) => stream_crop(rec, cfg.sample_rate, *len, start(*len), size)?,
+            Storage::Source(len) => {
+                // A partial detector span is always cached in RAM or on disk.
+                debug_assert!(self.spans.is_empty());
+                let rec = &self.records[entry.recording];
+                stream_crop(rec, cfg.sample_rate, *len, start(*len), size)?
+            }
             Storage::Disk(path) => read_crop(path, entry.start.unwrap(), size)?,
         })
     }
@@ -296,7 +336,12 @@ impl<'a> Loader<'a> {
     fn example(&self, index: usize, epoch: usize) -> Result<Example> {
         let mut rng = rng(self.seed, epoch, index as u64);
         let entry = &self.entries[index];
-        let rec = &self.records[entry.recording];
+        let (source, origin) = self
+            .spans
+            .get(entry.recording)
+            .copied()
+            .unwrap_or((entry.recording, 0));
+        let rec = &self.records[source];
         let cfg = &self.spec.audio;
         let warmup = self.self_distill_after.is_some_and(|end| epoch <= end);
         let mut samples = self.sample(entry, &mut rng)?;
@@ -337,7 +382,7 @@ impl<'a> Loader<'a> {
         }
         let mut events = vec![];
         if self.spec.task == ModelTask::Detect {
-            let offset = entry.start.unwrap() as f32 / cfg.sample_rate as f32;
+            let offset = (origin + entry.start.unwrap()) as f32 / cfg.sample_rate as f32;
             for &event in &rec.events {
                 let start_time = (event.start_time - offset).max(0.);
                 let end_time = (event.end_time - offset).min(cfg.window_size);

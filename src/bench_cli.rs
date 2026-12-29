@@ -53,7 +53,8 @@ pub struct BenchArgs {
     /// Batch sizes to sweep. Defaults to 1 for prediction and 4 for training.
     #[arg(long, value_delimiter = ',')]
     batch: Vec<usize>,
-    /// Training data. Omit for local, deterministic benchmark audio.
+    /// Training data. Detector probes prefer densely labeled windows.
+    /// Omit for local, deterministic benchmark audio.
     #[arg(long, conflicts_with = "task")]
     data: Option<PathBuf>,
     /// Task for generated training data.
