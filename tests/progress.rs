@@ -148,6 +148,82 @@ fn input_overrides_reach_autobatch_exports_replay_and_transfer() -> Result<()> {
 }
 
 #[test]
+fn resuming_with_a_destination_preserves_the_original_and_earlier_best() -> Result<()> {
+    let p = Project::demo("classify");
+    p.run(&[
+        "train",
+        "--architecture",
+        "tiny-cnn",
+        "--data",
+        "demo",
+        "--epochs",
+        "1",
+        "--ema",
+    ]);
+    let original = p.path().join("runs/train");
+    let last = "runs/train/checkpoints/last";
+    // Keep an unbeatable first epoch so that the retained best predates last.
+    for kind in ["best", "last"] {
+        let path = original
+            .join("checkpoints")
+            .join(kind)
+            .join("manifest.json");
+        let mut saved: Value = serde_json::from_slice(&fs::read(&path)?)?;
+        let first = &mut saved["state"]["history"][0];
+        first["fitness"] = 1.0.into();
+        first["loss"] = 0.0.into();
+        fs::write(&path, serde_json::to_vec(&saved)?)?;
+    }
+    p.run(&["train", "--resume", last, "--epochs", "2"]);
+    let manifest = original.join("checkpoints/last/manifest.json");
+    let previous = fs::read(&manifest)?;
+    let csv = fs::read(original.join("results.csv"))?;
+    let resume = [
+        "train",
+        "--resume",
+        last,
+        "--epochs",
+        "3",
+        "--project",
+        "more",
+        "--name",
+        "extra",
+    ];
+    p.run(&[&resume[..], &["--dry-run"]].concat());
+    assert!(!p.path().join("more").exists());
+    p.run(&resume);
+    let fork = p.path().join("more/extra");
+    assert_eq!(fs::read(manifest)?, previous);
+    assert_eq!(fs::read(original.join("results.csv"))?, csv);
+    assert!(fs::read(fork.join("results.csv"))?.starts_with(&csv));
+    assert_eq!(
+        fs::read_to_string(fork.join("validation.jsonl"))?
+            .lines()
+            .count(),
+        3
+    );
+    for file in ["manifest.json", "model.bpk", "ema.bpk", "optimizer.bpk"] {
+        let path = Path::new("checkpoints/best").join(file);
+        assert_eq!(fs::read(fork.join(&path))?, fs::read(original.join(&path))?);
+    }
+    let predict = |model: &str| {
+        p.run(&[
+            "predict",
+            "--model",
+            model,
+            "--source",
+            "demo/val/low/000.wav",
+            "--json",
+        ])
+    };
+    assert_eq!(
+        predict("more/extra/exports/best.bpk"),
+        predict("runs/train/exports/best.bpk")
+    );
+    Ok(())
+}
+
+#[test]
 fn legacy_embedding_resume_starts_a_comparable_retrieval_history() -> Result<()> {
     let p = Project::demo("embeddings");
     p.run(&[

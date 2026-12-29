@@ -7,7 +7,9 @@ waylon predict --model runs/demo/exports/best.bpk --source demo/val/low/000.wav 
 waylon train --resume runs/demo/checkpoints/last --epochs 40
 ```
 
-Expect `low`. Resume to 40 total epochs. Use `--batch -1` for AutoBatch or `--json` for live metrics.
+Expect `low`. Resume to 40 total epochs. Add `--name copy` to preserve the original run.
+
+Use `--batch -1` for AutoBatch or `--json` for live metrics.
 
 For scratch training, try `--window-size 2 --n-bins 96 --compression pcen`. Pretrained models keep their audio settings.
 

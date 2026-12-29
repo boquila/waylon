@@ -28,7 +28,7 @@ pub struct TrainArgs {
     /// Use YAML or a saved args.yaml. CLI flags take precedence.
     #[arg(long, value_name = "YAML")]
     config: Option<PathBuf>,
-    /// Resume a checkpoint directory.
+    /// Resume last in place, or set --name or --project to start a new run.
     #[arg(long, value_name = "DIR", conflicts_with = "audio_input")]
     resume: Option<PathBuf>,
     /// Dataset YAML or audio folders.
@@ -53,22 +53,12 @@ pub struct TrainArgs {
     quiet: bool,
     #[arg(long, value_enum, default_value = "cpu")]
     device: DeviceSelection,
-    /// Parent of the run directory.
-    #[arg(
-        long,
-        default_value = "runs",
-        hide_short_help = true,
-        help_heading = "Reporting"
-    )]
-    project: PathBuf,
-    /// A numeric suffix is added when this name is taken.
-    #[arg(
-        long,
-        default_value = "train",
-        hide_short_help = true,
-        help_heading = "Reporting"
-    )]
-    name: String,
+    /// Parent of the run directory. Defaults to runs.
+    #[arg(long, hide_short_help = true, help_heading = "Reporting")]
+    project: Option<PathBuf>,
+    /// Run name. Defaults to train. Existing names receive a numeric suffix.
+    #[arg(long, hide_short_help = true, help_heading = "Reporting")]
+    name: Option<String>,
     #[command(flatten)]
     settings: Settings,
     #[command(flatten)]
@@ -265,6 +255,7 @@ impl TrainArgs {
     pub fn run(self, pretrain: bool) -> Result<()> {
         let mut request = if let Some(path) = self.resume {
             let mut request = TrainingRequest::resume(path);
+            request.resume_in_place = self.project.is_none() && self.name.is_none();
             request.resume_epochs = self.epochs;
             request.resume_overrides = self.runtime;
             request.options.pretrain = pretrain;
@@ -299,8 +290,12 @@ impl TrainArgs {
             request
         };
         request.dry_run = self.dry_run;
-        request.run_root = self.project;
-        request.name = self.name;
+        if let Some(project) = self.project {
+            request.run_root = project;
+        }
+        if let Some(name) = self.name {
+            request.name = name;
+        }
         let selected = self.device.selected();
         let device = selected.resolve()?;
         let mut output = progress::Output::new(self.json, self.quiet, selected);

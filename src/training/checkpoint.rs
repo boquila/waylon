@@ -161,15 +161,7 @@ pub(super) fn save(
     // and hash each payload just once. Use independent files so a later edit
     // to "last" can never corrupt the retained best checkpoint.
     let best = if also_best {
-        let best = tempfile::Builder::new()
-            .prefix(".staging-")
-            .tempdir_in(dir)?;
-        for name in [MODEL, OPTIMIZER, "manifest.json", EMA] {
-            if name != EMA || ema.is_some() {
-                fs::copy(stage.path().join(name), best.path().join(name))?;
-            }
-        }
-        Some(best)
+        Some(stage_copy(stage.path(), dir, ema.is_some())?)
     } else {
         None
     };
@@ -178,6 +170,47 @@ pub(super) fn save(
         commit(&dir.join("best"), best)?;
     }
     Ok(())
+}
+
+fn stage_copy(source: &Path, parent: &Path, ema: bool) -> Result<tempfile::TempDir> {
+    let stage = tempfile::Builder::new()
+        .prefix(".staging-")
+        .tempdir_in(parent)?;
+    for name in [MODEL, OPTIMIZER, "manifest.json", EMA] {
+        if name != EMA || ema {
+            fs::copy(source.join(name), stage.path().join(name))?;
+        }
+    }
+    Ok(stage)
+}
+
+/// Retain the earlier best for a branched run without trusting the source
+/// directory's name or any user-edited exports next to it.
+pub(super) fn copy_best(source: &Path, target: &Path, state: &State) -> Result<()> {
+    let parent = target.parent().context("missing checkpoint parent")?;
+    fs::create_dir_all(parent)?;
+    let stage = stage_copy(source, parent, state.options.ema)?;
+    let manifest = read_manifest(stage.path())?;
+    ensure!(
+        manifest.state.history.len() == state.best_epoch
+            && manifest.state.best_epoch == state.best_epoch
+            && manifest.state.spec == state.spec
+            && manifest.state.dataset_fingerprint == state.dataset_fingerprint,
+        "best checkpoint does not match the resumed run"
+    );
+    for (name, hash) in [
+        (MODEL, Some(manifest.model_sha256)),
+        (OPTIMIZER, Some(manifest.optimizer_sha256)),
+        (EMA, manifest.ema_sha256),
+    ] {
+        if let Some(hash) = hash {
+            ensure!(
+                digest(&stage.path().join(name))? == hash,
+                "best checkpoint has invalid {name}"
+            );
+        }
+    }
+    commit(target, stage)
 }
 
 fn commit(root: &Path, stage: tempfile::TempDir) -> Result<()> {

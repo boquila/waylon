@@ -156,7 +156,7 @@ fn restore(
         "resume expects <run>/checkpoints/<name>"
     );
     let original = parent.parent().context("missing run directory")?;
-    let root = if checkpoint.file_name().is_some_and(|x| x == "last") {
+    let root = if request.resume_in_place && checkpoint.file_name().is_some_and(|x| x == "last") {
         original.to_owned()
     } else {
         // Continuing from a previous best must not discard later progress.
@@ -164,6 +164,21 @@ fn restore(
         let file = "validation.jsonl";
         if !request.dry_run && original.join(file).exists() {
             fs::copy(original.join(file), root.join(file))?;
+        }
+        // When branching from last, the best weights can predate the restored
+        // epoch. Keep their full optimizer state even if the new run never wins.
+        let best = parent.join("best");
+        if !request.dry_run
+            && state.best_epoch != 0
+            && state.best_epoch < last_epoch
+            && best.exists()
+        {
+            let target = root.join("checkpoints/best");
+            checkpoint::copy_best(&best, &target, &state)?;
+            if state.options.export_artifacts {
+                fs::create_dir_all(root.join("exports"))?;
+                export(target, root.join("exports/best.bpk"))?;
+            }
         }
         root
     };

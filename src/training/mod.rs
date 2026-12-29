@@ -277,6 +277,10 @@ pub struct TrainingRequest {
     pub run_root: PathBuf,
     pub name: String,
     pub dry_run: bool,
+    /// Continue a `last` checkpoint in its original directory. Set this to
+    /// false to resume under `run_root/name` and leave the old run untouched.
+    /// Resuming any earlier checkpoint always creates a new run.
+    pub resume_in_place: bool,
     /// Optional total epoch count to extend a resumed run.
     pub resume_epochs: Option<usize>,
     /// Runtime adjustments applied to the saved settings on resume.
@@ -292,6 +296,7 @@ impl TrainingRequest {
             run_root: "runs".into(),
             name: "train".into(),
             dry_run: false,
+            resume_in_place: false,
             resume_epochs: None,
             resume_overrides: RuntimeOverrides::default(),
         }
@@ -305,6 +310,7 @@ impl TrainingRequest {
             run_root: "runs".into(),
             name: "train".into(),
             dry_run: false,
+            resume_in_place: true,
             resume_epochs: None,
             resume_overrides: RuntimeOverrides::default(),
         }
