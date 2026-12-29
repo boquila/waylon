@@ -288,7 +288,12 @@ impl Recording {
         // input and output, the graph owns its intermediate pages, and State
         // keeps the same immutable weights live for the recording's lifetime.
         unsafe { Dispatch::graph_replay(device.as_dispatch(), &self.graph) }.ok()?;
-        activated_data(self.output.clone()).ok()
+        // CubeCL may defer the host copy until the first read of TensorData.
+        // Own the result before releasing the stream lock. The next replay
+        // writes the same output handle even when a caller kept this batch.
+        let data = activated_data(self.output.clone()).ok()?;
+        let shape = data.shape().clone();
+        Some(TensorData::new(data.try_into_vec::<f32>().ok()?, shape))
     }
 }
 
@@ -404,6 +409,7 @@ mod tests {
             (8, Tag, true),
             (8, Tag, true),
         ];
+        let mut previous = None;
         for (i, (batch, task, replay)) in cases.into_iter().enumerate() {
             let amplitude = if i.is_multiple_of(2) { 0.25 } else { 1.75 };
             let features = (0..batch * 32 * 32)
@@ -421,8 +427,12 @@ mod tests {
             let expected = activated_data(forward_activated(&net, tensor, task))?;
             let actual = session.forward(input, task)?;
             assert_eq!(session.replays(), before + u64::from(replay), "case {i}");
-            check(actual, expected, i)?;
+            // Keep the earlier result unread until after its canvas is reused.
+            if let Some((actual, expected, index)) = previous.replace((actual, expected, i)) {
+                check(actual, expected, index)?;
+            }
         }
-        Ok(())
+        let (actual, expected, index) = previous.unwrap();
+        check(actual, expected, index)
     }
 }
