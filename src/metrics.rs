@@ -514,7 +514,11 @@ fn tag_ap(scores: &[Score]) -> Option<f64> {
     }
     // For segments, each overlapping frame is positive, independent of the
     // number of annotated events that overlap it.
-    (hits != 0).then(|| sum / hits as f64)
+    if hits == 0 {
+        None
+    } else {
+        Some(sum / hits as f64)
+    }
 }
 
 // COCO-style precision envelope sampled at recall 0, 0.01, ..., 1. Only a
