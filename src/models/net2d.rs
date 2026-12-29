@@ -22,6 +22,7 @@ use burn::{
 };
 
 use crate::{AudioConfig, Detection};
+use rayon::prelude::*;
 
 fn conv(input: usize, output: usize, device: &Device) -> Conv2d {
     Conv2dConfig::new([input, output], [3, 3])
@@ -216,6 +217,56 @@ pub(crate) fn foreground(data: &[f32], classes: usize, plane: usize, cell: usize
     (mass / (mass + (logit(classes) - max).exp()), class)
 }
 
+fn foreground_map(
+    data: &[f32],
+    classes: usize,
+    plane: usize,
+    confidence: f32,
+) -> Vec<(f32, usize)> {
+    // P(foreground) <= classes * exp(best_foreground - background).
+    // A cell strictly below threshold cannot suppress any eligible neighbor.
+    // Leave a factor of two for rounding and use the exact calculation for
+    // zero or subnormal thresholds and unusually large class reductions.
+    let bound = confidence / (2.0 * classes as f32);
+    let cutoff =
+        (confidence <= 1.0 && bound >= f32::MIN_POSITIVE && classes <= 1 << 20).then(|| bound.ln());
+    const TILE: usize = 256;
+    let score = |(tile, out): (usize, &mut [(f32, usize)])| {
+        let start = tile * TILE;
+        let mut quiet = [false; TILE];
+        if let Some(cutoff) = cutoff {
+            // Read contiguous spans of each class plane, keeping the small
+            // mask and corresponding background values hot across classes.
+            let bg = &data[classes * plane + start..][..out.len()];
+            for (skip, value) in quiet.iter_mut().zip(bg) {
+                *skip = value.is_finite();
+            }
+            for channel in data[..classes * plane].chunks_exact(plane) {
+                let values = &channel[start..][..out.len()];
+                for i in 0..out.len() {
+                    quiet[i] &= values[i] - bg[i] < cutoff;
+                }
+            }
+        }
+        for (i, dst) in out.iter_mut().enumerate() {
+            if !quiet[i] {
+                *dst = foreground(data, classes, plane, start + i);
+            }
+        }
+    };
+    let mut scores = vec![(0., 0); plane];
+    if plane >= 8 * TILE && rayon::current_num_threads() > 1 {
+        scores
+            .par_chunks_mut(TILE)
+            .with_min_len(4)
+            .enumerate()
+            .for_each(score);
+    } else {
+        scores.chunks_mut(TILE).enumerate().for_each(score);
+    }
+    scores
+}
+
 /// Decode one window. A peak represents the event's start and lowest frequency.
 /// The confidence is the total probability assigned to foreground classes.
 /// The caller clips detections to valid audio and merges overlapping windows.
@@ -244,12 +295,24 @@ pub(crate) fn decode_selected(
     if classes == 0 || (classes + 3).checked_mul(plane) != Some(data.len()) {
         return Vec::new();
     }
-    let scores: Vec<_> = (0..plane)
-        .map(|cell| foreground(data, classes, plane, cell))
-        .collect();
+    let scores = foreground_map(data, classes, plane, confidence);
+    decode_peaks(data, names, config, confidence, selected, &scores)
+}
 
-    // Keep the full foreground map for peak finding. Only eligible peaks
-    // compete for the 50 detection slots.
+fn decode_peaks(
+    data: &[f32],
+    names: &[String],
+    config: &AudioConfig,
+    confidence: f32,
+    selected: Option<&[bool]>,
+    scores: &[(f32, usize)],
+) -> Vec<Detection> {
+    let width = config.frames();
+    let height = config.n_bins;
+    let classes = names.len();
+    let plane = scores.len();
+    // Excluded classes still suppress neighbors. Only eligible peaks
+    // compete for the 50 detection slots, in original grid order on ties.
     let mut peaks = Vec::new();
     for (cell, &(score, id)) in scores.iter().enumerate() {
         if score < confidence || !score.is_finite() || selected.is_some_and(|mask| !mask[id]) {
@@ -292,6 +355,59 @@ pub(crate) fn decode_selected(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rand::{Rng, SeedableRng};
+    use rand_chacha::ChaCha8Rng;
+
+    #[test]
+    fn optimized_decode_matches_all_cell_softmax_and_stable_peak_order() {
+        let mut rng = ChaCha8Rng::seed_from_u64(42);
+        // Include a partial tile on both the serial and parallel paths.
+        for (bins, classes) in [(3, 1), (17, 5), (21, 17)] {
+            let cfg = AudioConfig {
+                n_bins: bins,
+                ..AudioConfig::net2d()
+            };
+            let plane = cfg.n_bins * cfg.frames();
+            let names: Vec<_> = (0..classes).map(|id| id.to_string()).collect();
+            let mask: Vec<_> = (0..classes).map(|id| classes == 1 || id % 2 == 1).collect();
+            let mut data: Vec<f32> = (0..(classes + 3) * plane)
+                .map(|_| rng.random_range(-12.0..4.0))
+                .collect();
+            for value in &mut data[classes * plane..(classes + 1) * plane] {
+                *value = rng.random_range(-4.0..20.0);
+            }
+            // Test the stable top-50 cutoff on a saturated plateau. Keep the
+            // other maps mostly random so the mask and score threshold matter.
+            let ties = if classes == 1 { 73 } else { 3 };
+            data[..ties].fill(f32::MAX);
+            data[classes * plane..][..ties].fill(f32::MIN);
+            data[classes * plane + 256..][..128].fill(f32::MAX);
+            let reference: Vec<_> = (0..plane)
+                .map(|cell| foreground(&data, classes, plane, cell))
+                .collect();
+            let mut thresholds = vec![0.0, f32::from_bits(1), 0.25, 1.0, reference[100].0];
+            thresholds.extend((0..4).map(|_| rng.random_range(0.0..1.0)));
+            for confidence in thresholds {
+                let actual = foreground_map(&data, classes, plane, confidence);
+                for (&a, &b) in actual.iter().zip(&reference) {
+                    if b.0 >= confidence {
+                        assert_eq!(a, b);
+                    } else {
+                        assert!(a.0 < confidence);
+                    }
+                }
+                for selected in [None, Some(mask.as_slice())] {
+                    let expected =
+                        decode_peaks(&data, &names, &cfg, confidence, selected, &reference);
+                    assert_eq!(
+                        decode_selected(&data, &names, &cfg, confidence, selected),
+                        expected,
+                        "classes={classes}, threshold={confidence}, mask={selected:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn peaks_sum_foreground_then_select_a_class_and_decode_an_onset() {
