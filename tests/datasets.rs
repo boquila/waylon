@@ -141,6 +141,36 @@ fn train_rejects_split_leakage_and_inspection_reports_it() -> Result<()> {
 }
 
 #[test]
+fn data_help_only_lists_supported_flags_and_both_path_positions_work() -> Result<()> {
+    let exe = env!("CARGO_BIN_EXE_waylon");
+    for subcommand in ["split", "convert", "demo", "inspect"] {
+        let output = Command::new(exe)
+            .args(["data", subcommand, "--help"])
+            .output()?;
+        assert!(output.status.success());
+        let help = String::from_utf8(output.stdout)?;
+        assert_eq!(help.contains("--verify-audio"), subcommand == "inspect");
+        assert_eq!(help.contains("--path"), subcommand != "demo");
+    }
+
+    let tmp = tempdir()?;
+    let manifest = demo(tmp.path().join("demo"), ModelTask::Classify)?;
+    let before = Command::new(exe)
+        .args(["data", "--path"])
+        .arg(&manifest)
+        .args(["--verify-audio", "inspect", "--check", "--json"])
+        .output()?;
+    let after = Command::new(exe)
+        .args(["data", "--json", "info", "--data"])
+        .arg(&manifest)
+        .args(["--verify-audio", "--check"])
+        .output()?;
+    assert!(before.status.success() && after.status.success());
+    assert_eq!(before.stdout, after.stdout);
+    Ok(())
+}
+
+#[test]
 fn invalid_annotations_have_actionable_context() -> Result<()> {
     let tmp = tempdir()?;
     let root = tmp.path();
@@ -170,6 +200,7 @@ fn invalid_annotations_have_actionable_context() -> Result<()> {
     for yaml in [
         "names: {1: pulse}",
         "names: {0: other, 0: pulse}",
+        "names: {0: other, '0': pulse}",
         "names: [pulse, pulse]",
         "names: [pulse]\nnc: 2",
         "names: [other]",

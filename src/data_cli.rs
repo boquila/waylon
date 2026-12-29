@@ -12,30 +12,47 @@ use waylon::{ModelTask, Result, dataset};
   waylon data split --path clips --val 0.2 --test 0.1 --out-dir splits
   waylon data convert --path events/data.yaml --to classify --out-dir clips")]
 pub struct DataArgs {
-    /// Dataset YAML or a directory with class folders.
-    #[arg(long, visible_alias = "data", global = true, value_name = "DATASET")]
-    path: Option<PathBuf>,
     /// Print machine-readable results.
     #[arg(long, global = true)]
     json: bool,
-    /// Decode sources, check event bounds, and report duration and sample rates.
-    #[arg(long, global = true, help_heading = "Inspection options")]
-    verify_audio: bool,
-    /// Fail if inspection finds invalid recordings or shared files/groups.
-    #[arg(long, global = true, help_heading = "Inspection options")]
-    check: bool,
-    /// Parallel readers. Defaults to available cores capped at four.
-    #[arg(long, global = true, help_heading = "Inspection options")]
-    workers: Option<usize>,
+    #[command(flatten)]
+    source: Source,
+    #[command(flatten)]
+    inspection: Inspection,
     #[command(subcommand)]
     command: Option<DataCommand>,
+}
+
+#[derive(Debug, Args, Default)]
+struct Source {
+    /// Dataset YAML or a directory with class folders.
+    #[arg(long, visible_alias = "data", value_name = "DATASET")]
+    path: Option<PathBuf>,
+}
+
+#[derive(Debug, Args, Default)]
+struct Inspection {
+    /// Decode sources, check event bounds, and report duration and sample rates.
+    #[arg(long, help_heading = "Inspection options")]
+    verify_audio: bool,
+    /// Fail if inspection finds invalid recordings or shared files/groups.
+    #[arg(long, help_heading = "Inspection options")]
+    check: bool,
+    /// Parallel readers. Defaults to available cores capped at four.
+    #[arg(long, help_heading = "Inspection options")]
+    workers: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
 enum DataCommand {
     /// Inspect files, labels, backgrounds and possible train/validation leakage.
     #[command(visible_alias = "info")]
-    Inspect,
+    Inspect {
+        #[command(flatten)]
+        source: Source,
+        #[command(flatten)]
+        inspection: Inspection,
+    },
     /// Generate a small offline audio dataset with training and validation splits.
     Demo {
         /// A new directory for the WAV files and data.yaml.
@@ -46,6 +63,8 @@ enum DataCommand {
     },
     /// Partition training recordings by class and group, preserving existing held-out files.
     Split {
+        #[command(flatten)]
+        source: Source,
         /// New directory for split CSVs and data.yaml.
         #[arg(long)]
         out_dir: PathBuf,
@@ -67,6 +86,8 @@ enum DataCommand {
     },
     /// Crop events for classification, aggregate tags, or remove labels for pretraining.
     Convert {
+        #[command(flatten)]
+        source: Source,
         /// Supported targets are classify, tag and embeddings.
         #[arg(
             long,
@@ -88,23 +109,37 @@ enum DataCommand {
 }
 
 pub fn run(args: DataArgs) -> Result<()> {
-    let path = || {
-        args.path
-            .as_ref()
+    // Both `data --path ... inspect` and `data inspect --path ...` are valid.
+    // Keep inspection flags out of the help for commands that cannot use them.
+    let path = |source: Source| {
+        ensure!(
+            args.source.path.is_none() || source.path.is_none(),
+            "specify --path only once"
+        );
+        source
+            .path
+            .or_else(|| args.source.path.clone())
             .context("set --path DATASET.yaml or run waylon data demo --out-dir demo")
     };
-    let command = args.command.unwrap_or(DataCommand::Inspect);
+    let command = args.command.unwrap_or(DataCommand::Inspect {
+        source: Source::default(),
+        inspection: Inspection::default(),
+    });
+    let base = args.inspection;
     ensure!(
-        matches!(command, DataCommand::Inspect)
-            || (!args.verify_audio && !args.check && args.workers.is_none()),
+        matches!(command, DataCommand::Inspect { .. })
+            || (!base.verify_audio && !base.check && base.workers.is_none()),
         "--verify-audio, --check and --workers apply to inspection only"
     );
     match command {
-        DataCommand::Inspect => {
+        DataCommand::Inspect { source, inspection } => {
             let report = dataset::inspect(
-                path()?,
-                args.verify_audio,
-                args.workers.unwrap_or_else(dataset::default_workers),
+                path(source)?,
+                base.verify_audio || inspection.verify_audio,
+                inspection
+                    .workers
+                    .or(base.workers)
+                    .unwrap_or_else(dataset::default_workers),
             )?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
@@ -112,13 +147,13 @@ pub fn run(args: DataArgs) -> Result<()> {
                 print!("{}", report.text());
             }
             ensure!(
-                !args.check || report.issues.is_empty(),
+                !(base.check || inspection.check) || report.issues.is_empty(),
                 "dataset check failed"
             );
         }
         DataCommand::Demo { out_dir, task } => {
             ensure!(
-                args.path.is_none(),
+                args.source.path.is_none(),
                 "omit --path when creating a demo dataset"
             );
             let manifest = dataset::demo(out_dir, task)?;
@@ -136,6 +171,7 @@ pub fn run(args: DataArgs) -> Result<()> {
             }
         }
         DataCommand::Split {
+            source,
             out_dir,
             val,
             test,
@@ -150,7 +186,7 @@ pub fn run(args: DataArgs) -> Result<()> {
                 copy,
                 dry_run,
             };
-            let report = dataset::split(path()?, out_dir, options)?;
+            let report = dataset::split(path(source)?, out_dir, options)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -165,12 +201,13 @@ pub fn run(args: DataArgs) -> Result<()> {
             }
         }
         DataCommand::Convert {
+            source,
             to,
             out_dir,
             padding,
             dry_run,
         } => {
-            let report = dataset::convert(path()?, to, out_dir, padding, dry_run)?;
+            let report = dataset::convert(path(source)?, to, out_dir, padding, dry_run)?;
             if args.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {

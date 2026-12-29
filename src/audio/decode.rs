@@ -10,7 +10,7 @@ use symphonia::core::{
     audio::SampleBuffer,
     errors::Error,
     formats::FormatOptions,
-    io::{MediaSource, MediaSourceStream},
+    io::{MediaSource, MediaSourceStream, ReadBytes, SeekBuffered},
     probe::Hint,
 };
 
@@ -55,7 +55,12 @@ fn packets(
     hint: &Hint,
     mut emit: impl FnMut(&[f32], u32) -> Result<()>,
 ) -> Result<()> {
-    let stream = MediaSourceStream::new(source, Default::default());
+    let mut stream = MediaSourceStream::new(source, Default::default());
+    let mut header = [0; 12];
+    stream.read_buf_exact(&mut header)?;
+    stream.seek_buffered_rev(header.len());
+    // RIFF streams written to pipes may use a placeholder length of u32::MAX.
+    let wave = &header[..4] == b"RIFF" && &header[8..] == b"WAVE" && header[4..8] != [0xff; 4];
     let options = FormatOptions {
         enable_gapless: true,
         ..Default::default()
@@ -63,17 +68,24 @@ fn packets(
     let mut format = symphonia::default::get_probe()
         .format(hint, stream, &options, &Default::default())?
         .format;
-    let (id, mut decoder) = format
+    let (id, declared_frames, mut decoder) = format
         .tracks()
         .iter()
         .find_map(|track| {
-            symphonia::default::get_codecs()
-                .make(&track.codec_params, &Default::default())
-                .ok()
-                .map(|decoder| (track.id, decoder))
+            let params = &track.codec_params;
+            let decoder = symphonia::default::get_codecs()
+                .make(params, &Default::default())
+                .ok()?;
+            // PCM WAV counts come from the data chunk. Compressed durations
+            // may be estimates and AIFF SSND lengths include an extra header.
+            let frames = params
+                .n_frames
+                .filter(|_| wave && params.frames_per_block == Some(1));
+            Some((track.id, frames, decoder))
         })
         .context("no supported audio track")?;
     let mut rate = None;
+    let mut decoded_frames = 0u64;
     let mut mono = Vec::new();
     let mut interleaved: Option<SampleBuffer<f32>> = None;
     loop {
@@ -97,6 +109,7 @@ fn packets(
         if decoded.frames() == 0 {
             continue;
         }
+        decoded_frames += decoded.frames() as u64;
         let needed = decoded.frames() * channels;
         if interleaved
             .as_ref()
@@ -118,7 +131,14 @@ fn packets(
         );
         emit(&mono, spec.rate)?;
     }
-    ensure!(!mono.is_empty(), "no audio frames decoded");
+    // Symphonia signals both a normal end and a short read with UnexpectedEof.
+    if let Some(expected) = declared_frames {
+        ensure!(
+            decoded_frames == expected,
+            "truncated PCM data, expected {expected} frames but decoded {decoded_frames}"
+        );
+    }
+    ensure!(decoded_frames > 0, "no audio frames decoded");
     Ok(())
 }
 

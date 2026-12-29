@@ -59,7 +59,7 @@ impl PredictArgs {
             iou: self.iou,
         };
         let predictor =
-            Predictor::with_options_on_device(self.model, options, self.device.resolve()?)?;
+            Predictor::with_options_on_device(self.model, self.device.resolve()?, options)?;
         let windows = WindowOptions {
             batch: self.batch.get(),
             stride: self.stride,

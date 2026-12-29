@@ -114,19 +114,34 @@ impl Predictor {
         Self::with_options(checkpoint, PredictOptions::default())
     }
     pub fn with_options(checkpoint: impl Into<PathBuf>, options: PredictOptions) -> Result<Self> {
-        Self::with_options_on_device(checkpoint, options, Device::flex())
+        Self::with_options_on_device(checkpoint, Device::flex(), options)
     }
     pub fn new_on_device(checkpoint: impl Into<PathBuf>, device: Device) -> Result<Self> {
-        Self::with_options_on_device(checkpoint, PredictOptions::default(), device)
+        Self::with_options_on_device(checkpoint, device, PredictOptions::default())
     }
     #[cfg(feature = "gpu")]
     pub fn new_on_gpu(checkpoint: impl Into<PathBuf>) -> Result<Self> {
-        Self::new_on_device(checkpoint, crate::default_wgpu_device().0)
+        Self::with_gpu_options(checkpoint, PredictOptions::default())
+    }
+
+    #[cfg(feature = "gpu")]
+    pub fn with_gpu_options(
+        checkpoint: impl Into<PathBuf>,
+        options: PredictOptions,
+    ) -> Result<Self> {
+        Self::with_options_on_device(checkpoint, crate::default_wgpu_device().0, options)
+    }
+
+    /// Validate model metadata and initialize the default WGPU device.
+    #[cfg(feature = "gpu")]
+    pub fn prepare_gpu(checkpoint: impl AsRef<Path>) -> Result<String> {
+        ModelSpec::from_burnpack(checkpoint)?;
+        Ok(crate::default_wgpu_device().1)
     }
     pub fn with_options_on_device(
         checkpoint: impl Into<PathBuf>,
-        options: PredictOptions,
         device: Device,
+        options: PredictOptions,
     ) -> Result<Self> {
         options.validate()?;
         let (spec, net) = artifact::load(&checkpoint.into(), &device)?;
@@ -139,12 +154,12 @@ impl Predictor {
         artifact: impl AsRef<[u8]>,
         options: PredictOptions,
     ) -> Result<Self> {
-        Self::with_options_from_bytes_on_device(artifact, options, Device::flex())
+        Self::with_options_from_bytes_on_device(artifact, Device::flex(), options)
     }
     pub fn with_options_from_bytes_on_device(
         artifact: impl AsRef<[u8]>,
-        options: PredictOptions,
         device: Device,
+        options: PredictOptions,
     ) -> Result<Self> {
         options.validate()?;
         let (spec, net) = artifact::load_bytes(artifact.as_ref(), &device)?;

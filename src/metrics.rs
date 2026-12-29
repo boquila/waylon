@@ -124,7 +124,7 @@ fn ratio(numerator: usize, denominator: usize) -> f64 {
 
 fn mean(values: impl Iterator<Item = f64>) -> Option<f64> {
     let (sum, n) = values.fold((0.0, 0usize), |(sum, n), x| (sum + x, n + 1));
-    (n > 0).then(|| sum / n as f64)
+    if n == 0 { None } else { Some(sum / n as f64) }
 }
 
 struct Score {

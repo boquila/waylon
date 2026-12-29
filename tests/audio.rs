@@ -55,6 +55,40 @@ fn invalid_audio_fails_early() -> Result<()> {
 }
 
 #[test]
+fn truncated_pcm_is_rejected_by_decoding_and_streaming_inspection() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("short.wav");
+    Audio::new(vec![0.1; 5120], 16_000)?.write_wav(&path)?;
+    let bytes = std::fs::read(&path)?;
+    for missing in [1, 4, 10_000] {
+        let short = &bytes[..bytes.len() - missing];
+        std::fs::write(&path, short)?;
+        assert!(Audio::from_bytes(short).is_err());
+        let error = AudioSource::from(&path).inspect().unwrap_err();
+        assert!(format!("{error:#}").contains("truncated PCM"));
+        assert!(
+            AudioSource::from(short)
+                .visit_windows(8000, 512, 512, |_| Ok(()))
+                .is_err()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn aiff_sound_chunk_header_is_excluded_from_the_frame_count() -> Result<()> {
+    // Mono signed 16-bit AIFF at 44.1 kHz. SSND includes eight bytes of
+    // offset and block-size information ahead of the four PCM frames.
+    let bytes = b"FORM\0\0\0\x36AIFFCOMM\0\0\0\x12\0\x01\0\0\0\x04\0\x10\
+                  \x40\x0e\xac\x44\0\0\0\0\0\0SSND\0\0\0\x10\
+                  \0\0\0\0\0\0\0\0\0\0\x40\0\x80\0\x20\0";
+    let audio = Audio::from_bytes(bytes)?;
+    assert_eq!(audio.sample_rate, 44_100);
+    assert_eq!(audio.samples, [0.0, 0.5, -1.0, 0.25]);
+    Ok(())
+}
+
+#[test]
 fn overlapping_windows_stop_at_first_full_coverage() -> Result<()> {
     for length in 1..=31 {
         let audio = Audio::new((1..=length).map(|i| i as f32).collect(), 16_000)?;
