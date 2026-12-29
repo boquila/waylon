@@ -72,11 +72,16 @@ impl Predictor {
         };
         if options.aggregate {
             let mut pooled = vec![RecordingScores::new(self.task())?; sources.len()];
-            let info =
-                self.visit_score_sources(sources, options, read_mode, |id, start, end, row| {
+            let info = self.visit_score_sources(
+                &self.report,
+                sources,
+                options,
+                read_mode,
+                |id, start, end, row| {
                     pooled[id].add(start, end, row, None);
                     Ok(())
-                })?;
+                },
+            )?;
             finish_batch(info, pooled, |scores, info| {
                 let mut labels = Vec::new();
                 self.rank(
@@ -90,11 +95,16 @@ impl Predictor {
             })
         } else {
             let mut labels = vec![Vec::new(); sources.len()];
-            let info =
-                self.visit_score_sources(sources, options, read_mode, |id, start, end, row| {
+            let info = self.visit_score_sources(
+                &self.report,
+                sources,
+                options,
+                read_mode,
+                |id, start, end, row| {
                     self.rank(&mut labels[id], row, options, start, end);
                     Ok(())
-                })?;
+                },
+            )?;
             finish_batch(info, labels, |labels, _| Ok(wrap(labels)))
         }
     }
@@ -115,11 +125,12 @@ impl Predictor {
             options
                 .confidence
                 .unwrap_or(if tagging { self.options.confidence } else { 0. });
-        for class_id in postprocess::ranked(row, limit, threshold, self.report_classes.as_deref()) {
+        for column in postprocess::ranked(row, limit, threshold, self.report.mask()) {
+            let class_id = self.report.ids().map_or(column, |ids| ids[column]);
             out.push(Classification {
                 class_id,
                 class_name: self.class_names()[class_id].clone(),
-                confidence: row[class_id],
+                confidence: row[column],
                 start_time: start,
                 end_time: end,
             });

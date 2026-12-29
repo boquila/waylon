@@ -323,7 +323,6 @@ impl MultiHead {
         Ok(())
     }
 
-    #[cfg(any(feature = "training", test))]
     pub(super) fn select_classes(&mut self, order: &[usize]) {
         super::select::linear(
             [

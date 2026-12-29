@@ -47,7 +47,8 @@ impl ValidationCache {
             group_index += 1;
             let paths = group.iter().map(|r| (&r.path).into());
             if let Some(group) = self.groups.get(index) {
-                let mut stream = ScoreStream::new(predictor, windows, visit)?;
+                let mut stream =
+                    ScoreStream::new(predictor, windows, predictor.class_names().len(), visit)?;
                 for batch in &group.batches {
                     let features = Tensor::from_data(batch.features.clone(), &predictor.device);
                     stream.frozen(&batch.spans, features)?;
@@ -58,7 +59,8 @@ impl ValidationCache {
             if self.remaining == 0 {
                 return predictor.scores_with_info(paths, windows, visit);
             }
-            let mut stream = ScoreStream::new(predictor, windows, visit)?;
+            let mut stream =
+                ScoreStream::new(predictor, windows, predictor.class_names().len(), visit)?;
             let mut batches = Vec::new();
             let mut fits = true;
             let info = predictor.visit(paths, windows, |spans, input| {

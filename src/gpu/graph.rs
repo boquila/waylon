@@ -131,7 +131,21 @@ impl Session {
             device.sync()?;
             Ok(model)
         })?;
-        Ok(Self {
+        Ok(Self::from_model(runtime, model))
+    }
+
+    // Captured commands bind the output weights and shape. Give projected
+    // columns their own capture while sharing the runtime and encoder tensors.
+    pub(crate) fn select_classes(&self, ids: &[usize]) -> Self {
+        self.with(|state| {
+            let mut model = state.model.clone();
+            model.select_classes(ids);
+            Self::from_model(self.runtime, model)
+        })
+    }
+
+    fn from_model(runtime: &'static Runtime, model: AudioNet) -> Self {
+        Self {
             runtime,
             state: Mutex::new(Some(Box::new(State {
                 recording: None,
@@ -140,7 +154,7 @@ impl Session {
                 failed: None,
                 replays: 0,
             }))),
-        })
+        }
     }
 
     fn with<T>(&self, f: impl FnOnce(&mut State) -> T) -> T {
