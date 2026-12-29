@@ -1,6 +1,7 @@
 use clap::{Parser, Subcommand};
 use std::{
     io::{self, IsTerminal, Write},
+    num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -86,6 +87,30 @@ struct InferenceDevice {
     graph: bool,
 }
 
+fn set_threads(count: NonZeroUsize) -> Result<()> {
+    rayon::ThreadPoolBuilder::new()
+        .num_threads(count.get())
+        .build_global()?;
+    Ok(())
+}
+
+fn auto_threads(threads: &[NonZeroUsize]) -> bool {
+    threads.is_empty() && std::env::var_os("RAYON_NUM_THREADS").is_none()
+}
+
+// Small convolutions and STFTs spend more time synchronizing than computing on
+// very wide pools. AST's large CPU matrix products can use more cores.
+fn inference_threads(model: waylon::ModelId, device: DeviceSelection) -> NonZeroUsize {
+    let limit = match (model, device) {
+        (waylon::ModelId::AstBase, DeviceSelection::Cpu) => 16,
+        (waylon::ModelId::Net2d, DeviceSelection::Cpu) => 6,
+        _ => 4,
+    };
+    std::thread::available_parallelism()
+        .unwrap_or(NonZeroUsize::MIN)
+        .min(NonZeroUsize::new(limit).unwrap())
+}
+
 impl InferenceDevice {
     fn selected(&self) -> DeviceSelection {
         self.device
@@ -119,7 +144,12 @@ impl InferenceDevice {
         path: PathBuf,
         options: waylon::PredictOptions,
         embeddings: bool,
+        auto_threads: bool,
     ) -> Result<waylon::Predictor> {
+        if auto_threads {
+            let model = waylon::ModelId::from_burnpack(&path)?;
+            set_threads(inference_threads(model, self.selected()))?;
+        }
         let device = self.prepare()?;
         self.load_prepared(path, device, options, embeddings)
     }
@@ -197,7 +227,7 @@ impl DeviceSelection {
   waylon predict --model runs/train/exports/best.bpk --source sounds/val"
 )]
 struct Args {
-    /// CPU compute threads. Defaults to RAYON_NUM_THREADS or available cores.
+    /// CPU threads. Defaults to RAYON_NUM_THREADS, then a model-specific limit for inference.
     /// With bench, sweep counts using --threads 1,4,8.
     #[arg(
         long,
@@ -206,7 +236,7 @@ struct Args {
         hide_short_help = true,
         value_name = "N"
     )]
-    threads: Vec<std::num::NonZeroUsize>,
+    threads: Vec<NonZeroUsize>,
     #[command(subcommand)]
     command: Command,
 }
@@ -333,10 +363,9 @@ fn run(Args { command, threads }: Args) -> Result<()> {
         threads.len() <= 1 || matches!(command, Command::Bench(_)),
         "multiple --threads values require 'waylon bench'"
     );
+    let auto_threads = auto_threads(&threads);
     if let [count] = threads.as_slice() {
-        rayon::ThreadPoolBuilder::new()
-            .num_threads(count.get())
-            .build_global()?;
+        set_threads(*count)?;
     }
     match command {
         Command::Models {
@@ -395,9 +424,9 @@ fn run(Args { command, threads }: Args) -> Result<()> {
                 })?;
             }
         }
-        Command::Predict(args) => args.run()?,
-        Command::Index(args) => args.run()?,
-        Command::Search(args) => args.run()?,
+        Command::Predict(args) => args.run(auto_threads)?,
+        Command::Index(args) => args.run(auto_threads)?,
+        Command::Search(args) => args.run(auto_threads)?,
         Command::Bench(args) => args.run(threads)?,
         Command::CheckGpu { json } => catalog_cli::check_gpu(json)?,
         Command::Data(args) => data_cli::run(args)?,

@@ -57,6 +57,45 @@ fn repacking_identical_tensors_preserves_the_benchmark_fingerprint() -> Result<(
 }
 
 #[test]
+fn automatic_threads_match_single_and_isolated_prediction() -> Result<()> {
+    let p = with_weights()?;
+    let args = [
+        "bench",
+        "--model",
+        "model.bpk",
+        "--runs",
+        "1",
+        "--warmup",
+        "0",
+        "--json",
+    ];
+    let run = |extra: &[&str]| -> Result<Value> {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_waylon"))
+            .current_dir(p.path())
+            .env_remove("RAYON_NUM_THREADS")
+            .args(args)
+            .args(extra)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        Ok(serde_json::from_slice(&output.stdout)?)
+    };
+    let expected = std::thread::available_parallelism().map_or(1, |n| n.get().min(4));
+    assert_eq!(run(&[])?["threads"], expected);
+    let sweep = run(&["--batch", "1,2"])?;
+    for row in sweep["rows"].as_array().unwrap() {
+        assert_eq!(row["case"]["threads"], expected);
+        assert_eq!(row["measurement"]["predict"]["threads"], expected);
+    }
+    let from_environment: Value = serde_json::from_str(&p.run(&args))?;
+    assert_eq!(from_environment["threads"], 2);
+    Ok(())
+}
+
+#[test]
 fn prediction_supports_single_runs_sweeps_and_regression_gates() -> Result<()> {
     let p = with_weights()?;
     let prediction: Value = serde_json::from_str(&p.run(&[

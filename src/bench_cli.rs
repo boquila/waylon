@@ -293,12 +293,19 @@ impl BenchArgs {
         } else {
             &self.batch
         };
-        if threads.is_empty() {
+        if threads.is_empty() && (training || !crate::auto_threads(&threads)) {
             threads.push(NonZeroUsize::new(rayon::current_num_threads()).unwrap());
         }
         let device = self.compute.selected();
         let mut cases = Vec::new();
         for (model, weights, task) in models {
+            let automatic;
+            let threads = if threads.is_empty() {
+                automatic = [crate::inference_threads(model, device)];
+                automatic.as_slice()
+            } else {
+                &threads
+            };
             for &batch in batches {
                 cases.extend(threads.iter().map(|&count| Case {
                     mode,
@@ -890,6 +897,7 @@ impl BenchArgs {
         } else {
             None
         };
+        let auto_threads = crate::auto_threads(&threads);
         let cases = match &baseline {
             Some(old) => old.rows.iter().map(|r| r.case.clone()).collect(),
             None => self.cases(threads)?,
@@ -905,6 +913,9 @@ impl BenchArgs {
             && let [case] = cases.as_slice()
             && case.mode == Mode::Predict
         {
+            if auto_threads {
+                crate::set_threads(case.threads.context("missing inference thread count")?)?;
+            }
             if self.json {
                 crate::print_pretty_json(&predict(case)?)?;
             } else {

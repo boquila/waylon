@@ -32,15 +32,19 @@ impl EmbeddingArgs {
         self,
         sources: &[PathBuf],
         progress: bool,
+        auto_threads: bool,
     ) -> Result<(waylon::Predictor, SearchOptions)> {
         if !self.skip_errors || !sources.iter().any(|path| path.exists()) {
             for path in sources {
                 crate::require_input(path, "recording or folder")?;
             }
         }
-        let model = self
-            .compute
-            .load(self.weights.resolve(progress)?, Default::default(), true)?;
+        let model = self.compute.load(
+            self.weights.resolve(progress)?,
+            Default::default(),
+            true,
+            auto_threads,
+        )?;
         let options = SearchOptions {
             batch: self.batch.get(),
             stride: self.stride,
@@ -65,9 +69,9 @@ pub struct IndexArgs {
 }
 
 impl IndexArgs {
-    pub fn run(self) -> Result<()> {
+    pub fn run(self, auto_threads: bool) -> Result<()> {
         let skip = self.embed.skip_errors;
-        let (model, options) = self.embed.load(&self.source, !self.json)?;
+        let (model, options) = self.embed.load(&self.source, !self.json, auto_threads)?;
         let windows = model.index_with_errors(
             self.source,
             &self.output,
@@ -116,13 +120,13 @@ pub struct SearchArgs {
 }
 
 impl SearchArgs {
-    pub fn run(self) -> Result<()> {
+    pub fn run(self, auto_threads: bool) -> Result<()> {
         crate::require_input(&self.query, "query recording")?;
         if let Some(path) = &self.index {
             crate::require_input(path, "search index")?;
         }
         let skip = self.embed.skip_errors;
-        let (model, mut options) = self.embed.load(&self.source, !self.json)?;
+        let (model, mut options) = self.embed.load(&self.source, !self.json, auto_threads)?;
         options.top_k = self.top_k.get();
         let matches = match self.index {
             Some(path) => model.open_index(path)?.search(self.query, options)?,

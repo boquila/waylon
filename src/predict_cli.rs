@@ -193,7 +193,7 @@ impl Job {
 }
 
 impl PredictArgs {
-    pub fn run(mut self) -> Result<()> {
+    pub fn run(mut self, auto_threads: bool) -> Result<()> {
         let folder = self.source.is_dir();
         let report = self.destinations(folder)?;
         let mut options = PredictOptions::default();
@@ -225,6 +225,7 @@ impl PredictArgs {
             self.weights.resolve(!self.quiet && !self.json)?,
             options,
             embeddings,
+            auto_threads,
         )?;
         let task = if embeddings {
             ModelTask::Embeddings
