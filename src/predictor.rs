@@ -195,6 +195,20 @@ impl Predictor {
             artifact::load(&checkpoint.into(), cpu)
         })
     }
+
+    /// Load a Burnpack for [embeddings](Self::predict_embeddings) or [search](Self::search).
+    /// Validate the complete graph, then discard separate task heads before
+    /// device transfer. The resulting task is embeddings. Net2d and YOLO11
+    /// keep their integrated detection heads and original task.
+    pub fn for_embeddings_on_device(
+        checkpoint: impl Into<PathBuf>,
+        device: Device,
+    ) -> Result<Self> {
+        Self::load(device, PredictOptions::default(), |cpu| {
+            artifact::load_for(&checkpoint.into(), cpu, artifact::LoadTarget::Embeddings)
+        })
+    }
+
     /// Load a Burnpack on CPU, requiring the specified architecture.
     pub fn from_checkpoint(
         model_id: ModelId,
@@ -212,7 +226,11 @@ impl Predictor {
         options: PredictOptions,
     ) -> Result<Self> {
         Self::load(device, options, |cpu| {
-            artifact::load_for(&checkpoint.into(), cpu, Some(model_id))
+            artifact::load_for(
+                &checkpoint.into(),
+                cpu,
+                artifact::LoadTarget::Require(model_id),
+            )
         })
     }
 

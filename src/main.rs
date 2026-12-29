@@ -78,13 +78,25 @@ impl InferenceDevice {
             .selected()
     }
 
-    fn load(self, path: PathBuf, options: waylon::PredictOptions) -> Result<waylon::Predictor> {
+    fn load(
+        self,
+        path: PathBuf,
+        options: waylon::PredictOptions,
+        embeddings: bool,
+    ) -> Result<waylon::Predictor> {
         let device = self.selected();
         anyhow::ensure!(
             !self.fp16 || device == DeviceSelection::Gpu,
             "--fp16 requires a GPU. Use --device gpu"
         );
-        let model = waylon::Predictor::with_options_on_device(path, device.resolve()?, options)?;
+        let device = device.resolve()?;
+        // Explicit FP16 requests keep the original graph. Eligible layers
+        // and precision checks depend on the trained head.
+        if embeddings && !self.fp16 {
+            options.validate()?;
+            return waylon::Predictor::for_embeddings_on_device(path, device);
+        }
+        let model = waylon::Predictor::with_options_on_device(path, device, options)?;
         if self.fp16 {
             model.with_fp16()
         } else {

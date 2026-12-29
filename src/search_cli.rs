@@ -21,7 +21,7 @@ impl EmbeddingArgs {
     fn load(self, progress: bool) -> Result<(waylon::Predictor, SearchOptions)> {
         let model = self
             .compute
-            .load(self.weights.resolve(progress)?, Default::default())?;
+            .load(self.weights.resolve(progress)?, Default::default(), true)?;
         let options = SearchOptions {
             batch: self.batch.get(),
             stride: self.stride,

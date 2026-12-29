@@ -1,8 +1,8 @@
 use burn_store::{ModuleSnapshot, SafetensorsStore};
 use std::{fs, path::Path, process::Command};
 use waylon::{
-    Audio, Device, Model, ModelId, ModelSpec, ModelTask, Result, SearchMatch, SearchOptions,
-    features::Compression, pack_weights_to, recording_paths,
+    Audio, Device, Model, ModelId, ModelSpec, ModelTask, Predictor, Result, SearchMatch,
+    SearchOptions, features::Compression, pack_weights_to, recording_paths,
 };
 
 const RATE: u32 = 16000;
@@ -192,7 +192,7 @@ fn repeated_index_search_matches_direct_windows_when_recordings_are_offline() ->
     fs::remove_file(clip)?;
     fs::remove_file(silence)?;
     let loaded = Model::new_from_bytes(fs::read(root.join("model.bpk"))?)?;
-    let mut index = loaded.open_index(path)?;
+    let mut index = loaded.open_index(&path)?;
     assert_eq!(index.windows(), 3);
     assert_eq!(index.stride_samples(), 2560);
     assert_eq!(expected.len(), 2);
@@ -202,6 +202,17 @@ fn repeated_index_search_matches_direct_windows_when_recordings_are_offline() ->
         ..options
     };
     assert_eq!(index.search(&query, options)?, expected);
+    let encoder = Predictor::for_embeddings_on_device(root.join("model.bpk"), Device::flex())?;
+    assert_eq!(encoder.task(), ModelTask::Embeddings);
+    assert!(encoder.class_names().is_empty());
+    assert_eq!(
+        encoder.predict_embeddings(&query, true)?,
+        model.predict_embeddings(&query, true)?
+    );
+    assert_eq!(
+        encoder.open_index(&path)?.search(&query, options)?,
+        expected
+    );
     let one = SearchOptions {
         top_k: 1,
         ..options

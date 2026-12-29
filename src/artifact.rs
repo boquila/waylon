@@ -182,22 +182,28 @@ pub(crate) fn check_applied(result: ApplyResult) -> Result<()> {
 }
 
 pub(crate) fn load(path: &Path, device: &Device) -> Result<(ModelSpec, AudioNet)> {
-    load_for(path, device, None)
+    load_for(path, device, LoadTarget::Full)
+}
+
+pub(crate) enum LoadTarget {
+    Full,
+    Require(ModelId),
+    Embeddings,
 }
 
 pub(crate) fn load_for(
     path: &Path,
     device: &Device,
-    expected: Option<ModelId>,
+    target: LoadTarget,
 ) -> Result<(ModelSpec, AudioNet)> {
     let reader =
         Reader::from_file_exact(path).with_context(|| format!("opening {}", path.display()))?;
-    load_reader(reader, device, expected)
+    load_reader(reader, device, target)
 }
 
 pub(crate) fn load_bytes(data: &[u8], device: &Device) -> Result<(ModelSpec, AudioNet)> {
     let bytes = read_aligned(data, data.len())?;
-    load_reader(Reader::from_bytes(bytes)?, device, None)
+    load_reader(Reader::from_bytes(bytes)?, device, LoadTarget::Full)
 }
 
 // Read directly into Burn's tensor storage. Bytes::from_bytes_vec would
@@ -229,26 +235,43 @@ fn detach_tensor(tensor: burn_pack::Tensor) -> Result<burn_pack::Tensor> {
 fn load_reader(
     reader: Reader,
     device: &Device,
-    expected: Option<ModelId>,
+    target: LoadTarget,
 ) -> Result<(ModelSpec, AudioNet)> {
     // Read metadata and all tensors from the same generation, even if a
     // training process atomically replaces the artifact during this load.
-    let spec = ModelSpec::read(&reader)?;
-    if let Some(id) = expected {
+    let mut spec = ModelSpec::read(&reader)?;
+    if let LoadTarget::Require(id) = target {
         ensure!(
             id == spec.architecture,
             "Burnpack architecture is {}, but {id} was requested",
             spec.architecture
         );
     }
+    // Apply the original graph so missing, extra or malformed head tensors
+    // still fail strict validation. Flex keeps their file windows lazy until
+    // we drop the head, before folding or transferring the encoder to WGPU.
+    let encoder_only = matches!(target, LoadTarget::Embeddings)
+        && spec.architecture.supports(ModelTask::Embeddings);
     let mut net = spec.init(device)?.for_inference();
     let tensors = reader.into_tensors()?;
     #[cfg(windows)]
     let tensors = tensors
         .into_iter()
-        .map(detach_tensor)
+        .map(|tensor| {
+            if encoder_only && !tensor.name.starts_with("encoder.") {
+                Ok(tensor)
+            } else {
+                detach_tensor(tensor)
+            }
+        })
         .collect::<Result<Vec<_>>>()?;
     check_applied(net.apply(tensors, None, None, false))?;
+    if encoder_only {
+        net = net.into_embeddings();
+        spec.task = ModelTask::Embeddings;
+        spec.class_names = Vec::new();
+        spec.prototypes = 0;
+    }
     Ok((spec, net))
 }
 
@@ -365,6 +388,25 @@ mod tests {
     }
 
     #[test]
+    fn embedding_load_rejects_mismatched_and_missing_heads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("model.bpk");
+        let device = Device::flex();
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Classify, vec!["a".into()]);
+        let mut net = spec.init(&device)?.for_inference();
+        spec.class_names.push("b".into());
+        for missing in [false, true] {
+            if missing {
+                net.classifier = None;
+            }
+            save(&net, &spec, &path, true)?;
+            let error = load_for(&path, &device, LoadTarget::Embeddings).unwrap_err();
+            assert!(error.to_string().contains("classifier."), "{error}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn live_model_survives_atomic_replacement() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("last.bpk");
@@ -377,12 +419,16 @@ mod tests {
         save(&spec.init(&device)?.for_inference(), &spec, &path, false)?;
         let original = digest(&path)?;
         let (old_spec, old_net) = load(&path, &device)?;
+        let (encoder_spec, encoder) = load_for(&path, &device, LoadTarget::Embeddings)?;
         spec.class_names.push("c".into());
         save(&spec.init(&device)?.for_inference(), &spec, &path, true)?;
         assert_eq!(ModelSpec::from_burnpack(&path)?, spec);
         let snapshot = dir.path().join("old.bpk");
         save(&old_net, &old_spec, &snapshot, false)?;
         assert_eq!(digest(&snapshot)?, original);
+        assert!(encoder.classifier.is_none());
+        save(&encoder, &encoder_spec, &snapshot, true)?;
+        assert_eq!(load(&snapshot, &device)?.0.task, ModelTask::Embeddings);
         Ok(())
     }
 }

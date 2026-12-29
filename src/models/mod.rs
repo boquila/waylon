@@ -325,6 +325,17 @@ impl AudioNet {
         self
     }
 
+    /// Keep just the encoder of an inference graph with a separate task head.
+    pub(crate) fn into_embeddings(mut self) -> Self {
+        self.classifier_norm = None;
+        self.classifier = None;
+        self.temporal = false;
+        self.prototypes = None;
+        self.multihead = None;
+        self.detector = None;
+        self
+    }
+
     #[cfg(feature = "training")]
     pub(crate) fn inference_snapshot(&self) -> Self {
         let mut net = self.valid().for_inference();

@@ -197,10 +197,13 @@ impl PredictArgs {
             "missing recording or folder {}",
             self.source.display()
         );
-        let mut predictor = self
-            .compute
-            .load(self.weights.resolve(!self.quiet && !self.json)?, options)?;
-        let task = if self.embeddings || self.patch_embeddings {
+        let embeddings = self.embeddings || self.patch_embeddings;
+        let mut predictor = self.compute.load(
+            self.weights.resolve(!self.quiet && !self.json)?,
+            options,
+            embeddings,
+        )?;
+        let task = if embeddings {
             ModelTask::Embeddings
         } else {
             predictor.task()
