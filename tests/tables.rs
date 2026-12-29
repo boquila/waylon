@@ -276,7 +276,7 @@ fn cli_aggregate_csv_round_trips_classification_and_tag_splits() -> Result<()> {
             );
             let row = reader.records().next().unwrap()?;
             assert_eq!(row[2].parse::<f32>()?, labels[0].confidence);
-            let standalone = Dataset::for_training(root.join(file), false)?;
+            let standalone = Dataset::load(root.join(file))?;
             assert_eq!(standalone.task, task);
             fs::write(
                 root.join("data.yaml"),
