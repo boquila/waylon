@@ -1,12 +1,14 @@
 use super::{
+    TrainingEvent,
     checkpoint::{Epoch, State},
     evaluate::ValidationSummary,
 };
-use crate::{ModelId, ModelSpec, Result};
+use crate::{Device, ModelId, ModelSpec, ModelTask, Result};
 use anyhow::{Context, ensure};
+use serde_json::{Value, json};
 use std::{
     fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, BufWriter, Write},
     path::Path,
 };
 
@@ -18,7 +20,19 @@ fn replace(path: &Path, write: impl FnOnce(&mut fs::File) -> Result<()>) -> Resu
     Ok(())
 }
 
-pub(super) fn begin(root: &Path, state: &State) -> Result<()> {
+pub(super) struct Report {
+    events: BufWriter<fs::File>,
+    columns: &'static [&'static str],
+    // Store just the CSV columns, never the full per-class validation history.
+    metrics: Vec<Vec<String>>,
+}
+
+pub(super) fn begin(
+    root: &Path,
+    previous: Option<&Path>,
+    state: &State,
+    device: &Device,
+) -> Result<Report> {
     // Serialize the original f32 fields directly, keeping short user-entered
     // decimals. A one-key map for {last: N} works in JSON as well as YAML.
     #[derive(serde::Serialize)]
@@ -46,48 +60,229 @@ pub(super) fn begin(root: &Path, state: &State) -> Result<()> {
         serde_yaml::to_writer(file, &config)?;
         Ok(())
     })?;
-    let log = root.join("validation.jsonl");
-    // Discard measurements after the restored checkpoint only when this run
-    // produced them. An interrupted final line may be incomplete.
-    if log.exists() {
-        let previous = BufReader::new(fs::File::open(&log)?);
-        replace(&log, |file| {
-            for line in previous.lines().take(state.history.len()) {
-                let line = line?;
-                let row: serde_json::Value =
-                    serde_json::from_str(&line).context("invalid validation log")?;
-                ensure!(
-                    row["epoch"].as_u64().is_some(),
-                    "validation row lacks epoch"
-                );
-                writeln!(file, "{line}")?;
-            }
-            Ok(())
-        })?;
-    }
-    Ok(())
-}
-
-pub(super) fn epoch(root: &Path, state: &State, summary: Option<&ValidationSummary>) -> Result<()> {
-    replace(&root.join("results.csv"), |file| {
-        let mut writer = csv::Writer::from_writer(file);
-        for row in &state.history {
-            writer.serialize(row)?;
-        }
-        writer.flush()?;
+    let environment = json!({
+        "format": "waylon-training-run-v1",
+        "crate_version": env!("CARGO_PKG_VERSION"),
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "release": !cfg!(debug_assertions),
+        "threads": rayon::current_num_threads(),
+        "backend": backend(device),
+        "adapter": device.description(),
+        "dataset_fingerprint": state.dataset_fingerprint,
+        "resumed_after_epoch": state.history.len(),
+    });
+    replace(&root.join("environment.json"), |file| {
+        serde_json::to_writer_pretty(file, &environment)?;
         Ok(())
     })?;
-    if let Some(summary) = summary {
-        let mut file = fs::OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(root.join("validation.jsonl"))?;
-        let row = serde_json::json!({"epoch":state.history.len(),"metrics":summary});
-        writeln!(file, "{row}")?;
+    let columns: &[&str] = match state.spec.task {
+        ModelTask::Classify => &["top1", "top5", "macro_f1"],
+        ModelTask::Embeddings => &["retrieval_top1", "mean_pair_cosine"],
+        ModelTask::Tag | ModelTask::Segment => &[
+            "map",
+            "precision",
+            "recall",
+            "f1",
+            "macro_f1",
+            "confidence",
+            "best_f1",
+            "best_confidence",
+        ],
+        ModelTask::Detect => &[
+            "map50",
+            "map50_95",
+            "precision",
+            "recall",
+            "f1",
+            "macro_f1",
+            "confidence",
+            "best_f1",
+            "best_confidence",
+        ],
+    };
+    let mut metrics = vec![vec![String::new(); columns.len()]; state.history.len()];
+    if let Some(previous) = previous {
+        let last_step = state.history.last().map_or(0, |row| row.optimizer_steps);
+        restore(
+            previous,
+            root,
+            "events.jsonl",
+            "optimizer_steps",
+            last_step,
+            |_, _| {},
+        )?;
+        restore(
+            previous,
+            root,
+            "validation.jsonl",
+            "epoch",
+            metrics.len(),
+            |epoch, row| {
+                metrics[epoch - 1] = values(columns, &row["metrics"]);
+            },
+        )?;
     }
-    replace(&root.join("results.svg"), |file| {
-        plot(file, &state.history, state.options.validation_enabled)
+    let events = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(root.join("events.jsonl"))?;
+    Ok(Report {
+        events: BufWriter::new(events),
+        columns,
+        metrics,
     })
+}
+
+fn backend(device: &Device) -> &'static str {
+    if device == &Device::flex() {
+        return "burn-flex";
+    }
+    #[cfg(feature = "gpu")]
+    if matches!(
+        device.as_dispatch(),
+        burn::backend::DispatchDevice::Cube(burn::backend::CubeDevice::Wgpu(_))
+    ) {
+        return "burn-wgpu";
+    }
+    "burn"
+}
+
+// Keep only complete entries through the restored checkpoint, even when
+// branching from an older best or importing a checkpoint without logs.
+fn restore(
+    previous: &Path,
+    root: &Path,
+    name: &str,
+    field: &str,
+    limit: usize,
+    mut keep: impl FnMut(usize, &Value),
+) -> Result<()> {
+    let path = previous.join(name);
+    if !path.try_exists()? {
+        return Ok(());
+    }
+    replace(&root.join(name), |file| {
+        let mut output = BufWriter::new(file);
+        let mut input = BufReader::new(fs::File::open(path)?);
+        let mut line = Vec::new();
+        let mut last = 0;
+        while last < limit {
+            line.clear();
+            input.read_until(b'\n', &mut line)?;
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            let row: Value =
+                serde_json::from_slice(&line).with_context(|| format!("invalid {name} row"))?;
+            let n = row[field]
+                .as_u64()
+                .with_context(|| format!("{name} row lacks {field}"))?;
+            if n > limit as u64 {
+                break;
+            }
+            ensure!(n > last as u64, "{name} has out-of-order {field}");
+            last = n as usize;
+            keep(last, &row);
+            output.write_all(&line)?;
+        }
+        output.flush()?;
+        Ok(())
+    })
+}
+
+fn values(columns: &[&str], metrics: &Value) -> Vec<String> {
+    columns
+        .iter()
+        .map(|&field| match metrics[field].as_f64() {
+            // Confidence cutoffs are f32. Keep them directly reusable on the CLI.
+            Some(v) if matches!(field, "confidence" | "best_confidence") => (v as f32).to_string(),
+            Some(v) => v.to_string(),
+            None => String::new(),
+        })
+        .collect()
+}
+
+impl Report {
+    pub(super) fn step(&mut self, event: &TrainingEvent<'_>) -> Result<()> {
+        serde_json::to_writer(&mut self.events, event)?;
+        writeln!(self.events)?;
+        Ok(())
+    }
+
+    pub(super) fn epoch(
+        &mut self,
+        root: &Path,
+        state: &State,
+        summary: Option<&ValidationSummary>,
+    ) -> Result<()> {
+        self.events.flush()?;
+        let metrics = if let Some(summary) = summary {
+            let file = fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(root.join("validation.jsonl"))?;
+            let mut file = BufWriter::new(file);
+            let row = json!({"epoch":state.history.len(),"metrics":summary});
+            writeln!(file, "{row}")?;
+            file.flush()?;
+            values(self.columns, &row["metrics"])
+        } else {
+            vec![String::new(); self.columns.len()]
+        };
+        self.metrics.push(metrics);
+        replace(&root.join("results.csv"), |file| {
+            let mut writer = csv::WriterBuilder::new()
+                .has_headers(false)
+                .from_writer(file);
+            let header = [
+                "epoch",
+                "optimizer_steps",
+                "learning_rate",
+                "loss",
+                "fitness",
+            ];
+            writer.write_record(header.iter().chain(self.columns))?;
+            for row in &state.history {
+                writer.serialize((row, &self.metrics[row.epoch - 1]))?;
+            }
+            writer.flush()?;
+            Ok(())
+        })?;
+        replace(&root.join("results.svg"), |file| {
+            plot(file, &state.history, state.options.validation_enabled)
+        })
+    }
+
+    pub(super) fn finish(&self, root: &Path, state: &State) -> Result<()> {
+        let best = state.best_epoch - 1;
+        let cutoff = self
+            .columns
+            .iter()
+            .position(|&name| name == "best_confidence")
+            .and_then(|i| self.metrics[best][i].parse::<f32>().ok());
+        // A resumed --no-export run can still contain stale weights.
+        let exported = state.options.export_artifacts;
+        let summary = json!({
+            "format": "waylon-training-summary-v1",
+            "architecture": state.spec.architecture,
+            "task": state.spec.task,
+            "epochs_completed": state.history.len(),
+            "best_epoch": state.best_epoch,
+            "best_fitness": state.history[best].fitness,
+            "best_confidence": cutoff,
+            "results": "results.csv",
+            "plot": "results.svg",
+            "best_checkpoint": "checkpoints/best",
+            "last_checkpoint": "checkpoints/last",
+            "best_weights": exported.then_some("exports/best.bpk"),
+            "last_weights": exported.then_some("exports/last.bpk"),
+        });
+        replace(&root.join("summary.json"), |file| {
+            serde_json::to_writer_pretty(file, &summary)?;
+            Ok(())
+        })
+    }
 }
 
 fn plot(writer: &mut fs::File, rows: &[Epoch], has_validation: bool) -> Result<()> {

@@ -36,6 +36,7 @@ struct Run {
     ema: Option<Ema>,
     optimizer: ModuleOptimizer,
     root: PathBuf,
+    previous_reports: Option<PathBuf>,
 }
 
 fn new_run_path(parent: &Path, name: &str, dry_run: bool) -> Result<PathBuf> {
@@ -175,10 +176,6 @@ fn restore(
     } else {
         // Continuing from a previous best must not discard later progress.
         let root = new_run_path(&request.run_root, &request.name, request.dry_run)?;
-        let file = "validation.jsonl";
-        if !request.dry_run && original.join(file).exists() {
-            fs::copy(original.join(file), root.join(file))?;
-        }
         // When branching from last, the best weights can predate the restored
         // epoch. Keep their full optimizer state even if the new run never wins.
         let best = parent.join("best");
@@ -208,6 +205,7 @@ fn restore(
         optimizer,
         dataset,
         root,
+        previous_reports: Some(original.to_owned()),
     })
 }
 
@@ -377,6 +375,7 @@ fn initialize(
         model,
         ema: None,
         optimizer,
+        previous_reports: None,
     })
 }
 
@@ -480,6 +479,7 @@ fn train_inner(
         mut ema,
         mut optimizer,
         root,
+        previous_reports,
     } = initialize(&request, &ad, step_limit.is_some(), notify)?;
     let options = &state.options;
     let teacher = options
@@ -533,9 +533,15 @@ fn train_inner(
             run_dir: &root,
         })?;
     }
+    let mut reports = None;
     if !request.dry_run && benchmark.is_none() {
         loader.cache_frozen(&model, &device, options, notify)?;
-        report::begin(&root, &state)?;
+        reports = Some(report::begin(
+            &root,
+            previous_reports.as_deref(),
+            &state,
+            &device,
+        )?);
         if state.best_epoch > 0 && !root.join("checkpoints/best").exists() {
             if state.best_epoch != state.history.len() {
                 notify(TrainingEvent::Notice {
@@ -649,8 +655,8 @@ fn train_inner(
                 if let Some(ema) = &mut ema {
                     ema.update(&model, steps)?;
                 }
-                if benchmark.is_none() {
-                    notify(TrainingEvent::Step {
+                if let Some(reports) = &mut reports {
+                    let event = TrainingEvent::Step {
                         epoch,
                         epochs: options.epochs,
                         optimizer_steps: steps,
@@ -658,7 +664,9 @@ fn train_inner(
                         windows: order.len() * options.bag_size,
                         loss: loss_sum / seen as f64,
                         elapsed_seconds: timer.elapsed().as_secs_f64(),
-                    })?;
+                    };
+                    reports.step(&event)?;
+                    notify(event)?;
                 }
             }
             Ok(model)
@@ -734,7 +742,10 @@ fn train_inner(
         let stop = options.patience > 0 && epoch - state.last_gain_epoch >= options.patience;
         let end = epoch == options.epochs || stop;
         let save = improved || end || epoch % options.checkpoint_interval == 0;
-        report::epoch(&root, &state, metrics.as_ref())?;
+        reports
+            .as_mut()
+            .context("missing training reports")?
+            .epoch(&root, &state, metrics.as_ref())?;
         if save {
             let checkpoints = root.join("checkpoints");
             checkpoint::save(
@@ -770,7 +781,7 @@ fn train_inner(
             break;
         }
     }
-    if benchmark.is_none() {
+    if let Some(reports) = &reports {
         let best_model = root.join("exports/best.bpk");
         // A resume may start with only the checkpoint directory. If no new
         // epoch won, restore the historical best before reporting its path.
@@ -778,6 +789,7 @@ fn train_inner(
             export(root.join("checkpoints/best"), &best_model)
                 .context("restoring the best model export")?;
         }
+        reports.finish(&root, &state)?;
         notify(TrainingEvent::Finish {
             run_dir: &root,
             epochs: state.history.len(),
