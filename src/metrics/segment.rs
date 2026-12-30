@@ -34,6 +34,7 @@ impl Metrics {
     /// F1 uses one-to-one event matching within each class. Allow 200 ms
     /// onset error and the greater of 200 ms or 20% of the reference duration
     /// for the offset. AP uses every frame overlapping a reference as positive.
+    /// A temporary file error during AP accumulation invalidates the evaluator.
     pub fn update_segments(
         &mut self,
         truth: &[Interval],
@@ -85,6 +86,9 @@ impl Metrics {
     }
 
     pub(crate) fn segment_recording(&self, truth: &[Interval]) -> Result<SegmentRecording> {
+        if let Some(ap) = &self.frame_ap {
+            ap.check()?;
+        }
         let template = self.segment_grid.as_ref().expect("segment evaluator");
         let mut tracks: Vec<_> = (0..self.classes.len())
             .map(|_| Track {

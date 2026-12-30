@@ -15,6 +15,7 @@ const FAN_IN: usize = 8;
 pub(super) struct FrameAp {
     scores: Vec<u64>,
     runs: Vec<Run>,
+    failed: bool,
 }
 
 struct Run {
@@ -69,7 +70,18 @@ impl FrameAp {
         Ok(())
     }
 
+    pub(super) fn check(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.failed,
+            "frame AP is incomplete after a temporary file error"
+        );
+        Ok(())
+    }
+
     fn spill(&mut self) -> Result<()> {
+        // An I/O error can leave part of the current recording in memory or
+        // consume runs during compaction. Never report that partial ranking.
+        self.failed = true;
         self.scores.sort_unstable_by(|a, b| b.cmp(a));
         let mut file = tempfile::tempfile()?;
         file.write_all(bytemuck::cast_slice(&self.scores))?;
@@ -91,10 +103,12 @@ impl FrameAp {
                 level + 1,
             )?);
         }
+        self.failed = false;
         Ok(())
     }
 
     pub(super) fn finish(mut self, classes: &mut [ClassMetrics]) -> Result<()> {
+        self.check()?;
         let mut totals: Vec<_> = (0..classes.len())
             .map(|_| AveragePrecision::default())
             .collect();
@@ -123,6 +137,28 @@ impl FrameAp {
 mod tests {
     use super::*;
     use crate::{ModelTask, metrics::Metrics};
+
+    #[test]
+    fn truncated_run_invalidates_the_incremental_report() -> Result<()> {
+        let mut metrics = Metrics::new(ModelTask::Segment, vec!["a".into()], 0.5)?;
+        let frames = [crate::WindowScores {
+            start_time: 0.,
+            end_time: 1.,
+            scores: vec![0.9],
+        }];
+        metrics.update_segments(&[], &[], &frames)?;
+        let ap = metrics.frame_ap.as_mut().unwrap();
+        // Force compaction to read a truncated run without changing TMPDIR.
+        ap.runs.push(Run::new(tempfile::tempfile()?, 1, 0)?);
+        for _ in 2..FAN_IN {
+            ap.spill()?;
+            ap.push(0, 0.5, true)?;
+        }
+        assert!(ap.spill().is_err());
+        assert!(metrics.update_segments(&[], &[], &frames).is_err());
+        assert!(metrics.finish().is_err());
+        Ok(())
+    }
 
     #[test]
     fn external_merge_keeps_ties_and_class_boundaries() -> Result<()> {

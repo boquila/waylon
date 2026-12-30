@@ -189,9 +189,10 @@ fn cache_pcm(
     spill_after: usize,
     spill: Spill<'_>,
     mut span: Option<Range<usize>>,
+    create: fn() -> std::io::Result<NamedTempFile>,
 ) -> Result<(Storage, AudioInfo)> {
     let limit = (*space).max(spill_after);
-    let budget = match &spill {
+    let mut budget = match &spill {
         Spill::Required => usize::MAX,
         Spill::Crop(remaining) => **remaining,
     };
@@ -225,30 +226,40 @@ fn cache_pcm(
             // Discard the partial file and leave the budget for later clips.
             disk = None;
         } else {
-            if disk.is_none() {
-                // A 1152-frame WAV packet would flush an 8 KiB writer on
-                // every block. Batch the writes while spooling this file.
-                let mut file = BufWriter::with_capacity(256 * 1024, NamedTempFile::new()?);
-                write_samples(&mut file, &buffer)?;
-                buffer = Vec::new();
-                disk = Some(file);
-            }
-            if let Some(writer) = &mut disk {
-                write_samples(writer, block)?;
+            let append = match &mut disk {
+                Some(writer) => write_samples(writer, block),
+                None => create().and_then(|file| {
+                    let mut writer = BufWriter::with_capacity(256 * 1024, file);
+                    write_samples(&mut writer, &buffer)?;
+                    write_samples(&mut writer, block)?;
+                    buffer = Vec::new();
+                    disk = Some(writer);
+                    Ok(())
+                }),
+            };
+            if let Err(error) = append {
+                if matches!(spill, Spill::Required) {
+                    return Err(error.into());
+                }
+                // A failed crop cache must not restart partway through a file.
+                disk = None;
+                budget = 0;
             }
         }
         Ok(())
     })?;
-    let storage = if let Some(file) = disk {
+    let storage = if let Some(writer) = disk {
+        let file = match writer.into_inner() {
+            Ok(file) => file,
+            Err(error) if matches!(spill, Spill::Required) => {
+                return Err(error.into_error().into());
+            }
+            Err(_) => return Ok((Storage::Source(count), info)),
+        };
         if let Spill::Crop(remaining) = spill {
             *remaining -= count;
         }
-        Storage::Disk(
-            file.into_inner()
-                .map_err(|e| e.into_error())?
-                .into_temp_path(),
-            count,
-        )
+        Storage::Disk(file.into_temp_path(), count)
     } else if count <= *space {
         *space = space.saturating_sub(buffer.capacity());
         Storage::Memory(buffer)
@@ -258,7 +269,7 @@ fn cache_pcm(
     Ok((storage, info))
 }
 
-fn write_samples(writer: &mut BufWriter<NamedTempFile>, samples: &[f32]) -> Result<()> {
+fn write_samples(writer: &mut BufWriter<NamedTempFile>, samples: &[f32]) -> std::io::Result<()> {
     #[cfg(target_endian = "little")]
     writer.write_all(bytemuck::cast_slice(samples))?;
     #[cfg(target_endian = "big")]
@@ -408,6 +419,7 @@ impl<'a> Loader<'a> {
                 threshold,
                 spill,
                 span,
+                NamedTempFile::new,
             )?;
             if localized {
                 rec.validate_info(info, cfg)?;
@@ -433,9 +445,17 @@ impl<'a> Loader<'a> {
             .background
             .as_deref()
             .map(|path| {
-                cache_pcm(path, cfg.sample_rate, &mut space, 0, Spill::Required, None)
-                    .map(|(storage, _)| storage)
-                    .with_context(|| format!("caching background {}", path.display()))
+                cache_pcm(
+                    path,
+                    cfg.sample_rate,
+                    &mut space,
+                    0,
+                    Spill::Required,
+                    None,
+                    NamedTempFile::new,
+                )
+                .map(|(storage, _)| storage)
+                .with_context(|| format!("caching background {}", path.display()))
             })
             .transpose()?;
         let pool = rayon::ThreadPoolBuilder::new()
@@ -838,6 +858,27 @@ mod tests {
         let dir = tempfile::tempdir()?;
         let path = crate::dataset::demo(dir.path().join("clips"), task)?;
         Ok((dir, Dataset::load(path)?))
+    }
+
+    #[test]
+    fn only_optional_crops_fall_back_when_disk_is_unavailable() -> Result<()> {
+        let (_dir, data) = demo(ModelTask::Classify)?;
+        let path = &data.train[0].path;
+        let unavailable = || Err(std::io::Error::other("no temporary storage"));
+        let mut budget = 100_000;
+        let (storage, info) = cache_pcm(
+            path,
+            16_000,
+            &mut 0,
+            0,
+            Spill::Crop(&mut budget),
+            None,
+            unavailable,
+        )?;
+        assert!(matches!(storage, Storage::Source(n) if n == info.samples));
+        assert_eq!(budget, 100_000);
+        assert!(cache_pcm(path, 16_000, &mut 0, 0, Spill::Required, None, unavailable).is_err());
+        Ok(())
     }
 
     #[test]
