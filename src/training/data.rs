@@ -392,6 +392,33 @@ impl<'a> Loader<'a> {
         } else {
             Vec::new()
         };
+        let cache_background = |space: &mut usize| {
+            options
+                .background
+                .as_deref()
+                .map(|path| {
+                    cache_pcm(
+                        path,
+                        cfg.sample_rate,
+                        space,
+                        0,
+                        Spill::Required,
+                        None,
+                        NamedTempFile::new,
+                    )
+                    .map(|(storage, _)| storage)
+                    .with_context(|| format!("caching background {}", path.display()))
+                })
+                .transpose()
+        };
+        // A mandatory background spill must have space before any optional
+        // crop files are created. Preserve the existing order for tiled data.
+        let background_first = !tiled && views == 1 && crop_space > 0;
+        let mut background = if background_first {
+            cache_background(&mut space)?
+        } else {
+            None
+        };
         let mut spans = Vec::new();
         for (i, rec) in records.iter().enumerate() {
             if entries.len() == limit {
@@ -441,23 +468,9 @@ impl<'a> Loader<'a> {
             storage.push(cached);
         }
         ensure!(!entries.is_empty(), "no training examples");
-        let background = options
-            .background
-            .as_deref()
-            .map(|path| {
-                cache_pcm(
-                    path,
-                    cfg.sample_rate,
-                    &mut space,
-                    0,
-                    Spill::Required,
-                    None,
-                    NamedTempFile::new,
-                )
-                .map(|(storage, _)| storage)
-                .with_context(|| format!("caching background {}", path.display()))
-            })
-            .transpose()?;
+        if !background_first {
+            background = cache_background(&mut space)?;
+        }
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(options.workers)
             .build()?;
@@ -925,6 +938,35 @@ mod tests {
     }
 
     #[test]
+    fn background_takes_priority_over_optional_crop_storage() -> Result<()> {
+        let (dir, data) = demo(ModelTask::Classify)?;
+        let mut spec = ModelSpec::new(ModelId::TinyCnn, data.task, data.class_names);
+        spec.audio = data.audio.unwrap();
+        spec.audio.window_size = 0.16;
+        spec.audio.stride = 0.16;
+        let path = dir.path().join("noise.wav");
+        // The background fits by itself but not alongside the training clip.
+        Audio::new(vec![0.1; 260_000], 16_000)?.write_wav(&path)?;
+        let mut options = TrainOptions {
+            background: Some(path),
+            cache_mb: 1,
+            crop_cache_mb: 1,
+            workers: 1,
+            ..Default::default()
+        };
+        let records = &data.train[..1];
+        let cached = Loader::new(records, &spec, &options)?;
+        assert!(matches!(cached.background, Some(Storage::Memory(_))));
+        assert!(matches!(cached.storage[0], Storage::Disk(..)));
+        let expected = cached.example(0, 3)?.features;
+        options.crop_cache_mb = 0;
+        let direct = Loader::new(records, &spec, &options)?;
+        assert!(matches!(direct.background, Some(Storage::Disk(..))));
+        assert_eq!(direct.example(0, 3)?.features, expected);
+        Ok(())
+    }
+
+    #[test]
     fn background_shares_the_pcm_budget_and_disk_replays_the_same_draws() -> Result<()> {
         let (dir, data) = demo(ModelTask::Classify)?;
         let mut spec = ModelSpec::new(ModelId::TinyCnn, data.task, data.class_names);
@@ -933,6 +975,7 @@ mod tests {
         let options = |cache_mb| TrainOptions {
             background: Some(path.clone()),
             cache_mb,
+            crop_cache_mb: 0,
             workers: 1,
             ..Default::default()
         };
