@@ -173,11 +173,27 @@ fn mix_pair(a: &mut [f32], b: &mut [f32], weight: f32) {
     }
 }
 
+struct CropBudget {
+    free: usize,
+    writes_left: usize,
+}
+
+impl CropBudget {
+    fn new(samples: usize) -> Self {
+        // Allow one cache's worth of extra writes to try later, smaller clips
+        // when we discover only during decoding that a recording won't fit.
+        Self {
+            free: samples,
+            writes_left: samples.saturating_mul(2),
+        }
+    }
+}
+
 enum Spill<'a> {
     // Tiled recordings, bags and background can require repeated random reads.
     Required,
     // One crop per epoch can fall back to decoding the original source.
-    Crop(&'a mut usize),
+    Crop(&'a mut CropBudget),
 }
 
 /// Keep whole short clips in RAM or their original file. Spill longer
@@ -187,15 +203,16 @@ fn cache_pcm(
     rate: u32,
     space: &mut usize,
     spill_after: usize,
-    spill: Spill<'_>,
+    mut spill: Spill<'_>,
     mut span: Option<Range<usize>>,
     create: fn() -> std::io::Result<NamedTempFile>,
 ) -> Result<(Storage, AudioInfo)> {
     let limit = (*space).max(spill_after);
     let mut budget = match &spill {
         Spill::Required => usize::MAX,
-        Spill::Crop(remaining) => **remaining,
+        Spill::Crop(crop) => crop.free.min(crop.writes_left),
     };
+    let mut attempted = 0;
     let mut buffer = Vec::new();
     let mut count = 0usize;
     let mut disk: Option<BufWriter<NamedTempFile>> = None;
@@ -223,9 +240,10 @@ fn cache_pcm(
             }
             buffer.extend_from_slice(block);
         } else if count > budget {
-            // Discard the partial file and leave the budget for later clips.
+            // Discard the partial file but still charge its writes below.
             disk = None;
         } else {
+            attempted = count;
             let append = match &mut disk {
                 Some(writer) => write_samples(writer, block),
                 None => create().and_then(|file| {
@@ -248,6 +266,9 @@ fn cache_pcm(
         }
         Ok(())
     })?;
+    if let Spill::Crop(crop) = &mut spill {
+        crop.writes_left -= attempted;
+    }
     let storage = if let Some(writer) = disk {
         let file = match writer.into_inner() {
             Ok(file) => file,
@@ -256,8 +277,8 @@ fn cache_pcm(
             }
             Err(_) => return Ok((Storage::Source(count), info)),
         };
-        if let Spill::Crop(remaining) = spill {
-            *remaining -= count;
+        if let Spill::Crop(crop) = spill {
+            crop.free -= count;
         }
         Storage::Disk(file.into_temp_path(), count)
     } else if count <= *space {
@@ -369,7 +390,7 @@ impl<'a> Loader<'a> {
         let stride = cfg.stride_samples();
         const SAMPLES_PER_MIB: usize = 1024 * 1024 / size_of::<f32>();
         let mut space = options.cache_mb.saturating_mul(SAMPLES_PER_MIB);
-        let mut crop_space = options.crop_cache_mb.saturating_mul(SAMPLES_PER_MIB);
+        let mut crops = CropBudget::new(options.crop_cache_mb.saturating_mul(SAMPLES_PER_MIB));
         let localized = matches!(spec.task, ModelTask::Detect | ModelTask::Segment);
         let tiled = localized || spec.task == ModelTask::Embeddings;
         let views = if spec.task == ModelTask::Embeddings {
@@ -413,7 +434,7 @@ impl<'a> Loader<'a> {
         };
         // A mandatory background spill must have space before any optional
         // crop files are created. Preserve the existing order for tiled data.
-        let background_first = !tiled && views == 1 && crop_space > 0;
+        let background_first = !tiled && views == 1 && crops.free > 0;
         let mut background = if background_first {
             cache_background(&mut space)?
         } else {
@@ -436,7 +457,7 @@ impl<'a> Loader<'a> {
             let spill = if tiled || views > 1 {
                 Spill::Required
             } else {
-                Spill::Crop(&mut crop_space)
+                Spill::Crop(&mut crops)
             };
             let threshold = if span.is_none() { size } else { 0 };
             let (cached, info) = cache_pcm(
@@ -878,7 +899,7 @@ mod tests {
         let (_dir, data) = demo(ModelTask::Classify)?;
         let path = &data.train[0].path;
         let unavailable = || Err(std::io::Error::other("no temporary storage"));
-        let mut budget = 100_000;
+        let mut budget = CropBudget::new(100_000);
         let (storage, info) = cache_pcm(
             path,
             16_000,
@@ -889,8 +910,40 @@ mod tests {
             unavailable,
         )?;
         assert!(matches!(storage, Storage::Source(n) if n == info.samples));
-        assert_eq!(budget, 100_000);
+        assert_eq!(budget.free, 100_000);
         assert!(cache_pcm(path, 16_000, &mut 0, 0, Spill::Required, None, unavailable).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn oversized_crops_cannot_repeatedly_fill_the_disk_budget() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("long.wav");
+        Audio::new(vec![0.1; 160_000], 16_000)?.write_wav(&path)?;
+        let mut budget = CropBudget::new(100_000);
+        for _ in 0..4 {
+            let (storage, _) = cache_pcm(
+                &path,
+                16_000,
+                &mut 0,
+                0,
+                Spill::Crop(&mut budget),
+                None,
+                NamedTempFile::new,
+            )?;
+            assert!(matches!(storage, Storage::Source(160_000)));
+        }
+        assert_eq!(budget.free, 100_000);
+        assert!(budget.writes_left < 10_000);
+        cache_pcm(
+            &path,
+            16_000,
+            &mut 0,
+            0,
+            Spill::Crop(&mut budget),
+            None,
+            || panic!("retried a discarded prefix"),
+        )?;
         Ok(())
     }
 
