@@ -1,0 +1,23 @@
+[project]
+name = "waylon-tools"
+version = "0.0.0"
+# The converter tests share one environment. Standalone scripts declare their own.
+requires-python = "==3.13.*"
+dependencies = [
+    "h5py>=3.11,<4",
+    "numpy>=1.26,<3",
+    "onnx>=1.17,<2",
+    "safetensors>=0.5,<1",
+    "tflite==2.18.0",
+]
+
+[dependency-groups]
+dev = ["ruff>=0.17,<1"]
+
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py310"
+line-length = 100
+src = ["benchmark", "converters", "onnx", "verify"]

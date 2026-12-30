@@ -3,14 +3,9 @@
 
 mod cache;
 
-const WEIGHTS: &str = include_str!("../tools/weights.py");
-
 use crate::{ModelId, ModelTask, PackedWeights, Result, models::Family, pack_weights_to, python};
 use anyhow::{Context, bail, ensure};
-use std::{
-    fs,
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 /// Source of the upstream checkpoint.
 #[derive(Clone, Debug)]
@@ -68,15 +63,15 @@ pub struct ImportOptions {
 impl ModelId {
     fn converter(self) -> Result<&'static str> {
         Ok(match self.family() {
-            Family::Ast(_) => include_str!("../tools/ast/convert.py"),
-            Family::Cnn6 => include_str!("../tools/cnn6/convert.py"),
-            Family::MobileNetV1 => include_str!("../tools/mobilenet/convert.py"),
-            Family::MobileNetV3 => include_str!("../tools/fmn/convert.py"),
-            Family::EfficientNet(_) => include_str!("../tools/efficientnet/convert.py"),
-            Family::EfficientNetDual => include_str!("../tools/efficientnet_dual/convert.py"),
-            Family::EfficientNetV2S => include_str!("../tools/efficientnet_v2/convert.py"),
-            Family::Net2d => include_str!("../tools/net2d/convert.py"),
-            Family::Yolo11 => include_str!("../tools/yolo11/convert.py"),
+            Family::Ast(_) => "converters/transformer.py",
+            Family::Cnn6 => "converters/cnn6.py",
+            Family::MobileNetV1 => "converters/mobilenet.py",
+            Family::MobileNetV3 => "converters/fmn.py",
+            Family::EfficientNet(_) => "converters/efficientnet.py",
+            Family::EfficientNetDual => "converters/efficientnet_dual.py",
+            Family::EfficientNetV2S => "converters/efficientnet_v2.py",
+            Family::Net2d => "converters/net2d.py",
+            Family::Yolo11 => "converters/yolo11.py",
             Family::Compact => {
                 bail!("{self} has no upstream converter. Use --state for a native tensor snapshot")
             }
@@ -86,7 +81,8 @@ impl ModelId {
 
 /// Convert the selected checkpoint, then validate every tensor against a native
 /// graph. Intermediate files are private to the conversion and removed on exit.
-/// The destination must be new. Pass a Python interpreter or install `uv`.
+/// The destination must be new. Point `WAYLON_TOOLS` at the matching checkout's
+/// `tools/` directory and install `uv` or provide a Python interpreter.
 pub fn import_weights(
     architecture: ModelId,
     source: WeightSource,
@@ -95,26 +91,8 @@ pub fn import_weights(
 ) -> Result<PackedWeights> {
     let output = output.as_ref();
     ensure!(!output.try_exists()?, "{} already exists", output.display());
-    let script = architecture.converter()?;
-    let staging = tempfile::Builder::new()
-        .prefix("waylon-weights-")
-        .tempdir()?;
-    let dir = staging.path().join("converter");
-    fs::create_dir(&dir)?;
-    fs::write(staging.path().join("weights.py"), WEIGHTS)?;
-    if architecture == ModelId::EfficientNetDual {
-        fs::write(
-            dir.join("lite.py"),
-            include_str!("../tools/efficientnet_dual/lite.py"),
-        )?;
-    }
-    let entry = dir.join("convert.py");
-    fs::write(&entry, script)?;
-    let mut command = python::script(options.python.as_deref(), &entry)?;
-    if matches!(architecture.family(), Family::MobileNetV3) {
-        command.arg("--architecture").arg(architecture.as_str());
-    }
-    match source {
+    let converter = architecture.converter()?;
+    let file = match source {
         WeightSource::Official | WeightSource::Pretrained => {
             ensure!(
                 !matches!(source, WeightSource::Official) || architecture.has_official_weights(),
@@ -134,16 +112,21 @@ pub fn import_weights(
                 options.labels.is_none(),
                 "pretrained downloads supply their own labels"
             );
-            command.arg(if architecture.has_official_weights() {
-                "--official"
-            } else {
-                "--pretrained"
-            });
+            None
         }
         WeightSource::File(path) => {
             ensure!(path.is_file(), "missing source file {}", path.display());
-            command.arg("--source").arg(std::path::absolute(path)?);
+            Some(std::path::absolute(path)?)
         }
+    };
+    let mut command = python::script(options.python.as_deref(), converter)?;
+    if matches!(architecture.family(), Family::MobileNetV3) {
+        command.arg("--architecture").arg(architecture.as_str());
+    }
+    if let Some(path) = file {
+        command.arg("--source").arg(path);
+    } else {
+        command.arg("--pretrained");
     }
     if let Some(labels) = options.labels {
         ensure!(labels.is_file(), "missing class table {}", labels.display());
@@ -195,9 +178,12 @@ pub fn import_weights(
             command.arg(flag).arg(value.to_string());
         }
     }
-    let state = dir.join("converted.safetensors");
+    let staging = tempfile::Builder::new()
+        .prefix("waylon-weights-")
+        .tempdir()?;
+    let state = staging.path().join("converted.safetensors");
     command.arg("--output").arg(&state);
-    python::run(command, "weight conversion")?;
+    python::run(command, staging.path(), "weight conversion")?;
     pack_weights_to(architecture, &state, state.with_extension("json"), output)
         .with_context(|| format!("packing converted {architecture} tensors"))
 }

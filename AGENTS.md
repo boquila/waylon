@@ -31,6 +31,7 @@ For benchmarks, read `.waylon-local/HANDOFF.md` if present.
 ## Editing
 
 - Trace callers. Fix shared behavior once. Use enums for mutually exclusive states.
+- Breaking changes are fine during development. Update callers and docs together and skip compatibility shims.
 - Keep graphs in Rust/Burn. For new models, verify features, shapes and outputs against upstream weights. Test training, resume and export.
 - Preserve catalog names, class order and frontend settings. Burn field names are tensor paths.
 - Use mono PCM and float32 `[batch, 1, frequency, time]`. Bound events by real duration and source Nyquist.
@@ -47,6 +48,10 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
+
+Run converter tests with `uv run --locked --project tools python -m unittest discover tools/converters`.
+Set `WAYLON_BIN` to a built CLI to include the installed import check.
+Keep Python tools in the repository. Verify `cargo package --list --locked` contains no `tools/` entries or Python files. Independent references live in `tools/verify`.
 
 Use `Device::flex()` for offline tests. See [CI](.github/workflows/ci.yml) for feature, model, ONNX and WGPU checks.
 For CUDA, compare changing windows with CPU in release mode.

@@ -1,0 +1,3 @@
+[env]
+# Only Cargo commands in this checkout opt into the local conversion tools.
+WAYLON_TOOLS = { value = "tools", relative = true }

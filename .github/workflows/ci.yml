@@ -60,6 +60,15 @@ jobs:
       - name: Inference only
         if: runner.os == 'Linux'
         run: cargo test --locked --no-default-features
+      - name: Build the crate without repository tools
+        if: runner.os == 'Linux'
+        run: |
+          cargo package --locked
+          files=$(tar -tzf target/package/waylon-*.crate)
+          if grep -E '/tools/|[.]py[ciow]?$|/(pyproject[.]toml|uv[.]lock)$' <<< "$files"; then
+            echo 'Python tools must stay out of the Rust package.' >&2
+            exit 1
+          fi
       - name: Check platform GPU backend
         if: runner.os != 'Linux'
         run: cargo clippy --locked --all-features --all-targets -- -D warnings
@@ -74,25 +83,24 @@ jobs:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
-          enable-cache: true
-          cache-dependency-glob: tools/**/*.py
-      - name: Verify the tensor converters without external weights
+          cache-dependency-glob: |
+            tools/uv.lock
+            tools/converters/mobilenet.py
+            tools/onnx/convert.py
+      - name: Check Python tools
         run: |
-          uv run tools/efficientnet/test_convert.py
-          uv run tools/efficientnet_v2/test_convert.py
-          uv run tools/efficientnet_dual/test_convert.py
-          uv run tools/ast/test_convert.py
-          uv run tools/fmn/test_convert.py
-          uv run tools/net2d/test_convert.py
-          uv run tools/yolo11/test_convert.py
+          uv run --locked --project tools ruff check tools
+          uv run --locked --project tools ruff format --check tools
       - name: All encoder scales
         run: |
           cargo test --locked --release --lib models:: -- --include-ignored --test-threads 1
           cargo test --locked --release --test mobile -- --include-ignored --test-threads 1
-      - name: Import a synthetic checkpoint from outside the checkout
-        run: WAYLON_BIN=target/release/waylon uv run tools/mobilenet/test_convert.py
+      - name: Test converters and import a checkpoint outside the checkout
+        env:
+          WAYLON_BIN: target/release/waylon
+        run: uv run --locked --project tools python -m unittest discover tools/converters
       - name: Resume prototype pretraining between objectives
         run: cargo test --locked --release --test workflows two_phase -- --ignored --test-threads 1
       - name: Verify exported waveforms in ONNX Runtime

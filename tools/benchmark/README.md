@@ -5,11 +5,11 @@ cargo build --release --locked --example benchmark
 uv run tools/benchmark/compare.py --model ast-base.bpk --reference ast-base.onnx --batch 1 --threads 4
 ```
 
-For upstream models, run in their Python environment.
+For upstream models, activate a virtual environment with NumPy. Include PyTorch and Transformers for AST, or TensorFlow and tf-keras for YAMNet.
 
 ```console
-python tools/benchmark/compare.py --backend torch --model ast-base.bpk --reference ast/
-python tools/benchmark/compare.py --backend tensorflow --model mobilenet-v1.bpk --reference yamnet/
+uv run --no-project python tools/benchmark/compare.py --backend torch --model ast-base.bpk --reference ast/
+uv run --no-project python tools/benchmark/compare.py --backend tensorflow --model mobilenet-v1.bpk --reference yamnet/
 ```
 
 Use a local Hugging Face checkpoint or a trusted YAMNet directory containing its Python files and weights.

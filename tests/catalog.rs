@@ -169,6 +169,7 @@ fn missing_local_inputs_are_reported_before_any_download() {
         command(args)
             .current_dir(dir.path())
             .env("WAYLON_CACHE", &cache)
+            .env_remove("WAYLON_TOOLS")
             .args(["--pretrained", "mobilenet-v1"])
             .output()
             .unwrap()
@@ -197,9 +198,20 @@ fn missing_local_inputs_are_reported_before_any_download() {
         assert!(error.contains("absent"), "{args:?}: {error}");
         assert!(!cache.exists(), "{args:?}");
     }
-    // With no missing inputs, the unavailable interpreter should explain
-    // how to configure Python for commands without a --python option.
+    // A cold cache requires explicit tools, even from a directory containing scripts.
+    let tools = dir.path().join("tools");
+    std::fs::create_dir_all(tools.join("converters")).unwrap();
+    std::fs::write(tools.join("converters/mobilenet.py"), []).unwrap();
     let output = run(&["info"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("WAYLON_TOOLS"));
+
+    let mut import = command(&["info", "--pretrained", "mobilenet-v1"]);
+    import.current_dir(dir.path()).env("WAYLON_CACHE", cache);
+    let output = import.env("WAYLON_TOOLS", "tools").output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("WAYLON_TOOLS"));
+    let output = import.env("WAYLON_TOOLS", tools).output().unwrap();
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("WAYLON_PYTHON"));
 }

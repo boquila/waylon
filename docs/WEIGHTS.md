@@ -1,6 +1,6 @@
 # Pretrained weights
 
-Install `uv`. Commands like `predict --pretrained` cache verified weights for offline use. Set `WAYLON_CACHE` to change the location. Check each model's license.
+[Set up the Python tools](README.md#python-tools) before converting weights. Commands like `predict --pretrained` cache verified weights for offline use. Set `WAYLON_CACHE` to change the location. Check each model's license.
 
 ## AudioSet
 

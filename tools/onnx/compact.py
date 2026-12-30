@@ -1,38 +1,24 @@
 """ONNX operators for compact audio backbones, center maps and CNN6."""
 
-import numpy as np
-
-
-def norm(g, x, path, epsilon=1e-5):
-    stats = [
-        g.param(path + "." + name)
-        for name in ("gamma", "beta", "running_mean", "running_var")
-    ]
-    return g.op("BatchNormalization", x, *stats, epsilon=epsilon)
-
 
 def block(g, x, path, groups=1, activate=True):
     x = g.op("Conv", x, g.param(path + ".conv.weight"), auto_pad="SAME_UPPER", group=groups)
-    x = norm(g, x, path + ".norm")
+    x = g.batch_norm(x, path + ".norm")
     return g.op("Relu", x) if activate else x
-
-
-def linear(g, x, path):
-    return g.op("Add", g.op("MatMul", x, g.param(path + ".weight")), g.param(path + ".bias"))
 
 
 def frame_logits(g, grid):
     """Flatten channel and pooled frequency, preserving batch and time."""
     width = g.shape("classifier.weight")[0]
-    sequence = g.op("Reshape", grid, g.const(np.array([0, width, -1], np.int64)))
-    return linear(g, g.op("Transpose", sequence, perm=[0, 2, 1]), "classifier")
+    sequence = g.op("Reshape", grid, g.i64([0, width, -1]))
+    return g.linear(g.op("Transpose", sequence, perm=[0, 2, 1]), "classifier")
 
 
 def halve(g, x):
     return g.op("AveragePool", x, kernel_shape=[2, 2], strides=[2, 2])
 
 
-def compact(g, x, spec, info):
+def compact(g, x, spec):
     arch = spec["architecture"]
     pyramid = []
     for index in range(3):
@@ -53,8 +39,7 @@ def compact(g, x, spec, info):
     rows = []
     for i in range(4):
         start, stop = i * bands // 4, ((i + 1) * bands + 3) // 4
-        args = [g.const(np.array([j], np.int64)) for j in (start, stop, 2)]
-        part = g.op("Slice", x, *args)
+        part = g.slice(x, start, stop, axis=2)
         rows.append(g.op("ReduceMean", part, axes=[2] if temporal else [2, 3], keepdims=1))
     pooled = g.op("Concat", *rows, axis=2)
     if temporal:
@@ -70,24 +55,27 @@ def compact(g, x, spec, info):
         grid = g.op("Shape", skip, start=2)
         sizes = g.op("Concat", prefix, grid, axis=0)
         y = g.op(
-            "Resize", y, "", "", sizes, mode="nearest",
-            coordinate_transformation_mode="asymmetric", nearest_mode="floor",
+            "Resize",
+            y,
+            "",
+            "",
+            sizes,
+            mode="nearest",
+            coordinate_transformation_mode="asymmetric",
+            nearest_mode="floor",
         )
         y = block(g, g.op("Concat", y, skip, axis=1), "detector." + name)
     y = block(g, y, "detector.refine")
-    heads = [
-        g.op("Conv", y, g.param(f"detector.{name}.weight"), g.param(f"detector.{name}.bias"))
-        for name in ("heat", "size")
-    ]
+    heads = [g.conv_bias(y, "detector." + name) for name in ("heat", "size")]
     return x, embedding, g.op("Concat", *heads, axis=1)
 
 
 def cnn6(g, x):
     x = g.op("Transpose", x, perm=[0, 2, 1, 3])
-    x = norm(g, x, "encoder.cnn6.mel_norm")
+    x = g.batch_norm(x, "encoder.cnn6.mel_norm")
     x = g.op("Transpose", x, perm=[0, 2, 1, 3])
     for i in range(4):
         x = halve(g, block(g, x, f"encoder.cnn6.blocks.{i}"))
     y = g.op("ReduceMean", x, axes=[2], keepdims=0)
     y = g.op("Add", *[g.op(op, y, axes=[2], keepdims=0) for op in ("ReduceMean", "ReduceMax")])
-    return x, g.op("Relu", linear(g, y, "encoder.cnn6.dense")), None
+    return x, g.op("Relu", g.linear(y, "encoder.cnn6.dense")), None

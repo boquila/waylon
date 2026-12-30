@@ -1,0 +1,220 @@
+# /// script
+# requires-python = ">=3.10,<3.15"
+# dependencies = ["torch==2.11.0", "numpy>=1.26,<3", "safetensors>=0.5,<1"]
+#
+# [tool.uv.sources]
+# torch = [{ index = "pytorch-cpu", marker = "sys_platform != 'darwin'" }]
+# [[tool.uv.index]]
+# name = "pytorch-cpu"
+# url = "https://download.pytorch.org/whl/cpu"
+# explicit = true
+# ///
+"""Convert an EfficientAT or frame-wise MobileNet V3 state dictionary."""
+
+import ast
+import io
+import pickle
+
+import numpy as np
+
+import weights
+
+SED = "https://github.com/theMoro/EfficientSED/releases/download/v0.0.1/"
+AT = "https://github.com/fschmid56/EfficientAT/releases/download/v0.0.1/"
+CHECKPOINTS = {
+    "fmn04": (
+        SED + "fmn04_strong.pt",
+        "f1b0b772a00c349f0f6ed5b570c91ab229aef53d9a0fe8bc66e6b9b9d3351f1b",
+    ),
+    "fmn10": (
+        SED + "fmn10_strong.pt",
+        "92a5c1dc5aa21620e262420c4cc657d2f699bdfa20a748de506c354a2fe2770a",
+    ),
+    "mn04": (
+        AT + "mn04_as_mAP_432.pt",
+        "899a8c6217063f6941793102a2780b3dd788ab11fce468d9cf5f0577c453321c",
+    ),
+    "mn10": (
+        AT + "mn10_as_mAP_471.pt",
+        "0bd7dc2443af498c289a2e739f02ebb515d6aa3fd3ab9db539c86123ae368a4e",
+    ),
+}
+STRONG_LABELS = (
+    (
+        "https://raw.githubusercontent.com/theMoro/EfficientSED/"
+        "e3449bfd1f4922b81d82410ed842653f462bfca8/data_util/audioset_classes.py"
+    ),
+    "771adb63768b349171a1668b4b0c2f932f6db1b21e10450c7e9136c0397e076f",
+)
+TAG_LABELS = (
+    (
+        "https://raw.githubusercontent.com/fschmid56/EfficientAT/"
+        "a425fdce92572e602a1d5634799bd9f1f2efa806/metadata/class_labels_indices.csv"
+    ),
+    "cdd1049833c4b86127c2773ac0d14a2754b6a6d0d1798002ed5c66e699708429",
+)
+
+
+def resolve_task(architecture, task):
+    if architecture not in CHECKPOINTS:
+        raise ValueError(f"unknown architecture {architecture}")
+    tasks = (
+        ("segment", "embeddings")
+        if architecture.startswith("fmn")
+        else ("tag", "classify", "embeddings")
+    )
+    if task is None:
+        return tasks[0]
+    if task not in tasks:
+        raise ValueError(f"{architecture} supports {', '.join(tasks)}")
+    return task
+
+
+def strong_labels(data):
+    """The release uses the train class order for inference. Read only the literal."""
+    for node in ast.parse(data).body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "as_strong_train_classes" for t in node.targets
+        ):
+            labels = weights.checked_labels(ast.literal_eval(node.value))
+            if len(labels) == 447:
+                return labels
+    raise ValueError("expected 447 ordered AudioSet Strong labels")
+
+
+def align(width):
+    rounded = max(8, int(width + 4) // 8 * 8)
+    return rounded + 8 if rounded < 0.9 * width else rounded
+
+
+def load(source):
+    import torch
+
+    state = torch.load(source, map_location="cpu", weights_only=True)
+    if not isinstance(state, dict) or not all(
+        isinstance(k, str) and isinstance(v, torch.Tensor) for k, v in state.items()
+    ):
+        raise ValueError("expected a MobileNet V3 state dictionary")
+    return {k: v.detach().numpy() for k, v in state.items()}
+
+
+def convert(state, architecture, labels, task=None):
+    """Validate all tensors, including unused heads and BN counters."""
+    task = resolve_task(architecture, task)
+    framewise = architecture.startswith("fmn")
+    supervised = task != "embeddings"
+    state = dict(state)
+    out = {}
+    scale = 0.4 if architecture.endswith("04") else 1.0
+
+    def width(base):
+        return align(scale * base)
+
+    def take(name, *shape):
+        return weights.checked_tensor(name, state.pop(name, None), shape)
+
+    def conv(src, dst, inputs, outputs, kernel=1):
+        out[dst + ".conv.weight"] = take(src + ".0.weight", outputs, inputs, kernel, kernel)
+        for key, name in weights.TORCH_NORM.items():
+            out[dst + ".bn." + name] = take(src + ".1." + key, outputs)
+        key = src + ".1.num_batches_tracked"
+        count = state.pop(key, None)
+        if (
+            not isinstance(count, np.ndarray)
+            or count.dtype != np.int64
+            or count.ndim
+            or count.item() < 0
+        ):
+            raise ValueError(f"invalid counter at {key}")
+
+    def linear(src, dst, inputs, outputs):
+        weight = take(src + ".weight", outputs, inputs)
+        bias = take(src + ".bias", outputs)
+        if dst is not None:
+            out[dst + ".weight"] = np.ascontiguousarray(weight.T)
+            out[dst + ".bias"] = bias
+
+    previous = width(16)
+    root = "net.model.features." if framewise else "features."
+    conv(root + "0", "encoder.fmn.stem", 1, previous, 3)
+    expansions = (16, 64, 72, 72, 120, 120, 240, 200, 184, 184, 480, 672, 672, 960, 960)
+    outputs = (16, 24, 24, 40, 40, 40, 80, 80, 80, 80, 112, 112, 160, 160, 160)
+    for i, (expansion, projection) in enumerate(zip(expansions, outputs, strict=True)):
+        src = root + f"{i + 1}.block."
+        dst = f"encoder.fmn.blocks.{i}."
+        hidden, output = width(expansion), width(projection)
+        j = 0
+        if previous != hidden:
+            conv(src + "0", dst + "expand", previous, hidden)
+            j += 1
+        kernel = 5 if 3 <= i <= 5 or i >= 12 else 3
+        conv(src + str(j), dst + "depthwise", 1, hidden, kernel)
+        j += 1
+        if 3 <= i <= 5 or i >= 10:
+            reduced = align(hidden // 4)
+            gate = src + f"{j}.conc_se_layers.0."
+            linear(gate + "fc1", dst + "se.reduce", hidden, reduced)
+            linear(gate + "fc2", dst + "se.excite", reduced, hidden)
+            j += 1
+        conv(src + str(j), dst + "project", hidden, output)
+        previous = output
+
+    channels = 6 * previous
+    conv(root + "16", "encoder.fmn.top", previous, channels)
+    if supervised or labels:
+        labels = weights.checked_labels(labels)
+        classes = len(labels)
+    else:
+        bias = state.get("net.strong_head.bias" if framewise else "classifier.5.bias")
+        if not isinstance(bias, np.ndarray) or bias.ndim != 1 or not bias.size:
+            raise ValueError("expected a classification head")
+        classes = bias.size
+    head = "classifier" if supervised else None
+    if framewise:
+        linear("net.strong_head", head, channels, classes)
+        linear("net.weak_head", None, channels, classes)
+    else:
+        # EfficientAT returns the pooled feature map before both MLP layers.
+        hidden = width(1280)
+        linear(
+            "classifier.2",
+            "classifier_hidden" if supervised else None,
+            channels,
+            hidden,
+        )
+        linear("classifier.5", head, hidden, classes)
+    if state:
+        raise ValueError(f"unexpected tensor {next(iter(state))}")
+    return out, {
+        "architecture": architecture,
+        "task": task,
+        "class_names": labels if supervised else [],
+    }
+
+
+def main():
+    parser = weights.ImportParser(
+        __doc__,
+        "local .pt state dictionary",
+        pretrained="download the verified checkpoint and labels",
+    )
+    parser.add_argument("--architecture", choices=CHECKPOINTS, required=True)
+    parser.add_argument(
+        "--task",
+        choices=("segment", "tag", "classify", "embeddings"),
+        help="default is segment for FMN and tag for MN",
+    )
+    args, labels = parser.parse_import(require_labels=True)
+    task = resolve_task(args.architecture, args.task)
+    source = args.source
+    if args.pretrained:
+        if args.architecture.startswith("fmn"):
+            labels = strong_labels(weights.fetch(*STRONG_LABELS, limit=100_000))
+        else:
+            labels = weights.parse_labels(weights.fetch(*TAG_LABELS, limit=100_000), ".csv")
+        source = io.BytesIO(weights.fetch(*CHECKPOINTS[args.architecture]))
+    weights.save_import(args.output, *convert(load(source), args.architecture, labels, task))
+
+
+if __name__ == "__main__":
+    weights.run(main, "MobileNet V3", EOFError, RuntimeError, pickle.UnpicklingError)

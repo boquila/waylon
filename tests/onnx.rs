@@ -6,6 +6,21 @@ use std::fs;
 use waylon::{Device, ModelId, ModelSpec, ModelTask, OnnxExportOptions, Result, export_onnx};
 
 #[test]
+fn missing_tools_leave_an_existing_export_untouched() -> Result<()> {
+    let (p, _) = Project::demo_model(ModelTask::Classify)?;
+    let output = p.path().join("model.onnx");
+    fs::write(&output, "original")?;
+    let result = p
+        .command(&["export", "--model", "model.bpk", "--force"])
+        .env_remove("WAYLON_TOOLS")
+        .output()?;
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("WAYLON_TOOLS"));
+    assert_eq!(fs::read_to_string(output)?, "original");
+    Ok(())
+}
+
+#[test]
 #[ignore = "runs the exporter with uv or WAYLON_PYTHON"]
 fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
     for (task, arch) in [
@@ -144,6 +159,7 @@ fn waveform_exports_for_all_tasks_and_odd_grids() -> Result<()> {
             ]))?;
             assert_eq!(fs::read(p.path().join("out/repeated.onnx"))?, original);
             let dir = p.path().join(result["intermediate"].as_str().unwrap());
+            assert!(!dir.join("convert.py").exists());
             for name in [
                 "weights.safetensors",
                 "export.json",
