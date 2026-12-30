@@ -20,7 +20,7 @@ pub struct PackArgs {
     /// Native SafeTensors state. No Python required.
     #[arg(long, conflicts_with = "import_options")]
     state: Option<PathBuf>,
-    /// Original upstream checkpoint. Conversion uses uv or --python.
+    /// Original checkpoint. Conversion needs WAYLON_TOOLS and uv or --python.
     #[arg(long)]
     source: Option<PathBuf>,
     /// Download verified weights. See 'waylon models --pretrained'.

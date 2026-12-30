@@ -34,7 +34,15 @@ cargo run --release --example train
 cargo run --release --example search
 ```
 
-Use `Model::pretrained(ModelId::MobileNetV1)?` or `Model::new("best.bpk")?`. Pass mono PCM with `model.inference((samples, 16_000))?`. For live input, use `waylon stream --help` or [feed microphone buffers](../examples/live.rs).
+Use `Model::new("best.bpk")?` or [set up Python tools](#python-tools) for the first call to `Model::pretrained(ModelId::MobileNetV1)?`. Pass mono PCM with `model.inference((samples, 16_000))?`. For live input, use `waylon stream --help` or [feed microphone buffers](../examples/live.rs).
+
+## Python tools
+
+The crate contains no Python and never downloads Waylon’s scripts. Training, inference with `.bpk` files and `pack-weights --state` run entirely in Rust.
+
+Uncached pretrained models, `pack-weights --source`, `pack-weights --pretrained` and ONNX export need scripts from a trusted [Waylon checkout](https://github.com/boquila/waylon) matching your version.
+
+Set `WAYLON_TOOLS` to the absolute path of that checkout’s `tools/` directory. In the checkout, `cargo run` and `cargo test` set it automatically. Install `uv` or set `WAYLON_PYTHON` to an interpreter with the script’s dependencies.
 
 ## GPU
 
@@ -51,7 +59,7 @@ waylon check-gpu --device cuda
 waylon export --model runs/detector/exports/best.bpk --dynamic-batch --profile compact
 ```
 
-Export verifies outputs with `uv` and ONNX Runtime. Try `--precision fp16` for smaller weights or `--profile embeddings` to drop the task head.
+Export uses the [Python tools](#python-tools) to verify outputs with ONNX Runtime. Try `--precision fp16` for smaller weights or `--profile embeddings` to drop the task head.
 
 Feed `waveform` mono float32 `[batch, samples]` at the model’s sample rate. Zero-pad the last window.
 

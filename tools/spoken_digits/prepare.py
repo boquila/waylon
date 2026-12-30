@@ -52,7 +52,22 @@ Source ZIP SHA-256: `{SHA256}`
 """
 
 
-def prepare(source, directory):
+def write_split(path, speakers, rng=None):
+    """Write all takes, or sample one per speaker and digit in a fixed order."""
+    files = []
+    with path.open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.writer(stream, lineterminator="\n")
+        writer.writerow(("path", "label", "group"))
+        for speaker, digit in itertools.product(speakers, range(10)):
+            takes = [rng.randrange(50)] if rng is not None else range(50)
+            for index in takes:
+                wav = f"recordings/{digit}_{speaker}_{index}.wav"
+                files.append(wav)
+                writer.writerow((wav, digit, speaker))
+    return files
+
+
+def prepare(source, directory, seeds):
     """Check the ZIP before reading only the expected WAV files."""
     data = source.read(32 * 1024 * 1024)
     if hashlib.sha256(data).hexdigest() != SHA256:
@@ -62,33 +77,18 @@ def prepare(source, directory):
     checksums = []
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
         for split, speakers in SPEAKERS.items():
-            path = directory / f"{split}.csv"
-            with path.open("w", encoding="utf-8", newline="") as stream:
-                writer = csv.writer(stream, lineterminator="\n")
-                writer.writerow(("path", "label", "group"))
-                for speaker, digit, index in itertools.product(speakers, range(10), range(50)):
-                    wav = f"recordings/{digit}_{speaker}_{index}.wav"
-                    audio = archive.read(f"free-spoken-digit-dataset-{COMMIT}/{wav}")
-                    (directory / wav).write_bytes(audio)
-                    checksums.append(f"{hashlib.sha256(audio).hexdigest()}  {wav}\n")
-                    writer.writerow((wav, digit, speaker))
+            for wav in write_split(directory / f"{split}.csv", speakers):
+                audio = archive.read(f"free-spoken-digit-dataset-{COMMIT}/{wav}")
+                (directory / wav).write_bytes(audio)
+                checksums.append(f"{hashlib.sha256(audio).hexdigest()}  {wav}\n")
 
+    for seed in seeds:
+        table = directory / f"few-{seed}.csv"
+        write_split(table, SPEAKERS["train"], random.Random(seed))
+        table.with_suffix(".yaml").write_bytes(MANIFEST.replace("train.csv", table.name).encode())
     (directory / "checksums.sha256").write_bytes("".join(checksums).encode())
     (directory / "data.yaml").write_bytes(MANIFEST.encode())
     (directory / "ATTRIBUTION.md").write_bytes(ATTRIBUTION.encode())
-
-
-def subset(directory, seed):
-    """Keep one randomly chosen example per training speaker and digit."""
-    rng = random.Random(seed)
-    table = directory / f"few-{seed}.csv"
-    with table.open("w", encoding="utf-8", newline="") as stream:
-        writer = csv.writer(stream, lineterminator="\n")
-        writer.writerow(("path", "label", "group"))
-        for speaker, digit in itertools.product(SPEAKERS["train"], range(10)):
-            index = rng.randrange(50)
-            writer.writerow((f"recordings/{digit}_{speaker}_{index}.wav", digit, speaker))
-    table.with_suffix(".yaml").write_bytes(MANIFEST.replace("train.csv", table.name).encode())
 
 
 def main():
@@ -96,7 +96,11 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True, help="New dataset directory")
     parser.add_argument("--archive", type=Path, help="Use a local copy of the pinned ZIP offline")
     parser.add_argument(
-        "--few-shot", type=int, nargs="+", metavar="SEED", default=[],
+        "--few-shot",
+        type=int,
+        nargs="+",
+        metavar="SEED",
+        default=[],
         help="Also make few-SEED.yaml with one example per training speaker and digit",
     )
     args = parser.parse_args()
@@ -109,14 +113,11 @@ def main():
         with tempfile.TemporaryDirectory(dir=output.parent) as temp:
             stage = Path(temp) / "dataset"
             stage.mkdir()
-            if args.archive:
-                source = args.archive.open("rb")
-            else:
-                source = urllib.request.urlopen(URL, timeout=60)
+            source = (
+                args.archive.open("rb") if args.archive else urllib.request.urlopen(URL, timeout=60)
+            )
             with source:
-                prepare(source, stage)
-            for seed in args.few_shot:
-                subset(stage, seed)
+                prepare(source, stage, args.few_shot)
             stage.rename(output)
     except (OSError, ValueError, zipfile.BadZipFile) as exc:
         parser.error(str(exc))
