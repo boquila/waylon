@@ -2,10 +2,9 @@
 
 use crate::{
     AudioInfo, ModelTask, PredictOptions, Prediction, Predictor, Result, WindowOptions,
-    WindowScores,
     dataset::{Dataset, Recording, recording_id},
     metrics::{Metrics, ValidationMetrics},
-    predictor::{RecordingScores, ScoreVisitor, Segments},
+    predictor::{RecordingScores, ScoreVisitor},
 };
 use anyhow::{Context, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -78,6 +77,9 @@ pub struct ValidationOptions {
     pub rolling_floor: bool,
     /// Keep detections from the window nearest their time center before suppression.
     pub trim_overlap: bool,
+    /// Score segmentation events without computing frame average precision.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub events_only: bool,
     pub split: Split,
 }
 
@@ -95,6 +97,7 @@ impl Default for ValidationOptions {
             max_detections: windows.max_detections,
             rolling_floor: windows.rolling_floor,
             trim_overlap: windows.trim_overlap,
+            events_only: false,
             split: Split::Val,
         }
     }
@@ -121,6 +124,10 @@ impl ValidationOptions {
 
     pub(crate) fn check(&self, task: ModelTask) -> Result<()> {
         ensure!(self.batch > 0, "validation batch size must be positive");
+        ensure!(
+            !self.events_only || task == ModelTask::Segment,
+            "--events-only requires segmentation"
+        );
         self.thresholds().validate()?;
         crate::predictor::validate_median(task, self.median_frames)?;
         crate::predictor::validate_hysteresis(task, self.hysteresis)?;
@@ -185,7 +192,11 @@ pub(crate) fn validate_by(
     let mut metrics = Metrics::new(task, names.to_vec(), options.confidence)?;
     if options.split == Split::Test {
         metrics.skip_segment_sweep();
-    } else if options.hysteresis != 1. {
+    }
+    if options.events_only {
+        metrics.skip_frame_ap();
+    }
+    if options.hysteresis != 1. {
         metrics = metrics.with_hysteresis(options.hysteresis)?;
     }
     let windows = WindowOptions {
@@ -225,27 +236,27 @@ pub(crate) fn validate_by(
         }
         ModelTask::Segment => {
             for group in groups {
-                let mut tracks = Vec::new();
-                tracks.resize_with(group.len(), || {
-                    (
-                        Segments::new(options.confidence, options.hysteresis),
-                        Vec::new(),
-                    )
-                });
-                let info = scores(group, windows, &mut |id, start_time, end_time, scores| {
-                    let (track, frames) = &mut tracks[id];
-                    let scores: Vec<_> = model_ids.iter().map(|&i| scores[i]).collect();
-                    track.push(names, None, start_time, end_time, &scores);
-                    frames.push(WindowScores {
-                        start_time,
-                        end_time,
-                        scores,
-                    });
-                    Ok(())
+                // Score visitors deliver each recording in order, even when
+                // two recordings share one forward pass. Keep one sweep live.
+                let mut current = 0;
+                let mut track = metrics.segment_recording(&group[0].intervals)?;
+                let mut row = vec![0.; model_ids.len()];
+                let info = scores(group, windows, &mut |id, start, end, scores| {
+                    if id != current {
+                        ensure!(id == current + 1, "missing or unordered recording");
+                        let next = metrics.segment_recording(&group[id].intervals)?;
+                        std::mem::replace(&mut track, next).finish(&mut metrics)?;
+                        current = id;
+                    }
+                    for (dst, &i) in row.iter_mut().zip(&model_ids) {
+                        *dst = scores[i];
+                    }
+                    track.push(&mut metrics, start, end, &row)
                 })?;
-                for ((recording, (track, frames)), info) in group.iter().zip(tracks).zip(info) {
+                ensure!(current + 1 == group.len(), "missing recording");
+                track.finish(&mut metrics)?;
+                for (recording, info) in group.iter().zip(info) {
                     recording.validate_info(info, predictor.audio_config())?;
-                    metrics.update_segments(&recording.intervals, &track.finish(), &frames)?;
                 }
             }
         }

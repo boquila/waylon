@@ -139,7 +139,17 @@ fn overlapping_segments_resume_and_cache_with_source_time_labels() -> Result<()>
         assert_eq!(saved, p.run(&[&model[..], options].concat()));
         saved
     };
-    assert_ne!(validate(&[]), validate(&["--stride", "0.16"]));
+    let full = validate(&[]);
+    assert_ne!(full, validate(&["--stride", "0.16"]));
+    let mut expected: serde_json::Value = serde_json::from_str(&full)?;
+    assert!(expected.as_object_mut().unwrap().remove("map").is_some());
+    for class in expected["classes"].as_array_mut().unwrap() {
+        class.as_object_mut().unwrap().remove("ap");
+    }
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&validate(&["--events-only"]))?,
+        expected
+    );
     for (name, budget) in [("cached", "8"), ("online", "0")] {
         let output = p.invoke(&[
             "train",

@@ -13,7 +13,6 @@ mod fold;
 mod mixed;
 pub mod mobilenet;
 pub mod net2d;
-#[cfg(any(feature = "training", test))]
 mod select;
 #[cfg(feature = "training")]
 mod tuning;
@@ -280,6 +279,39 @@ pub enum Output {
 
 type Encoded = (Tensor<4>, Tensor<2>);
 
+// A borrowed view keeps Burn's parameter paths independent of dispatch.
+// Dense detectors own their feature pyramids and bypass these readouts.
+#[derive(Clone, Copy)]
+enum Head<'a> {
+    Pooled,
+    Frames,
+    Prototypes(&'a PrototypeHead),
+    Attention(&'a MultiHead),
+}
+
+impl Head<'_> {
+    /// Smallest representation needed by this head, also used for frozen training.
+    fn features(self, net: &AudioNet, input: Tensor<4>) -> Tensor<4> {
+        match self {
+            Self::Frames => net.frame_features(net.encoder.spatial(input)),
+            Self::Prototypes(_) | Self::Attention(_) => net.encoder.spatial(input),
+            Self::Pooled => net.encoder.forward(input).unsqueeze_dims(&[2, 3]),
+        }
+    }
+
+    fn forward(self, net: &AudioNet, features: Tensor<4>, pooled: Option<Tensor<2>>) -> Output {
+        match self {
+            Self::Frames => net.frame_logits(features),
+            Self::Prototypes(head) => Output::Logits(head.forward(features)),
+            Self::Attention(head) => {
+                let embedding = pooled.unwrap_or_else(|| net.encoder.pool(features.clone()));
+                Output::Logits(head.forward(features, embedding))
+            }
+            Self::Pooled => net.forward_embedding(pooled.unwrap_or_else(|| features.flatten(1, 3))),
+        }
+    }
+}
+
 impl AudioNet {
     #[cfg(feature = "training")]
     pub(crate) fn enable_byol(&mut self, dim: usize, device: &Device) {
@@ -399,38 +431,46 @@ impl AudioNet {
     fn run(&self, input: Tensor<4>, capture: bool) -> (Option<Encoded>, Output) {
         // Dense heads use only the grid. Pool it only when features were requested.
         let spatial = |x: &Tensor<4>| capture.then(|| (x.clone(), self.encoder.pool(x.clone())));
-        let frames = |grid| self.frame_logits(self.frame_features(grid));
-        match (&self.encoder, &self.detector, &self.prototypes) {
-            (Encoder::net2d(model), _, _) => {
+        match (&self.encoder, &self.detector) {
+            (Encoder::net2d(model), _) => {
                 let grid = model.spatial(input);
                 (spatial(&grid), Output::Dense(model.head(grid)))
             }
-            (Encoder::yolo11(model), _, _) => {
+            (Encoder::yolo11(model), _) => {
                 let (raw, grid) = model.forward(input);
                 (spatial(&grid), Output::Dense(raw))
             }
-            (Encoder::compact(model), Some(head), _) => {
+            (Encoder::compact(model), Some(head)) => {
                 let pyramid = model.pyramid(input);
                 (spatial(&pyramid[2]), Output::Dense(head.forward(pyramid)))
             }
-            (_, _, Some(head)) => {
-                let grid = self.encoder.spatial(input);
-                (spatial(&grid), Output::Logits(head.forward(grid)))
-            }
-            _ if !capture && self.temporal => (None, frames(self.encoder.spatial(input))),
-            _ if !capture && self.multihead.is_none() => {
-                (None, self.forward_embedding(self.encoder.forward(input)))
-            }
             _ => {
-                let (grid, embedding) = self.encoder.encode(input);
-                let features = capture.then(|| (grid.clone(), embedding.clone()));
-                let output = match &self.multihead {
-                    Some(head) => Output::Logits(head.forward(grid, embedding)),
-                    None if self.temporal => frames(grid),
-                    None => self.forward_embedding(embedding),
-                };
-                (features, output)
+                let head = self.head();
+                if capture {
+                    let (grid, embedding) = self.encoder.encode(input);
+                    let features = if matches!(head, Head::Frames) {
+                        self.frame_features(grid.clone())
+                    } else {
+                        grid.clone()
+                    };
+                    let output = head.forward(self, features, Some(embedding.clone()));
+                    (Some((grid, embedding)), output)
+                } else if matches!(head, Head::Pooled) {
+                    (None, self.forward_embedding(self.encoder.forward(input)))
+                } else {
+                    (None, head.forward(self, head.features(self, input), None))
+                }
             }
+        }
+    }
+
+    fn head(&self) -> Head<'_> {
+        match (self.temporal, &self.prototypes, &self.multihead) {
+            (true, None, None) => Head::Frames,
+            (false, Some(head), None) => Head::Prototypes(head),
+            (false, None, Some(head)) => Head::Attention(head),
+            (false, None, None) => Head::Pooled,
+            _ => unreachable!("conflicting model heads"),
         }
     }
 
@@ -468,28 +508,12 @@ impl AudioNet {
     /// Retain the smallest frozen representation the trainable head needs.
     #[cfg(feature = "training")]
     pub(crate) fn frozen_features(&self, input: Tensor<4>) -> Tensor<4> {
-        if self.temporal {
-            self.frame_features(self.encoder.spatial(input))
-        } else if self.multihead.is_some() || self.prototypes.is_some() {
-            self.encoder.spatial(input)
-        } else {
-            self.encoder.forward(input).unsqueeze_dims(&[2, 3])
-        }
+        self.head().features(self, input)
     }
 
     #[cfg(feature = "training")]
     pub(crate) fn forward_frozen(&self, features: Tensor<4>) -> Output {
-        if self.temporal {
-            return self.frame_logits(features);
-        }
-        if let Some(head) = &self.prototypes {
-            return Output::Logits(head.forward(features));
-        }
-        if let Some(head) = &self.multihead {
-            let pooled = self.encoder.pool(features.clone());
-            return Output::Logits(head.forward(features, pooled));
-        }
-        self.forward_embedding(features.flatten(1, 3))
+        self.head().forward(self, features, None)
     }
 
     /// Apply the projection used by self-supervised training.
@@ -532,6 +556,29 @@ mod tests {
             let mut store = BurnpackStore::from_bytes(None).with_full_path(&path);
             model()?.save_into(&mut store)?;
             assert_eq!(model()?.load_from(&mut store)?.applied, [path], "{id}");
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "training")]
+    #[test]
+    fn captured_and_cached_features_reproduce_normal_outputs() -> Result<()> {
+        use burn::tensor::Distribution;
+        let device = Device::flex();
+        for task in [ModelTask::Tag, ModelTask::Segment, ModelTask::Embeddings] {
+            let classes = if task == ModelTask::Embeddings { 0 } else { 3 };
+            let net = AudioNet::new(ModelId::TinyCnn, task, classes, [33, 37], 0, &device)?;
+            let input = Tensor::random([2, 1, 33, 37], Distribution::Default, &device);
+            let values = |output| crate::predictor::activated_data(output);
+            let expected = values(net.forward(input.clone()))?;
+            assert_eq!(
+                values(net.forward_with_features(input.clone()).0)?,
+                expected
+            );
+            assert_eq!(
+                values(net.forward_frozen(net.frozen_features(input)))?,
+                expected
+            );
         }
         Ok(())
     }

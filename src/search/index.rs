@@ -242,11 +242,29 @@ impl SearchIndex<'_> {
         query: impl Into<SearchQuery<'a>>,
         options: SearchOptions,
     ) -> Result<Vec<SearchMatch>> {
+        Ok(self
+            .search_many([query], options)?
+            .pop()
+            .expect("one query"))
+    }
+
+    /// Rank independent queries in input order with one sequential index scan.
+    /// Each query may combine positive and negative examples and set its own
+    /// per-recording limit. Memory scales with the query directions and top hits.
+    pub fn search_many<'a>(
+        &mut self,
+        queries: impl IntoIterator<Item = impl Into<SearchQuery<'a>>>,
+        options: SearchOptions,
+    ) -> Result<Vec<Vec<SearchMatch>>> {
         ensure!(
             options.stride.is_none(),
             "set the source stride when building the index"
         );
-        let mut ranking = self.model.search_query(query, options)?;
+        let mut rankings = queries
+            .into_iter()
+            .map(|query| self.model.search_query(query, options))
+            .collect::<Result<Vec<_>>>()?;
+        ensure!(!rankings.is_empty(), "provide at least one query");
         self.file.seek(SeekFrom::Start(HEADER))?;
         let mut source = PathBuf::new();
         let dim = self.model.model_id().embedding_dim();
@@ -281,12 +299,15 @@ impl SearchIndex<'_> {
                 *dst = f32::from_le_bytes(*src);
                 ensure!(dst.is_finite(), "non-finite index embedding");
             }
-            ranking.push(&source, &window, None)?;
+            let norm = super::row_norm(&window.embedding);
+            for ranking in &mut rankings {
+                ranking.score(&source, &window, norm, None);
+            }
         }
         ensure!(
             self.file.stream_position()? == self.end,
             "invalid search index length"
         );
-        Ok(ranking.hits)
+        Ok(rankings.into_iter().map(|r| r.hits).collect())
     }
 }

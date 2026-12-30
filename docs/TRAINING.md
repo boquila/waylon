@@ -15,9 +15,13 @@ For rare classes try `--balance 0.5`. For sparse tags or segments try `--asymmet
 
 Use `--select best-f1` to pick the epoch by validation F1. Reuse its cutoff and event settings with `predict --best-f1` or `val --split test --best-f1`.
 
+Segmentation validation sorts frame scores in 32 MiB chunks and uses temporary disk for larger splits. Use `val --events-only` to skip frame AP.
+
 For scratch training, try `--window-size 2 --n-bins 96 --compression pcen`. Pretrained models keep their audio settings.
 
 `best.bpk` includes labels, audio settings and weights. To repeat a run from scratch, use `waylon train --config runs/demo/args.yaml`.
+
+For long recordings, single-crop classification and tagging cache up to 1 GiB of decoded audio on temporary disk after RAM fills. Set `--crop-cache-mb 0` to disable it.
 
 ## Augmentation
 

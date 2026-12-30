@@ -23,6 +23,8 @@ waylon search --model best.bpk --query clip.wav --index audio.wli
 
 Try `--query a.wav b.wav --negative wind.wav --per-recording 1`. For a single search, replace `--index audio.wli` with `--source recordings`.
 
+For independent searches in one index scan, replace `--query clip.wav` with `--queries queries.json`. Use a JSON array like `[{"positive":["a.wav"]},{"positive":["b.wav"],"negative":["wind.wav"]}]`.
+
 ## Rust
 
 Run `cargo add waylon` in your project. In this checkout, [training](../examples/train.rs) and [search](../examples/search.rs) share `runs/waylon-example/`.

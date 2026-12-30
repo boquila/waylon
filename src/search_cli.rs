@@ -96,8 +96,12 @@ pub struct SearchArgs {
     #[command(flatten)]
     embed: EmbeddingArgs,
     /// One or more clips to match. Each clip has equal weight.
-    #[arg(long, required = true, num_args = 1..)]
+    #[arg(long, required_unless_present = "queries", num_args = 1..)]
     query: Vec<PathBuf>,
+    /// JSON array of independent queries for --index. Each has a "positive"
+    /// path array and optional "negative" array. Returns one JSON array per query in order.
+    #[arg(long, requires = "index", conflicts_with_all = ["query", "negative"])]
+    queries: Option<PathBuf>,
     /// Example sounds to avoid. Subtract their mean direction from the query.
     #[arg(long, num_args = 1..)]
     negative: Vec<PathBuf>,
@@ -118,9 +122,17 @@ pub struct SearchArgs {
     json: bool,
 }
 
-impl SearchArgs {
-    pub fn run(self, auto_threads: bool) -> Result<()> {
-        for path in self.query.iter().chain(&self.negative) {
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Examples {
+    positive: Vec<PathBuf>,
+    #[serde(default)]
+    negative: Vec<PathBuf>,
+}
+
+impl Examples {
+    fn query(self, cap: Option<NonZeroUsize>) -> Result<SearchQuery<'static>> {
+        for path in self.positive.iter().chain(&self.negative) {
             crate::require_input(path, "query recording")?;
             anyhow::ensure!(
                 path.is_file(),
@@ -128,19 +140,47 @@ impl SearchArgs {
                 path.display()
             );
         }
-        let mut clips = self.query.into_iter();
-        let first = clips.next().expect("required query");
+        let mut clips = self.positive.into_iter();
+        let first = clips
+            .next()
+            .ok_or_else(|| anyhow::anyhow!("expected a positive query clip"))?;
         let mut query = clips.fold(SearchQuery::new(first), SearchQuery::positive);
         query = self.negative.into_iter().fold(query, SearchQuery::negative);
-        if let Some(cap) = self.per_recording {
+        if let Some(cap) = cap {
             query = query.per_recording(cap.get());
         }
+        Ok(query)
+    }
+}
+
+impl SearchArgs {
+    pub fn run(self, auto_threads: bool) -> Result<()> {
+        let many = self.queries.is_some();
+        let examples = if let Some(path) = self.queries {
+            crate::require_input(&path, "query list")?;
+            serde_json::from_reader::<_, Vec<Examples>>(std::fs::File::open(path)?)?
+        } else {
+            vec![Examples {
+                positive: self.query,
+                negative: self.negative,
+            }]
+        };
+        let mut queries = examples
+            .into_iter()
+            .map(|e| e.query(self.per_recording))
+            .collect::<Result<Vec<_>>>()?;
+        anyhow::ensure!(!queries.is_empty(), "provide at least one query");
         if let Some(path) = &self.index {
             crate::require_input(path, "search index")?;
         }
         let skip = self.embed.skip_errors;
         let (model, mut options) = self.embed.load(&self.source, !self.json, auto_threads)?;
         options.top_k = self.top_k.get();
+        if many {
+            let mut index = model.open_index(self.index.expect("queries requires index"))?;
+            return crate::print_json_line(&index.search_many(queries, options)?).map(drop);
+        }
+        let query = queries.pop().expect("one query");
         let matches = match self.index {
             Some(path) => model.open_index(path)?.search(query, options)?,
             None => {

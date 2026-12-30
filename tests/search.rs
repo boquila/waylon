@@ -420,6 +420,19 @@ fn repeated_index_search_matches_direct_windows_when_recordings_are_offline() ->
         ..options
     };
     assert_eq!(index.search(&query, options)?, expected);
+    let other = Audio::new(tone(0.35), RATE)?;
+    let contrast = || SearchQuery::new(&other).negative(&query).per_recording(1);
+    let distinct = index.search(contrast(), options)?;
+    assert_eq!(distinct.len(), 1);
+    assert_eq!(
+        index.search_many([contrast(), SearchQuery::new(&query)], options)?,
+        [distinct, expected.clone()]
+    );
+    assert!(
+        index
+            .search_many(Vec::<SearchQuery>::new(), options)
+            .is_err()
+    );
     let encoder = Predictor::for_embeddings_on_device(root.join("model.bpk"), Device::flex())?;
     assert_eq!(encoder.task(), ModelTask::Embeddings);
     assert!(encoder.class_names().is_empty());
@@ -508,6 +521,28 @@ fn cli_index_paths_survive_directory_changes_and_reject_source_overrides() -> Re
     );
     let direct: Vec<SearchMatch> = serde_json::from_slice(&direct.stdout)?;
     let hits: Vec<SearchMatch> = serde_json::from_slice(&indexed.stdout)?;
+    fs::write(
+        root.join("list.json"),
+        r#"[{"positive":["query.wav"]},{"positive":["query.wav"]}]"#,
+    )?;
+    let multiple = run(
+        "search",
+        &["--queries", "list.json", "--index", "audio.wli"],
+    )?;
+    assert!(
+        multiple.status.success(),
+        "{}",
+        String::from_utf8_lossy(&multiple.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Vec<Vec<SearchMatch>>>(&multiple.stdout)?,
+        [hits.clone(), hits.clone()]
+    );
+    assert!(
+        !run("search", &["--queries", "list.json", "--source", "audio"])?
+            .status
+            .success()
+    );
     assert_eq!(direct.len(), 2);
     assert_eq!(direct[0].source, Path::new("audio").join("a.wav"));
     assert_eq!(direct[1].source, Path::new("audio").join("b.wav"));

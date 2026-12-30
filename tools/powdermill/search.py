@@ -63,17 +63,29 @@ def main():
         run("index", "--output", index, "--source", root / "val.csv")
         search = ["--index", index, "--top-k", "20", "--per-recording", "1"]
         print("P@20     1 query   4 queries   4 queries + 4 background", flush=True)
-        rows = []
-        for seed in (42, 7, 123):
+        seeds = (42, 7, 123)
+        queries = []
+        for seed in seeds:
             rng = random.Random(seed)
-            totals = [0, 0, 0]
-            for label, pool in pools.items():
+            for pool in pools.values():
                 positive = rng.sample(pool, 4)
                 negative = rng.sample(empty, 4)
-                queries = (positive[:1], positive, [*positive, "--negative", *negative])
-                for i, query in enumerate(queries):
-                    hits = run("search", *search, "--query", *query)
-                    paths = {Path(hit["source"]) for hit in hits}
+                queries.extend(
+                    [
+                        {"positive": positive[:1]},
+                        {"positive": positive},
+                        {"positive": positive, "negative": negative},
+                    ]
+                )
+        manifest = Path(tmp) / "queries.json"
+        manifest.write_text(json.dumps(queries, default=str), encoding="utf-8")
+        results = iter(run("search", *search, "--queries", manifest))
+        rows = []
+        for seed in seeds:
+            totals = [0, 0, 0]
+            for label in pools:
+                for i in range(3):
+                    paths = {Path(hit["source"]) for hit in next(results)}
                     if len(paths) != 20:
                         raise ValueError("Expected 20 distinct validation clips")
                     totals[i] += sum(label in val[path] for path in paths)

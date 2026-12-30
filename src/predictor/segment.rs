@@ -2,7 +2,8 @@
 //! Window spans already include the midpoint cuts and the real recording end.
 
 use super::{
-    BatchPredictions, Predictor, ReadMode, Span, data_values, finish_batch, median::Median,
+    BatchPredictions, Predictor, Projection, ReadMode, Report, Span, data_values, finish_batch,
+    median::Median,
 };
 use crate::{Audio, AudioInfo, AudioSource, ModelTask, Prediction, Result, Segment, WindowOptions};
 use anyhow::{Context, ensure};
@@ -52,18 +53,18 @@ impl Segments {
     pub fn push(
         &mut self,
         names: &[String],
-        selected: Option<&[bool]>,
+        ids: Option<&[usize]>,
         start: f32,
         end: f32,
         scores: &[f32],
     ) {
-        self.active.resize(names.len(), None);
+        self.active.resize(scores.len(), None);
         if self.end != start {
             self.active.fill(None);
         }
         self.end = end;
         for (id, (&confidence, current)) in scores.iter().zip(&mut self.active).enumerate() {
-            if confidence < self.low || selected.is_some_and(|mask| !mask[id]) {
+            if confidence < self.low {
                 *current = None;
                 continue;
             }
@@ -73,6 +74,7 @@ impl Segments {
                 self.events[i].confidence = self.events[i].confidence.max(confidence);
             } else if confidence >= self.high {
                 run.event = Some(self.events.len());
+                let id = ids.map_or(id, |ids| ids[id]);
                 self.events.push(Segment {
                     class_id: id,
                     class_name: names[id].clone(),
@@ -113,6 +115,7 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
     pub(super) fn new(
         predictor: &'a Predictor,
         options: WindowOptions,
+        classes: usize,
         visit: &'a mut ScoreVisitor<'b>,
     ) -> Result<Self> {
         if predictor.task() == ModelTask::Segment {
@@ -132,10 +135,10 @@ impl<'a, 'b> ScoreStream<'a, 'b> {
             predictor,
             window_samples: cfg.window_samples() as f64,
             sample_rate: f64::from(cfg.sample_rate),
-            classes: predictor.class_names().len(),
+            classes,
             visit,
             median: (options.median_frames > 1)
-                .then(|| Median::new(options.median_frames, predictor.class_names().len())),
+                .then(|| Median::new(options.median_frames, classes)),
         })
     }
 
@@ -243,17 +246,16 @@ impl Predictor {
         let mut tracks = Vec::new();
         let high = options.confidence.unwrap_or(self.options.confidence);
         tracks.resize_with(sources.len(), || Segments::new(high, options.hysteresis));
-        let info =
-            self.visit_score_sources(sources, options, read_mode, |id, start, end, scores| {
-                tracks[id].push(
-                    self.class_names(),
-                    self.report_classes.as_deref(),
-                    start,
-                    end,
-                    scores,
-                );
+        let info = self.visit_score_sources(
+            &self.report,
+            sources,
+            options,
+            read_mode,
+            |id, start, end, scores| {
+                tracks[id].push(self.class_names(), self.report.ids(), start, end, scores);
                 Ok(())
-            })?;
+            },
+        )?;
         finish_batch(info, tracks, |track, _| {
             Ok(Prediction::Segments(track.finish()))
         })
@@ -265,21 +267,40 @@ impl Predictor {
         options: WindowOptions,
         visit: &mut ScoreVisitor<'_>,
     ) -> Result<Vec<AudioInfo>> {
-        self.visit_score_sources(sources, options, ReadMode::Strict, visit)?
+        self.visit_score_sources(&Report::All, sources, options, ReadMode::Strict, visit)?
             .into_iter()
             .collect()
     }
 
     pub(super) fn visit_score_sources<'a, 'p>(
         &'p self,
+        report: &Report,
         sources: impl ExactSizeIterator<Item = AudioSource<'a>>,
         options: WindowOptions,
         read_mode: ReadMode<'_, 'p>,
         mut visit: impl FnMut(usize, f32, f32, &[f32]) -> Result<()>,
     ) -> Result<Vec<Result<AudioInfo>>> {
-        let mut stream = ScoreStream::new(self, options, &mut visit)?;
+        let classes = report
+            .ids()
+            .map_or(self.class_names().len(), <[usize]>::len);
+        let mut stream = ScoreStream::new(self, options, classes, &mut visit)?;
         let info = self.visit_sources(sources, options, read_mode, |batch, tensor| {
-            stream.batch(batch, self.forward_data(tensor, self.task())?)
+            let output = match report {
+                Report::Columns {
+                    model: Projection::Eager(net),
+                    ..
+                } => {
+                    let x = burn::tensor::Tensor::from_data(tensor, &self.device);
+                    super::activated_data(super::forward_activated(net, x, self.task()))?
+                }
+                #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+                Report::Columns {
+                    model: Projection::Graph(graph),
+                    ..
+                } => graph.forward(tensor, self.task())?,
+                _ => self.forward_data(tensor, self.task())?,
+            };
+            stream.batch(batch, output)
         })?;
         stream.finish()?;
         Ok(info)
@@ -307,7 +328,7 @@ mod tests {
             events.push(&names, None, i as f32, (i + 1) as f32, row);
         }
         // The gap ends the active event and discards the next pending onset.
-        events.push(&names, Some(&[false, true, true]), 6., 7., &[1., 0.8, 0.8]);
+        events.push(&names, Some(&[1, 2]), 6., 7., &[0.8, 0.8]);
         let actual = events
             .finish()
             .into_iter()

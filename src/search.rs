@@ -147,17 +147,8 @@ impl SearchSink for Ranking {
         window: &WindowEmbedding,
         pending: Option<&mut Self::Pending>,
     ) -> Result<()> {
-        let hits = pending.unwrap_or(&mut self.hits);
-        if let Some(similarity) = cosine(&self.direction, &window.embedding) {
-            insert(hits, self.limit, self.per_recording, similarity, || {
-                SearchMatch {
-                    source: source.to_owned(),
-                    start_time: window.start_time,
-                    end_time: window.end_time,
-                    similarity,
-                }
-            });
-        }
+        let norm = row_norm(&window.embedding);
+        self.score(source, window, norm, pending);
         Ok(())
     }
 
@@ -387,14 +378,48 @@ fn length(x: &[f64]) -> f64 {
     x.iter().map(|x| x * x).sum::<f64>().sqrt()
 }
 
-fn cosine(direction: &[f64], row: &[f32]) -> Option<f64> {
-    let (mut dot, mut energy) = (0., 0.);
-    for (&q, &x) in direction.iter().zip(row) {
-        let x = f64::from(x);
-        dot += q * x;
-        energy += x * x;
+fn row_norm(row: &[f32]) -> f64 {
+    row.iter()
+        .map(|&x| f64::from(x).powi(2))
+        .sum::<f64>()
+        .sqrt()
+}
+
+fn cosine(direction: &[f64], row: &[f32], norm: f64) -> Option<f64> {
+    (norm > 0.).then(|| {
+        let dot = direction
+            .iter()
+            .zip(row)
+            .map(|(&q, &x)| q * f64::from(x))
+            .sum::<f64>();
+        (dot / norm).clamp(-1., 1.)
+    })
+}
+
+impl Ranking {
+    fn score(
+        &mut self,
+        source: &Path,
+        window: &WindowEmbedding,
+        norm: f64,
+        pending: Option<&mut Vec<SearchMatch>>,
+    ) {
+        let Some(similarity) = cosine(&self.direction, &window.embedding, norm) else {
+            return;
+        };
+        insert(
+            pending.unwrap_or(&mut self.hits),
+            self.limit,
+            self.per_recording,
+            similarity,
+            || SearchMatch {
+                source: source.to_owned(),
+                start_time: window.start_time,
+                end_time: window.end_time,
+                similarity,
+            },
+        );
     }
-    (energy > 0.).then(|| (dot / energy.sqrt()).clamp(-1., 1.))
 }
 
 /// List one recording, a folder's audio files in recursive path order, or the
@@ -436,6 +461,7 @@ mod tests {
 
     #[test]
     fn cosine_skips_zero_vectors_and_handles_extreme_scales() {
+        let cosine = |q: &[f64], row: &[f32]| super::cosine(q, row, row_norm(row));
         assert_eq!(cosine(&[1., 0.], &[0., 0.]), None);
         assert_eq!(cosine(&[1., 0.], &[f32::MAX, 0.]), Some(1.));
         assert_eq!(cosine(&[1., 0.], &[-f32::MIN_POSITIVE, 0.]), Some(-1.));

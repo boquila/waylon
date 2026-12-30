@@ -24,7 +24,9 @@ mod median;
 mod segment;
 pub(crate) use aggregate::RecordingScores;
 pub(crate) use median::validate_median;
-pub(crate) use segment::{ScoreVisitor, Segments, validate_hysteresis};
+#[cfg(test)]
+pub(crate) use segment::Segments;
+pub(crate) use segment::{ScoreVisitor, validate_hysteresis};
 
 #[cfg(feature = "training")]
 mod validation_cache;
@@ -160,9 +162,41 @@ pub struct Predictor {
     pub(crate) frontend: Frontend,
     pub(crate) device: Device,
     options: PredictOptions,
-    report_classes: Option<Vec<bool>>,
+    report: Report,
     #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
     graph: Option<std::sync::Arc<crate::gpu::graph::Session>>,
+}
+
+// Only independent sigmoid columns can be removed before the forward pass.
+// Raw score visitors, embeddings and validation always use the full network.
+#[derive(Clone)]
+enum Report {
+    All,
+    Mask(Vec<bool>),
+    Columns { ids: Vec<usize>, model: Projection },
+}
+
+#[derive(Clone)]
+enum Projection {
+    Eager(Box<AudioNet>),
+    #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+    Graph(std::sync::Arc<crate::gpu::graph::Session>),
+}
+
+impl Report {
+    fn mask(&self) -> Option<&[bool]> {
+        match self {
+            Self::Mask(mask) => Some(mask),
+            _ => None,
+        }
+    }
+
+    fn ids(&self) -> Option<&[usize]> {
+        match self {
+            Self::Columns { ids, .. } => Some(ids),
+            _ => None,
+        }
+    }
 }
 
 /// Live inputs present a sequence of one-window sources that share history.
@@ -339,7 +373,7 @@ impl Predictor {
             spec,
             frontend,
             options: options.validate()?,
-            report_classes: None,
+            report: Report::All,
             #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
             graph: None,
             device,
@@ -413,6 +447,9 @@ impl Predictor {
             "start GPU graph replay from a CPU predictor"
         );
         self.graph = Some(std::sync::Arc::new(create(&self.net, fp16)?));
+        if let Some(ids) = self.report.ids() {
+            self.report = self.project(ids.to_vec());
+        }
         Ok(self)
     }
 
@@ -430,7 +467,14 @@ impl Predictor {
     pub fn graph_replays(&self) -> u64 {
         #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
         if let Some(graph) = &self.graph {
-            return graph.replays();
+            let projected = match &self.report {
+                Report::Columns {
+                    model: Projection::Graph(session),
+                    ..
+                } => session.replays(),
+                _ => 0,
+            };
+            return graph.replays() + projected;
         }
         0
     }
@@ -456,6 +500,9 @@ impl Predictor {
             );
             let mut predictor = self;
             predictor.net.prepare_fp16(&predictor.device)?;
+            if let Some(ids) = predictor.report.ids() {
+                predictor.report = predictor.project(ids.to_vec());
+            }
             Ok(predictor)
         }
     }
@@ -490,7 +537,7 @@ impl Predictor {
             frontend: self.frontend.clone(),
             net: self.net.clone(),
             options: options.validate()?,
-            report_classes: self.report_classes.clone(),
+            report: self.report.clone(),
             #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
             graph: self.graph.clone(),
             device: self.device.clone(),
@@ -498,7 +545,9 @@ impl Predictor {
     }
 
     /// Report only these exact names before ranking or limiting detections.
-    /// Replaces any previous selection and keeps the original IDs and scores.
+    /// Replaces any previous selection and keeps the original class IDs.
+    /// Tags and segments compute only the selected outputs. Floating-point
+    /// rounding may differ slightly from the full-width projection.
     /// Raw scores, embeddings and validation are unaffected.
     pub fn with_classes(&self, names: impl IntoIterator<Item = impl AsRef<str>>) -> Result<Self> {
         ensure!(
@@ -514,17 +563,37 @@ impl Predictor {
         if ids.len() == self.class_names().len() {
             return self.all_classes();
         }
+        if matches!(self.task(), ModelTask::Tag | ModelTask::Segment) {
+            let mut ids = ids.to_vec();
+            ids.sort_unstable(); // Original IDs break score ties.
+            self.report = self.project(ids);
+            return self;
+        }
         let mut selected = vec![false; self.class_names().len()];
         for &id in ids {
             selected[id] = true;
         }
-        self.report_classes = Some(selected);
+        self.report = Report::Mask(selected);
         self
+    }
+
+    fn project(&self, ids: Vec<usize>) -> Report {
+        #[cfg(all(feature = "gpu", not(any(target_os = "macos", target_family = "wasm"))))]
+        if let Some(graph) = &self.graph {
+            let model = Projection::Graph(std::sync::Arc::new(graph.select_classes(&ids)));
+            return Report::Columns { ids, model };
+        }
+        let mut net = self.net.clone();
+        net.select_classes(&ids);
+        Report::Columns {
+            ids,
+            model: Projection::Eager(Box::new(net)),
+        }
     }
 
     /// Clear the selection made by [`Self::with_classes`].
     pub fn all_classes(mut self) -> Self {
-        self.report_classes = None;
+        self.report = Report::All;
         self
     }
 
@@ -697,7 +766,7 @@ impl Predictor {
                             [h, w],
                             &self.spec,
                             threshold,
-                            self.report_classes.as_deref(),
+                            self.report.mask(),
                             Some(*span),
                         ));
                     }
@@ -869,6 +938,7 @@ impl Predictor {
         I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         self.visit_score_sources(
+            &Report::All,
             sources.into_iter().map(Into::into),
             options,
             ReadMode::Strict,
@@ -890,6 +960,7 @@ impl Predictor {
         I: IntoIterator<IntoIter: ExactSizeIterator, Item: Into<AudioSource<'a>>>,
     {
         self.visit_score_sources(
+            &Report::All,
             sources.into_iter().map(Into::into),
             options,
             ReadMode::Recover,
@@ -1193,6 +1264,52 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selected_sigmoid_heads_are_narrow_and_keep_original_ids() -> Result<()> {
+        use burn::module::Param;
+        for task in [ModelTask::Tag, ModelTask::Segment] {
+            let device = Device::flex();
+            let spec = ModelSpec::new(
+                ModelId::TinyCnn,
+                task,
+                ["a", "b", "c", "d"].map(String::from).to_vec(),
+            );
+            let mut net = spec.init(&device)?;
+            let head = net.classifier.as_mut().unwrap();
+            head.weight = Param::from_tensor(Tensor::zeros(head.weight.dims(), &device));
+            head.bias = Some(Param::from_data([1., 0., 1., 0.], &device));
+            let full = Predictor::from_parts(spec, net, Default::default(), device)?;
+            let selected = full.with_classes(["a"])?.with_classes(["d", "b"])?;
+            let Report::Columns {
+                ids,
+                model: Projection::Eager(model),
+            } = &selected.report
+            else {
+                panic!("expected a projected head")
+            };
+            assert_eq!(ids, &[1, 3]);
+            assert_eq!(model.classifier.as_ref().unwrap().weight.dims()[1], 2);
+            let audio = Audio::new(vec![0.; 20_000], 16_000)?;
+            let options = WindowOptions {
+                confidence: Some(0.5),
+                aggregate: task == ModelTask::Tag,
+                median_frames: if task == ModelTask::Segment { 3 } else { 1 },
+                ..Default::default()
+            };
+            let reported: Vec<_> = match selected.inference_with(&audio, options)? {
+                Prediction::Tags(rows) => rows.into_iter().map(|r| r.class_id).collect(),
+                Prediction::Segments(rows) => rows.into_iter().map(|r| r.class_id).collect(),
+                _ => unreachable!(),
+            };
+            assert_eq!(reported, [1, 3]);
+            assert_eq!(
+                selected.predict_scores(&audio, options)?,
+                full.predict_scores(&audio, options)?
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn trim_overlap_assigns_ties_to_the_later_window_and_keeps_real_edges() -> Result<()> {
         let spec = ModelSpec::new(ModelId::TinyCnn, ModelTask::Detect, vec!["a".into()]);
         let device = Device::flex();
@@ -1406,6 +1523,20 @@ mod tests {
                 let samples = vec![0.; cpu.audio_config().window_samples()];
                 adjusted.inference((samples.as_slice(), cpu.audio_config().sample_rate))?;
                 assert_eq!(adjusted.graph_replays(), 3);
+                if matches!(task, ModelTask::Tag | ModelTask::Segment) {
+                    let selected = adjusted.with_classes(["b"])?;
+                    let options = WindowOptions {
+                        confidence: Some(0.),
+                        ..Default::default()
+                    };
+                    let clip = (samples.as_slice(), cpu.audio_config().sample_rate);
+                    for _ in 0..3 {
+                        let prediction = selected.inference_with(clip, options)?;
+                        assert_eq!(prediction.len(), 1);
+                    }
+                    assert_eq!(selected.graph_replays(), 5);
+                    assert_eq!(adjusted.inference_with(clip, options)?.len(), 2);
+                }
                 Ok(())
             })
         });

@@ -12,6 +12,7 @@ use std::{
     fmt,
 };
 
+mod frame_ap;
 mod segment;
 
 const IOUS: [f32; 10] = [0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95];
@@ -205,8 +206,12 @@ impl Class {
                 .sort_by(|a, b| b.confidence.total_cmp(&a.confidence));
         }
         if support > 0 {
-            if matches!(task, ModelTask::Tag | ModelTask::Segment) {
-                result.ap = tag_ap(&self.scores);
+            if task == ModelTask::Tag {
+                let mut ap = AveragePrecision::default();
+                for score in &self.scores {
+                    ap.push(score.confidence, score.hits != 0);
+                }
+                result.ap = ap.finish();
             } else if task == ModelTask::Detect {
                 let ap = std::array::from_fn::<_, { IOUS.len() }, _>(|i| {
                     detection_ap(&self.scores, support, i)
@@ -229,6 +234,7 @@ pub struct Metrics {
     top5: usize,
     classes: Vec<Class>,
     segment_grid: Option<segment::Grid>,
+    frame_ap: Option<frame_ap::FrameAp>,
 }
 
 impl Metrics {
@@ -252,6 +258,7 @@ impl Metrics {
         );
         Ok(Self {
             task,
+            frame_ap: (task == ModelTask::Segment).then(frame_ap::FrameAp::default),
             segment_grid: (task == ModelTask::Segment).then(|| segment::Grid::new(confidence)),
             classes: class_names.iter().map(|_| Class::default()).collect(),
             class_names,
@@ -404,6 +411,9 @@ impl Metrics {
             total.correct += state.counts.correct;
             classes.push(state.finish(id, name, self.task, rank));
         }
+        if let Some(ap) = self.frame_ap {
+            ap.finish(&mut classes)?;
+        }
         let (precision, recall, f1) = total.scores();
         let best = if rank {
             best_f1(&self.classes, total.positives)
@@ -509,20 +519,39 @@ fn match_event(targets: &mut [Target], prediction: &Event) -> u16 {
 
 // Each distinct score is one precision-recall threshold. Grouping ties avoids
 // an artificial ranking between recordings with identical probabilities.
-fn tag_ap(scores: &[Score]) -> Option<f64> {
-    let (mut seen, mut hits, mut sum) = (0, 0, 0.0);
-    for group in scores.chunk_by(|a, b| a.confidence == b.confidence) {
-        let gain = group.iter().filter(|s| s.hits != 0).count();
-        seen += group.len();
-        hits += gain;
-        sum += gain as f64 * ratio(hits, seen);
+// Tags and frames share the same precision integral, including tied scores.
+#[derive(Default)]
+struct AveragePrecision {
+    confidence: f32,
+    seen: usize,
+    hits: usize,
+    gain: usize,
+    sum: f64,
+}
+
+impl AveragePrecision {
+    fn push(&mut self, confidence: f32, hit: bool) {
+        if self.confidence != confidence {
+            self.flush();
+            self.confidence = confidence;
+        }
+        self.seen += 1;
+        self.hits += usize::from(hit);
+        self.gain += usize::from(hit);
     }
-    // For segments, each overlapping frame is positive, independent of the
-    // number of annotated events that overlap it.
-    if hits == 0 {
-        None
-    } else {
-        Some(sum / hits as f64)
+
+    fn flush(&mut self) {
+        self.sum += self.gain as f64 * ratio(self.hits, self.seen);
+        self.gain = 0;
+    }
+
+    fn finish(mut self) -> Option<f64> {
+        self.flush();
+        if self.hits == 0 {
+            None
+        } else {
+            Some(self.sum / self.hits as f64)
+        }
     }
 }
 
