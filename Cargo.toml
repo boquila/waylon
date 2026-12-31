@@ -1,8 +1,8 @@
 [package]
 name = "waylon"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
-description = "Native audio classification, tagging, detection and representation learning in Rust with Burn"
+description = "Audio classification, tagging, detection, segmentation and embeddings in Rust with Burn"
 repository = "https://github.com/boquila/waylon"
 license = "AGPL-3.0-only"
 keywords = ["audio", "burn", "inference", "training", "spectrogram"]

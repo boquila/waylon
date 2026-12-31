@@ -5,9 +5,11 @@ use waylon::{Model, Result, SearchOptions};
 
 fn main() -> Result<()> {
     let root = Path::new("runs/waylon-example");
-    let model = Model::new(root.join("train/exports/best.bpk"))?;
+    let run = std::fs::read_to_string(root.join("latest"))?;
+    let run = Path::new(&run);
+    let model = Model::new(run.join("exports/best.bpk"))?;
     let query = root.join("clips/val/low/000.wav");
-    let source = root.join("train/sequence.wav");
+    let source = run.join("sequence.wav");
     let options = SearchOptions {
         top_k: 3,
         ..Default::default()

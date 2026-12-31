@@ -61,22 +61,39 @@ pub struct StreamWindow<'a> {
 
 impl<'a> StreamWindow<'a> {
     fn new(samples: &'a [f32], start: usize, valid: usize, info: AudioInfo) -> Self {
-        let rate = info.sample_rate as f32;
-        let end = (start + valid) as f32 / rate;
+        let seconds = |sample: usize| (sample as f64 / f64::from(info.sample_rate)) as f32;
         let is_last = start + valid == info.samples;
+        let mut end_time = seconds(start + valid);
+        if is_last {
+            end_time = end_time.min(info.duration() as f32);
+        }
         Self {
             samples,
             start_sample: start,
             valid_samples: valid,
             is_last,
-            start_time: start as f32 / rate,
-            end_time: if is_last {
-                end.min(info.duration() as f32)
-            } else {
-                end
-            },
+            // A short tail can be narrower than one f32 step. Keep a positive
+            // interval for search indexes without extending the recording.
+            start_time: seconds(start).min(end_time.next_down()),
+            end_time,
             source_rate: info.source_rate,
         }
+    }
+}
+
+#[test]
+fn one_sample_tails_keep_a_positive_interval_on_long_recordings() {
+    for start in [19_200_000, 57_600_000] {
+        let info = AudioInfo {
+            source_rate: 16_000,
+            sample_rate: 16_000,
+            source_samples: start + 1,
+            samples: start + 1,
+        };
+        let window = StreamWindow::new(&[0.], start, 1, info);
+        assert_eq!(window.start_sample, start);
+        assert!(window.start_time < window.end_time);
+        assert_eq!(window.end_time, info.duration() as f32);
     }
 }
 

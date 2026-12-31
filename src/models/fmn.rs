@@ -34,6 +34,9 @@ const PLAN: [(usize, &[usize]); 6] = [
 pub(super) const STAGES: usize = PLAN.len();
 
 /// Width of a single frame and of the mean-pooled embedding.
+///
+/// # Panics
+/// Panics unless `id` is `Mn04`, `Mn10`, `Fmn04` or `Fmn10`.
 pub fn channels(id: ModelId) -> usize {
     match id {
         ModelId::Mn04 | ModelId::Fmn04 => 384,
@@ -175,6 +178,9 @@ impl FrameMobileNet {
     }
 
     /// Build the 0.4× or 1.0× width variant.
+    ///
+    /// # Panics
+    /// Panics for model IDs outside the MobileNetV3 family listed in [`channels`].
     pub fn new(id: ModelId, device: &Device) -> Self {
         let scale = channels(id) as f64 / 960.0;
         let width = |base: usize| align(base as f64 * scale);
