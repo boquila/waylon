@@ -45,6 +45,8 @@ fn main() -> Result<()> {
         }
     }
     Audio::new(samples, model.audio_config().sample_rate)?.write_wav(run.join("sequence.wav"))?;
+    // Repeated runs get numbered directories. Publish only a completed pair.
+    std::fs::write(root.join("latest"), run.to_string_lossy().as_bytes())?;
     println!("Saved results and sequence.wav in {}", run.display());
     Ok(())
 }

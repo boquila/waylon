@@ -80,6 +80,24 @@ impl<'a> StreamWindow<'a> {
     }
 }
 
+#[test]
+fn one_sample_tails_do_not_overlap_the_previous_frame() {
+    for start in [19_200_000, 57_600_000] {
+        let info = AudioInfo {
+            source_rate: 16_000,
+            sample_rate: 16_000,
+            source_samples: start + 1,
+            samples: start + 1,
+        };
+        let samples = [0.; 16_000];
+        let before = StreamWindow::new(&samples, start - samples.len(), samples.len(), info);
+        let tail = StreamWindow::new(&samples, start, 1, info);
+        assert_eq!(before.end_time, tail.start_time);
+        assert_eq!(tail.start_sample, start);
+        assert!(tail.end_time <= info.duration() as f32);
+    }
+}
+
 impl AudioSource<'_> {
     /// Validate the complete recording and count frames without storing PCM.
     pub fn inspect(self) -> Result<AudioInfo> {
