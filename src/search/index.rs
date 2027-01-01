@@ -43,7 +43,7 @@ impl SearchSink for Rows<'_> {
         (tempfile::spooled_tempfile(32 * 1024), 0)
     }
 
-    fn push(
+    fn store(
         &mut self,
         source: &Path,
         window: &WindowEmbedding,
@@ -310,4 +310,40 @@ impl SearchIndex<'_> {
         );
         Ok(rankings.into_iter().map(|r| r.hits).collect())
     }
+}
+
+#[test]
+fn rounded_tail_matches_direct_search_and_writes_a_positive_interval() -> Result<()> {
+    let path = Path::new("long.wav");
+    let tail = WindowEmbedding {
+        start_time: 3600.,
+        end_time: 3600.,
+        embedding: vec![1.],
+        patch_embeddings: None,
+    };
+    let mut ranking = super::Ranking {
+        direction: vec![1.],
+        limit: 1,
+        per_recording: None,
+        hits: Vec::new(),
+    };
+    ranking.push(path, tail.clone(), None)?;
+    let hit = &ranking.hits[0];
+    assert!(hit.start_time < hit.end_time);
+    assert_eq!(hit.end_time, tail.end_time);
+
+    let mut bytes = Vec::new();
+    Rows {
+        write: &mut |row| bytes.write_all(row),
+        windows: 0,
+        previous: PathBuf::new(),
+        row: Vec::new(),
+    }
+    .push(path, tail, None)?;
+    let mut row = bytes.as_slice();
+    let len = u32::from_le_bytes(read(&mut row)?) as usize;
+    row = &row[len..];
+    assert_eq!(f32::from_le_bytes(read(&mut row)?), hit.start_time);
+    assert_eq!(f32::from_le_bytes(read(&mut row)?), hit.end_time);
+    Ok(())
 }

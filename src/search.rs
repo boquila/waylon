@@ -129,6 +129,18 @@ trait SearchSink {
     fn push(
         &mut self,
         path: &Path,
+        mut window: WindowEmbedding,
+        pending: Option<&mut Self::Pending>,
+    ) -> Result<()> {
+        // A single-sample tail can round to zero duration on long recordings.
+        // Search needs positive intervals, while stitched frames must keep
+        // their exact shared boundary.
+        window.start_time = window.start_time.min(window.end_time.next_down());
+        self.store(path, &window, pending)
+    }
+    fn store(
+        &mut self,
+        path: &Path,
         window: &WindowEmbedding,
         pending: Option<&mut Self::Pending>,
     ) -> Result<()>;
@@ -141,7 +153,7 @@ impl SearchSink for Ranking {
         Vec::new()
     }
 
-    fn push(
+    fn store(
         &mut self,
         source: &Path,
         window: &WindowEmbedding,
@@ -324,7 +336,7 @@ impl Predictor {
                 let mut pending: Vec<_> = paths.iter().map(|_| S::pending()).collect();
                 let results =
                     self.visit_embeddings_batch_results(paths, options.windows(), |id, window| {
-                        sink.push(&paths[id], &window, Some(&mut pending[id]))
+                        sink.push(&paths[id], window, Some(&mut pending[id]))
                     })?;
                 for ((path, result), staged) in paths.iter().zip(results).zip(pending) {
                     if let Err(error) = result {
@@ -336,7 +348,7 @@ impl Predictor {
                 }
             } else {
                 self.visit_embeddings_batch(paths, options.windows(), |id, window| {
-                    sink.push(&paths[id], &window, None)
+                    sink.push(&paths[id], window, None)
                 })?;
             }
             Ok(())
